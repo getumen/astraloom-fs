@@ -1,0 +1,30 @@
+# Overlay for docker-compose.yml: a third shard. The Config Server's initial
+# layout gives every range to shard-1 and shard-2, so shard-3 registers as a
+# standby that a split can move a range to.
+services:
+  master1-shard3:
+    build:
+      context: .
+      secrets:
+        - ca_cert
+    container_name: dfs-master1-shard3
+    command: /app/master --addr 0.0.0.0:50051 --id 1 --peers "" --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master1-shard3:50051 --shard-id shard-3 --config-servers config-server:50050 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
+    environment:
+      # For dfs_cli run with docker exec; the server takes its own certificate by flag.
+      - DFS_CA_CERT=/certs/ca.crt
+      - DFS_TLS_CERT=/certs/admin.crt
+      - DFS_TLS_KEY=/certs/admin.key
+      - RUST_LOG=info,dfs_metaserver::simple_raft=warn
+    ports:
+      - "8093:8080"
+    networks:
+      - dfs-sharded-network
+    depends_on:
+      - config-server
+    volumes:
+      - ./certs:/certs:ro
+      - master1-shard3-data:/data/raft
+    mem_limit: 512m
+
+volumes:
+  master1-shard3-data:

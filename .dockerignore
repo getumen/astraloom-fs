@@ -1,0 +1,12 @@
+target/
+.git/
+.worktrees/
+.gitignore
+*.md
+*.sh
+docker-compose.yml
+Dockerfile
+.dockerignore
+*.txt
+/tmp/
+certs/

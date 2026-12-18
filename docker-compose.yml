@@ -1,0 +1,243 @@
+
+services:
+  config-server:
+    build:
+      context: .
+      secrets:
+        - ca_cert
+    container_name: dfs-config-server
+    command: /app/config_server --addr 0.0.0.0:50050 --id 1 --peers "" --http-port 8080 --storage-dir /data/config-raft --advertise-addr config-server:50050 --initial-layout "=shard-1,/m=shard-2" --ca-cert /certs/ca.crt --tls-cert /certs/config.crt --tls-key /certs/config.key
+    environment:
+      # For dfs_cli run with docker exec; the server takes its own certificate by flag.
+      - DFS_CA_CERT=/certs/ca.crt
+      - DFS_TLS_CERT=/certs/admin.crt
+      - DFS_TLS_KEY=/certs/admin.key
+      - RUST_LOG=info,dfs_metaserver::simple_raft=warn
+    ports:
+      - "8080:8080"
+    networks:
+      - dfs-sharded-network
+    volumes:
+      - ./certs:/certs:ro
+      - config-server-data:/data/config-raft
+    mem_limit: 512m
+
+  # ==========================================
+  # Shard 1
+  # ==========================================
+  master1-shard1:
+    build:
+      context: .
+      secrets:
+        - ca_cert
+    container_name: dfs-master1-shard1
+    command: /app/master --addr 0.0.0.0:50051 --id 1 --peers "" --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master1-shard1:50051 --shard-id shard-1 --config-servers config-server:50050 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
+    environment:
+      # For dfs_cli run with docker exec; the server takes its own certificate by flag.
+      - DFS_CA_CERT=/certs/ca.crt
+      - DFS_TLS_CERT=/certs/admin.crt
+      - DFS_TLS_KEY=/certs/admin.key
+      - RUST_LOG=info,dfs_metaserver::simple_raft=warn
+      - COLD_THRESHOLD_SECS=${COLD_THRESHOLD_SECS:-604800}
+      - EC_THRESHOLD_SECS=${EC_THRESHOLD_SECS:-2592000}
+      - EC_DATA_SHARDS=${EC_DATA_SHARDS:-6}
+      - EC_PARITY_SHARDS=${EC_PARITY_SHARDS:-3}
+      - TIERING_SCAN_INTERVAL_SECS=${TIERING_SCAN_INTERVAL_SECS:-60}
+      - GC_GRACE_SECS=${GC_GRACE_SECS:-3600}
+      - GC_INTERVAL_SECS=${GC_INTERVAL_SECS:-60}
+      - STAGED_WRITE_TTL_SECS=${STAGED_WRITE_TTL_SECS:-86400}
+    ports:
+      - "8081:8080"
+    networks:
+      - dfs-sharded-network
+    depends_on:
+      - config-server
+    volumes:
+      - ./certs:/certs:ro
+      - master1-shard1-data:/data/raft
+    mem_limit: 512m
+    healthcheck:
+      test: [ "CMD", "sh", "-c", "netstat -an | grep 50051 || exit 1" ]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+
+  chunkserver1-shard1:
+    build:
+      context: .
+      secrets:
+        - ca_cert
+    container_name: dfs-chunkserver1-shard1
+    command: /app/chunkserver --addr 0.0.0.0:50052 --config-servers config-server:50050 --storage-dir /data/cs1 --cold-storage-dir /data/cold --advertise-addr dfs-chunkserver1-shard1:50052 --ca-cert /certs/ca.crt --tls-cert /certs/chunkserver.crt --tls-key /certs/chunkserver.key
+    environment:
+      # For dfs_cli run with docker exec; the server takes its own certificate by flag.
+      - DFS_CA_CERT=/certs/ca.crt
+      - DFS_TLS_CERT=/certs/admin.crt
+      - DFS_TLS_KEY=/certs/admin.key
+    networks:
+      - dfs-sharded-network
+    depends_on:
+      - master1-shard1
+      - config-server
+    volumes:
+      - ./certs:/certs:ro
+      - cs1-shard1-data:/data/cs1
+      - cs1-shard1-cold:/data/cold
+    mem_limit: 256m
+
+  # ==========================================
+  # Shard 2
+  # ==========================================
+  master1-shard2:
+    build:
+      context: .
+      secrets:
+        - ca_cert
+    container_name: dfs-master1-shard2
+    command: /app/master --addr 0.0.0.0:50051 --id 1 --peers "" --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master1-shard2:50051 --shard-id shard-2 --config-servers config-server:50050 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
+    environment:
+      # For dfs_cli run with docker exec; the server takes its own certificate by flag.
+      - DFS_CA_CERT=/certs/ca.crt
+      - DFS_TLS_CERT=/certs/admin.crt
+      - DFS_TLS_KEY=/certs/admin.key
+      - RUST_LOG=info,dfs_metaserver::simple_raft=warn
+      - COLD_THRESHOLD_SECS=${COLD_THRESHOLD_SECS:-604800}
+      - EC_THRESHOLD_SECS=${EC_THRESHOLD_SECS:-2592000}
+      - EC_DATA_SHARDS=${EC_DATA_SHARDS:-6}
+      - EC_PARITY_SHARDS=${EC_PARITY_SHARDS:-3}
+      - TIERING_SCAN_INTERVAL_SECS=${TIERING_SCAN_INTERVAL_SECS:-60}
+      - GC_GRACE_SECS=${GC_GRACE_SECS:-3600}
+      - GC_INTERVAL_SECS=${GC_INTERVAL_SECS:-60}
+      - STAGED_WRITE_TTL_SECS=${STAGED_WRITE_TTL_SECS:-86400}
+    ports:
+      - "8091:8080"
+    networks:
+      - dfs-sharded-network
+    depends_on:
+      - config-server
+    volumes:
+      - ./certs:/certs:ro
+      - master1-shard2-data:/data/raft
+    mem_limit: 512m
+    healthcheck:
+      test: [ "CMD", "sh", "-c", "netstat -an | grep 50051 || exit 1" ]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+
+  chunkserver1-shard2:
+    build:
+      context: .
+      secrets:
+        - ca_cert
+    container_name: dfs-chunkserver1-shard2
+    command: /app/chunkserver --addr 0.0.0.0:50052 --config-servers config-server:50050 --storage-dir /data/cs1 --cold-storage-dir /data/cold --advertise-addr dfs-chunkserver1-shard2:50052 --ca-cert /certs/ca.crt --tls-cert /certs/chunkserver.crt --tls-key /certs/chunkserver.key
+    environment:
+      # For dfs_cli run with docker exec; the server takes its own certificate by flag.
+      - DFS_CA_CERT=/certs/ca.crt
+      - DFS_TLS_CERT=/certs/admin.crt
+      - DFS_TLS_KEY=/certs/admin.key
+    networks:
+      - dfs-sharded-network
+    depends_on:
+      - master1-shard2
+      - config-server
+    volumes:
+      - ./certs:/certs:ro
+      - cs1-shard2-data:/data/cs1
+      - cs1-shard2-cold:/data/cold
+    mem_limit: 256m
+
+  chunkserver-extra:
+    build:
+      context: .
+      secrets:
+        - ca_cert
+    container_name: dfs-chunkserver-extra
+    command: /app/chunkserver --addr 0.0.0.0:50052 --config-servers config-server:50050 --storage-dir /data/cs-extra --cold-storage-dir /data/cold --advertise-addr dfs-chunkserver-extra:50052 --ca-cert /certs/ca.crt --tls-cert /certs/chunkserver.crt --tls-key /certs/chunkserver.key
+    environment:
+      # For dfs_cli run with docker exec; the server takes its own certificate by flag.
+      - DFS_CA_CERT=/certs/ca.crt
+      - DFS_TLS_CERT=/certs/admin.crt
+      - DFS_TLS_KEY=/certs/admin.key
+    networks:
+      - dfs-sharded-network
+    depends_on:
+      - config-server
+    volumes:
+      - ./certs:/certs:ro
+      - cs-extra-data:/data/cs-extra
+      - cs-extra-cold:/data/cold
+    mem_limit: 256m
+
+  chunkserver-extra2:
+    build:
+      context: .
+      secrets:
+        - ca_cert
+    container_name: dfs-chunkserver-extra2
+    command: /app/chunkserver --addr 0.0.0.0:50052 --config-servers config-server:50050 --storage-dir /data/cs-extra2 --cold-storage-dir /data/cold --advertise-addr dfs-chunkserver-extra2:50052 --ca-cert /certs/ca.crt --tls-cert /certs/chunkserver.crt --tls-key /certs/chunkserver.key
+    environment:
+      # For dfs_cli run with docker exec; the server takes its own certificate by flag.
+      - DFS_CA_CERT=/certs/ca.crt
+      - DFS_TLS_CERT=/certs/admin.crt
+      - DFS_TLS_KEY=/certs/admin.key
+    networks:
+      - dfs-sharded-network
+    depends_on:
+      - config-server
+    volumes:
+      - ./certs:/certs:ro
+      - cs-extra2-data:/data/cs-extra2
+      - cs-extra2-cold:/data/cold
+    mem_limit: 256m
+
+  s3-server:
+    build:
+      context: .
+      secrets:
+        - ca_cert
+    container_name: dfs-s3-server
+    command: /app/s3-server
+    volumes:
+      - ./certs:/certs:ro
+    environment:
+      # The gateway's identity in the cluster.
+      - DFS_CA_CERT=/certs/ca.crt
+      - DFS_TLS_CERT=/certs/client.crt
+      - DFS_TLS_KEY=/certs/client.key
+      - MASTER_ADDR=dfs-master1-shard1:50051
+      - CONFIG_SERVERS=config-server:50050
+      - AUDIT_HMAC_SECRET=chaos_test_audit_secret_key_16bytes
+      # DEV ONLY: Replace with a secrets-manager-sourced key in production
+      - SSE_MASTER_KEY=0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20
+      - S3_BLOCK_SIZE_BYTES=${S3_BLOCK_SIZE_BYTES:-}
+    ports:
+      - "9000:9000"
+    networks:
+      - dfs-sharded-network
+    depends_on:
+      - master1-shard1
+      - config-server
+    mem_limit: 512m
+
+networks:
+  dfs-sharded-network:
+    driver: bridge
+
+volumes:
+  config-server-data:
+  master1-shard1-data:
+  cs1-shard1-data:
+  cs1-shard1-cold:
+  master1-shard2-data:
+  cs1-shard2-data:
+  cs1-shard2-cold:
+  cs-extra-data:
+  cs-extra-cold:
+  cs-extra2-data:
+  cs-extra2-cold:
+
+secrets:
+  ca_cert:
+    file: ./ca.pem

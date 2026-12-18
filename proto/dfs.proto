@@ -1,0 +1,762 @@
+syntax = "proto3";
+
+package dfs;
+
+service MasterService {
+  // File system operations
+  rpc GetFileInfo (GetFileInfoRequest) returns (GetFileInfoResponse);
+  rpc CreateFile (CreateFileRequest) returns (CreateFileResponse);
+  rpc AllocateBlock (AllocateBlockRequest) returns (AllocateBlockResponse);
+  rpc CompleteFile (CompleteFileRequest) returns (CompleteFileResponse);
+  rpc ListFiles (ListFilesRequest) returns (ListFilesResponse);
+  // One page of the files this shard serves under a prefix, in path order,
+  // with their metadata (S3 ListObjects).
+  rpc ListPage (ListPageRequest) returns (ListPageResponse);
+  // The staged writes of the paths this shard serves (S3: multipart uploads
+  // and their parts).
+  rpc ListStagedWrites (ListStagedWritesRequest) returns (ListStagedWritesResponse);
+  rpc DeleteFile (DeleteFileRequest) returns (DeleteFileResponse);
+  rpc UpdateAttributes (UpdateAttributesRequest) returns (UpdateAttributesResponse);
+  rpc AbortWrite (AbortWriteRequest) returns (AbortWriteResponse);
+  rpc ComposeFile (ComposeFileRequest) returns (ComposeFileResponse);
+
+
+  // Rename operation (supports cross-shard rename via Transaction Record)
+  rpc Rename (RenameRequest) returns (RenameResponse);
+
+  // Cross-shard transaction support
+  rpc PrepareTransaction (PrepareTransactionRequest) returns (PrepareTransactionResponse);
+  rpc CommitTransaction (CommitTransactionRequest) returns (CommitTransactionResponse);
+  rpc AbortTransaction (AbortTransactionRequest) returns (AbortTransactionResponse);
+  rpc InquireTransaction (InquireTransactionRequest) returns (InquireTransactionResponse);
+
+  // DataNode registration (simplified)
+  rpc RegisterChunkServer (RegisterChunkServerRequest) returns (RegisterChunkServerResponse);
+
+  // Block recovery
+  rpc GetBlockLocations (GetBlockLocationsRequest) returns (GetBlockLocationsResponse);
+
+  // Liveness check
+  rpc Heartbeat (HeartbeatRequest) returns (HeartbeatResponse);
+
+  // Safe Mode operations
+  rpc GetSafeModeStatus (GetSafeModeStatusRequest) returns (GetSafeModeStatusResponse);
+  rpc SetSafeMode (SetSafeModeRequest) returns (SetSafeModeResponse);
+
+  // Move one replica of a block to another ChunkServer (operator tool, same
+  // path as the balancer): the target copies it, the Master records the new
+  // location in place of the source and tells the source to delete its copy.
+  rpc MoveBlock (MoveBlockRequest) returns (MoveBlockResponse);
+
+  // Raft cluster membership management
+  rpc AddRaftServer (AddRaftServerRequest) returns (AddRaftServerResponse);
+  rpc RemoveRaftServer (RemoveRaftServerRequest) returns (RemoveRaftServerResponse);
+  rpc GetClusterInfo (GetClusterInfoRequest) returns (GetClusterInfoResponse);
+
+  // Shard split (see DYNAMIC_SHARDING.md): an operator asks the shard that
+  // owns split_key to move [split_key, end of its range) to a standby shard.
+  rpc SplitRange (SplitRangeRequest) returns (SplitRangeResponse);
+  // The source shard sends the frozen range to the target shard in chunks.
+  rpc ReceiveRange (ReceiveRangeRequest) returns (ReceiveRangeResponse);
+
+  // Trigger background data shuffling
+  rpc InitiateShuffle (InitiateShuffleRequest) returns (InitiateShuffleResponse);
+}
+
+message HeartbeatRequest {
+  string chunk_server_address = 1;
+  uint64 used_space = 2;
+  uint64 available_space = 3;
+  uint64 chunk_count = 4;
+  repeated string bad_blocks = 5;
+  string rack_id = 6;
+  // Copies this ChunkServer created for REPLICATE / RECONSTRUCT_EC_SHARD
+  // commands of the Master it heartbeats to, since its last heartbeat.
+  repeated ReplicaReport new_replicas = 7;
+  // Blocks this ChunkServer deleted for DELETE commands of the Master it
+  // heartbeats to, since its last heartbeat.
+  repeated string deleted_blocks = 8;
+  // ENCODE_EC commands of the Master it heartbeats to that this ChunkServer
+  // completed (every shard written) since its last heartbeat.
+  repeated EcEncodeReport encoded_blocks = 9;
+}
+
+message EcEncodeReport {
+  string command_id = 1;
+  string block_id = 2;
+  string ec_block_id = 3;
+}
+
+// A block copy now held by `location`. If `replaces_location` is set, the new
+// copy takes its place in the block's locations (same position, which EC
+// blocks rely on); otherwise it is an additional replica.
+message ReplicaReport {
+  string block_id = 1;
+  string location = 2;
+  string replaces_location = 3;
+  // command_id of the REPLICATE / RECONSTRUCT_EC_SHARD command that made it.
+  string command_id = 4;
+}
+
+message HeartbeatResponse {
+  bool success = 1;
+  repeated ChunkServerCommand commands = 2;
+  uint64 master_term = 3;
+  string shard_id = 4; // Raft shard whose term master_term belongs to
+}
+
+message ChunkServerCommand {
+  enum CommandType {
+    UNKNOWN = 0;
+    REPLICATE = 1;
+    DELETE = 2; // Delete the local copy of block_id
+    RECONSTRUCT_EC_SHARD = 3;
+    MOVE_TO_COLD = 4;  // Move block from hot storage dir to cold storage dir
+    // Encode the local copy of block_id into ec_data_shards + ec_parity_shards
+    // shards and write shard i, as block ec_block_id, to ec_shard_targets[i].
+    ENCODE_EC = 5;
+  }
+  CommandType type = 1;
+  string block_id = 2;
+  string target_chunk_server_address = 3; // For REPLICATE
+  // For RECONSTRUCT_EC_SHARD:
+  int32 shard_index = 4;
+  int32 ec_data_shards = 5;
+  int32 ec_parity_shards = 6;
+  repeated string ec_shard_sources = 7;  // CS address per shard (k+m entries, empty string = unavailable)
+  uint64 original_block_size = 8;
+  uint64 master_term = 9;
+  // For REPLICATE / RECONSTRUCT_EC_SHARD: the location the new copy replaces
+  // (a dead or corrupt replica, or the source of a move). Echoed back in the
+  // ReplicaReport; empty = add a replica.
+  string replaces_location = 10;
+  // Set on REPLICATE, RECONSTRUCT_EC_SHARD and ENCODE_EC; echoed in the
+  // ReplicaReport or EcEncodeReport.
+  string command_id = 11;
+  // For ENCODE_EC: the id of the new EC block and the server of each shard.
+  string ec_block_id = 12;
+  repeated string ec_shard_targets = 13;
+}
+
+service ChunkServerService {
+  rpc WriteBlock (WriteBlockRequest) returns (WriteBlockResponse);
+  rpc ReadBlock (ReadBlockRequest) returns (ReadBlockResponse);
+  rpc ReplicateBlock (ReplicateBlockRequest) returns (ReplicateBlockResponse);
+}
+
+// Messages
+
+message GetFileInfoRequest {
+  string path = 1;
+}
+
+message GetFileInfoResponse {
+  FileMetadata metadata = 1;
+  bool found = 2;
+}
+
+// A write is staged, invisible to readers, from CreateFile until CompleteFile.
+// CompleteFile publishes it in one step: it checks the precondition against
+// the file's current version and replaces that version (or creates the file)
+// together with the new version's attributes. Concurrent writes to one path
+// each stage separately; the commits are ordered by the shard's Raft log.
+// Identifies a mutating request of a client, for exactly-once execution
+// (Raft dissertation 6.3). Every attempt of a request carries the same
+// client_id and seq; the shard applies a (client_id, seq) at most once and
+// answers a repeat with the response it recorded. A session not used for an
+// hour expires: the shard then refuses every request of that client_id with
+// SESSION_EXPIRED, and the client goes on under a new one.
+message ClientSession {
+  string client_id = 1;
+  // Unique per request of this client, across all shards.
+  uint64 seq = 2;
+  // Every request of this client below this seq has had its response
+  // (or was given up): the shard may forget their responses.
+  uint64 acked_below = 3;
+}
+
+message CreateFileRequest {
+  string path = 1;
+  int32 ec_data_shards = 2;    // 0 = use replication (default)
+  int32 ec_parity_shards = 3;
+  // Identifies this write; required. AllocateBlock, CompleteFile and
+  // AbortWrite carry the same ID.
+  string writer_id = 4;
+  // Checked here (to fail early) and again, authoritatively, at CompleteFile.
+  WritePrecondition precondition = 5;
+  ClientSession session = 6; // required
+}
+
+// The condition under which a write may replace (or create) a file. Unset:
+// the write replaces whatever is there.
+message WritePrecondition {
+  oneof condition {
+    bool must_not_exist = 1;    // S3 If-None-Match: *; GCS ifGenerationMatch=0
+    string etag_match = 2;      // S3 If-Match: the current version's etag_md5
+    uint64 generation_match = 3; // GCS ifGenerationMatch: the current generation
+  }
+}
+
+message CreateFileResponse {
+  bool success = 1;
+  string error_message = 2;
+  string leader_hint = 3; // Optional hint about current leader address
+}
+
+message AllocateBlockRequest {
+  string path = 1;
+  string writer_id = 2; // see CreateFileRequest.writer_id
+  ClientSession session = 3; // required
+}
+
+message AllocateBlockResponse {
+  BlockInfo block = 1;
+  repeated string chunk_server_addresses = 2;
+  string leader_hint = 3; // Optional hint about current leader address
+  // Echo of EC policy from the file
+  int32 ec_data_shards = 4;
+  int32 ec_parity_shards = 5;
+  uint64 master_term = 6;
+  string shard_id = 7; // Shard that allocated this block (scopes master_term)
+}
+
+// CompleteFile must report every block of the write (block_checksums), each
+// once; otherwise nothing is published and success is false.
+message CompleteFileRequest {
+  string path = 1;
+  uint64 size = 2;
+  string etag_md5 = 3;
+  uint64 created_at_ms = 4;
+  repeated BlockChecksumInfo block_checksums = 5;
+  string writer_id = 6; // see CreateFileRequest.writer_id
+  WritePrecondition precondition = 7;
+  // Stored with the version, e.g. user metadata, content type, SSE key.
+  map<string, string> attributes = 8;
+  // Record the block reports, size and etag but do not publish: the write
+  // stays staged, sealed, as a part for ComposeFile.
+  bool stage_only = 9;
+  // With stage_only: seal only if the staged write with this id (a multipart
+  // upload's record) still exists; otherwise fail with NO_SUCH_UPLOAD.
+  string part_of = 10;
+  // If set, publish only if this path exists (S3: the bucket's marker);
+  // otherwise fail with NO_SUCH_CONTAINER.
+  string container = 11;
+  ClientSession session = 12; // required
+}
+
+// One part of a ComposeFile: the sealed write whose writer_id starts with
+// writer_id_prefix and whose etag_md5 matches (S3: part number and ETag).
+message ComposePart {
+  string writer_id_prefix = 1;
+  string etag_md5 = 2;
+}
+
+// Publishes, in one step, a version of `path` made of the blocks of sealed
+// staged writes of `path`, in order (S3 CompleteMultipartUpload, GCS compose).
+// The parts and every other staged write whose writer_id starts with
+// discard_prefix are removed.
+message ComposeFileRequest {
+  string path = 1;
+  string writer_id = 2; // identifies the composed version
+  repeated ComposePart parts = 3;
+  WritePrecondition precondition = 4;
+  map<string, string> attributes = 5;
+  string etag_md5 = 6;
+  uint64 created_at_ms = 7;
+  string discard_prefix = 8;
+  // Attributes whose value in every part is a JSON array: the composed
+  // version gets the concatenation of the parts' arrays, in part order
+  // (e.g. per-part encryption keys).
+  repeated string concat_attributes = 9;
+  // If set, the writer_id of a sealed staged write of `path` whose
+  // attributes the version starts from (S3: the metadata given at
+  // CreateMultipartUpload); `attributes` are added over them. The compose
+  // fails if that write does not exist (the upload is unknown or done).
+  string attributes_from = 10;
+  // See CompleteFileRequest.container.
+  string container = 11;
+  ClientSession session = 12; // required
+}
+
+message ComposeFileResponse {
+  bool success = 1;
+  string error_message = 2;
+  FileMetadata metadata = 3;
+}
+
+message BlockChecksumInfo {
+  string block_id = 1;
+  uint32 checksum_crc32c = 2;
+  uint64 actual_size = 3;
+}
+
+message CompleteFileResponse {
+  bool success = 1;
+  // On failure: why. A failed precondition starts with "PRECONDITION_FAILED".
+  string error_message = 2;
+  FileMetadata metadata = 3; // On success: the published version
+}
+
+// Discards a staged write (CreateFile without CompleteFile).
+message AbortWriteRequest {
+  string path = 1;
+  string writer_id = 2;
+  bool prefix = 3; // discard every staged write of path whose id starts with writer_id
+  ClientSession session = 4; // required
+}
+
+message AbortWriteResponse {}
+
+message ListFilesRequest {
+  string path = 1;
+  // List every file of the receiving shard under `path`, without redirecting
+  // to the shard that owns `path` (used to list all shards one by one).
+  bool whole_shard = 2;
+}
+
+message ListFilesResponse {
+  repeated string files = 1;
+}
+
+// Files whose path starts with `prefix` and sorts after `start_after`, in
+// path order. With a non-empty `delimiter`, the files whose path has the
+// delimiter after the prefix are rolled up into one common prefix (up to and
+// including the delimiter), which counts as one entry and is listed once.
+// Paths in `exclude` are skipped before rolling up. A common prefix that
+// `start_after` starts with was listed by the previous page and is skipped.
+message ListPageRequest {
+  string prefix = 1;
+  string delimiter = 2;
+  string start_after = 3;
+  uint32 max_entries = 4;
+  repeated string exclude = 5;
+}
+
+message ListPageResponse {
+  // Without their blocks.
+  repeated FileMetadata files = 1;
+  repeated string common_prefixes = 2;
+  // More entries follow on this shard.
+  bool truncated = 3;
+}
+
+message ListStagedWritesRequest {
+  string path_prefix = 1;
+  string writer_id_prefix = 2;
+}
+
+message StagedWrite {
+  string writer_id = 1;
+  FileMetadata metadata = 2;
+}
+
+message ListStagedWritesResponse {
+  repeated StagedWrite writes = 1;
+}
+
+message DeleteFileRequest {
+  string path = 1;
+  // If set, delete only if no file other than `path` and `also_delete` is
+  // under this prefix; then also delete `also_delete` and abort the staged
+  // writes under the prefix, in the same step (S3 DeleteBucket).
+  string empty_prefix = 2;
+  repeated string also_delete = 3;
+  ClientSession session = 4; // required
+}
+
+message DeleteFileResponse {
+  bool success = 1;
+  string error_message = 2;
+  string leader_hint = 3;
+}
+
+// Replaces, in one step, the attributes of a file's current version whose
+// names start with `prefix` by `attributes` (each name must start with it).
+// The version, its generation and data are unchanged (S3 object tagging).
+message UpdateAttributesRequest {
+  string path = 1;
+  string prefix = 2;
+  map<string, string> attributes = 3;
+  // Only if the current version has this generation (0: any version).
+  uint64 if_generation = 4;
+  ClientSession session = 5; // required
+}
+
+message UpdateAttributesResponse {
+  bool success = 1;
+  string error_message = 2;
+  string leader_hint = 3;
+}
+
+
+message RegisterChunkServerRequest {
+  string address = 1;
+  uint64 capacity = 2;
+  string rack_id = 3;
+}
+
+message RegisterChunkServerResponse {
+  bool success = 1;
+}
+
+message WriteBlockRequest {
+  string block_id = 1;
+  bytes data = 2;
+  repeated string next_servers = 3; // For replication pipeline
+  uint32 expected_checksum_crc32c = 4;
+  int32 shard_index = 5;  // -1 = replicated, 0..k+m-1 = EC shard index
+  uint64 master_term = 6; // Epoch-based fencing: Raft term of the master that allocated this block
+  string shard_id = 7;    // Shard whose Raft term master_term belongs to
+}
+
+message WriteBlockResponse {
+  bool success = 1;
+  string error_message = 2;
+  int32 replicas_written = 3;
+}
+
+message ReadBlockRequest {
+  string block_id = 1;
+  uint64 offset = 2;      // Starting byte offset (0 = beginning of block)
+  uint64 length = 3;      // Number of bytes to read (0 = read entire block)
+}
+
+message ReadBlockResponse {
+  bytes data = 1;
+  uint64 bytes_read = 2;  // Actual number of bytes returned
+  uint64 total_size = 3;  // Total size of the block
+}
+
+message FileMetadata {
+  string path = 1;
+  uint64 size = 2;
+  repeated BlockInfo blocks = 3;
+  string etag_md5 = 4;
+  uint64 created_at_ms = 5;
+  // Erasure coding policy (both 0 = replicated)
+  int32 ec_data_shards = 6;
+  int32 ec_parity_shards = 7;
+  // Storage tiering fields
+  uint64 last_access_ms = 8;       // Unix millis of last read; 0 = never accessed
+  uint64 access_count = 9;         // Cumulative read count
+  uint64 moved_to_cold_at_ms = 10; // Unix millis when moved to cold tier; 0 = hot
+  // writer_id of the write that produced this version.
+  string writer_id = 12;
+  // Version number, unique per path and increasing with every published write.
+  uint64 generation = 13;
+  // Set by the writer at CompleteFile, e.g. user metadata, content type, SSE key.
+  map<string, string> attributes = 14;
+  // A staged write whose blocks are reported (CompleteFile with stage_only).
+  bool sealed = 15;
+}
+
+message BlockInfo {
+  string block_id = 1;
+  uint64 size = 2;
+  repeated string locations = 3;  // For EC: locations[i] = CS holding shard i
+  uint32 checksum_crc32c = 4;
+  // Erasure coding info (both 0 = replicated)
+  int32 ec_data_shards = 5;
+  int32 ec_parity_shards = 6;
+  uint64 original_size = 7;       // Unpadded data length for EC decode
+}
+
+message ReplicateBlockRequest {
+  string block_id = 1;
+  bytes data = 2;
+  repeated string next_servers = 3; // Remaining servers in the pipeline
+  uint32 expected_checksum_crc32c = 4;
+  uint64 master_term = 5; // Epoch-based fencing: Raft term of the master that issued this replication
+  string shard_id = 6;    // Shard whose Raft term master_term belongs to
+}
+
+message ReplicateBlockResponse {
+  bool success = 1;
+  string error_message = 2;
+  int32 replicas_written = 3;
+}
+
+message GetBlockLocationsRequest {
+  string block_id = 1;
+}
+
+message GetBlockLocationsResponse {
+  repeated string locations = 1;
+  bool found = 2;
+}
+
+service ConfigService {
+  rpc FetchShardMap (FetchShardMapRequest) returns (FetchShardMapResponse);
+
+  // Master node management
+  rpc RegisterMaster (RegisterMasterRequest) returns (RegisterMasterResponse);
+  rpc ShardHeartbeat (ShardHeartbeatRequest) returns (ShardHeartbeatResponse);
+
+  // Shard split: the source shard records a split to a standby shard, and
+  // later asks to commit it (or to abort it); the first decision wins.
+  rpc BeginSplit (BeginSplitRequest) returns (BeginSplitResponse);
+  rpc DecideSplit (DecideSplitRequest) returns (DecideSplitResponse);
+  rpc GetSplit (GetSplitRequest) returns (GetSplitResponse);
+}
+
+message FetchShardMapRequest {}
+
+message ShardPeers {
+  repeated string peers = 1;
+}
+
+message FetchShardMapResponse {
+  map<string, ShardPeers> shards = 1;
+  // Range start -> owning shard. A range ends where the next one starts;
+  // empty until the layout is set. Shards that own no range are standbys.
+  map<string, string> range_starts = 2;
+}
+
+message SplitInfo {
+  string split_id = 1;
+  string source_shard = 2;
+  string target_shard = 3;
+  repeated string target_peers = 4;
+  string start = 5;
+  optional string end = 6;          // unset: the range is unbounded
+  string state = 7;                 // "pending", "committed" or "aborted"
+}
+
+message BeginSplitRequest {
+  string source_shard = 1;
+  string split_key = 2;
+}
+
+message BeginSplitResponse {
+  SplitInfo split = 1;
+}
+
+message DecideSplitRequest {
+  string split_id = 1;
+  bool commit = 2;
+}
+
+message DecideSplitResponse {
+  SplitInfo split = 1;
+}
+
+message GetSplitRequest {
+  string split_id = 1;
+}
+
+message GetSplitResponse {
+  SplitInfo split = 1;
+}
+
+// ============================================================================
+// Rename Operation Messages
+// ============================================================================
+
+message RenameRequest {
+  string source_path = 1;     // Source file path
+  string dest_path = 2;       // Destination file path
+  ClientSession session = 3; // required
+}
+
+message RenameResponse {
+  bool success = 1;
+  string error_message = 2;
+  string leader_hint = 3;     // Hint for correct leader (if not leader)
+  string redirect_hint = 4;   // Hint for correct shard (if wrong shard)
+}
+
+// ============================================================================
+// Cross-Shard Transaction Messages
+// ============================================================================
+
+message PrepareTransactionRequest {
+  string tx_id = 1;                   // Transaction ID (UUID)
+  string operation_type = 2;          // "CREATE" or "DELETE"
+  string path = 3;                    // Target file path
+  FileMetadata metadata = 4;          // For CREATE operation: file metadata
+  string coordinator_shard = 5;       // Coordinator shard ID (for callback)
+  repeated string coordinator_peers = 6;  // Coordinator shard peers
+}
+
+message PrepareTransactionResponse {
+  bool success = 1;
+  string error_message = 2;
+  string leader_hint = 3;
+}
+
+message CommitTransactionRequest {
+  string tx_id = 1;                   // Transaction ID
+}
+
+message CommitTransactionResponse {
+  bool success = 1;
+  string error_message = 2;
+  string leader_hint = 3;
+  // The participant has aborted the transaction or has no record of it:
+  // it has not committed it, and the coordinator may abort.
+  bool refused = 4;
+}
+
+message AbortTransactionRequest {
+  string tx_id = 1;                   // Transaction ID
+}
+
+message AbortTransactionResponse {
+  bool success = 1;
+  string error_message = 2;
+  string leader_hint = 3;
+}
+
+// ============================================================================
+// Safe Mode Messages
+// ============================================================================
+
+message GetSafeModeStatusRequest {}
+
+message GetSafeModeStatusResponse {
+  bool is_safe_mode = 1;            // Whether cluster is in safe mode
+  bool is_manual = 2;               // Whether safe mode was manually triggered
+  uint32 chunk_server_count = 3;    // Number of registered ChunkServers
+  uint32 expected_blocks = 4;       // Expected number of blocks
+  uint32 reported_blocks = 5;       // Number of reported blocks
+  double threshold = 6;             // Safe mode exit threshold (0.0-1.0)
+  uint64 entered_at = 7;            // Timestamp when safe mode was entered
+}
+
+message MoveBlockRequest {
+  string path = 1;      // file that holds the block (routes to its shard)
+  string block_id = 2;
+  string source = 3;    // a ChunkServer listed for the block
+  string target = 4;    // a live ChunkServer not listed for it
+}
+
+message MoveBlockResponse {
+  bool success = 1;
+  string error_message = 2;
+}
+
+message SetSafeModeRequest {
+  bool enter = 1;                   // true = enter safe mode, false = leave safe mode
+}
+
+message SetSafeModeResponse {
+  bool success = 1;
+  string error_message = 2;
+  bool is_safe_mode = 3;            // Current safe mode status after operation
+}
+
+// ============================================================================
+// Raft Cluster Membership Management Messages
+// ============================================================================
+
+message AddRaftServerRequest {
+  uint32 server_id = 1;             // Server ID to add
+  string server_address = 2;        // Server's HTTP address for Raft RPC
+}
+
+message AddRaftServerResponse {
+  bool success = 1;
+  string error_message = 2;
+  string leader_hint = 3;           // Hint if not the leader
+}
+
+message RemoveRaftServerRequest {
+  uint32 server_id = 1;             // Server ID to remove
+}
+
+message RemoveRaftServerResponse {
+  bool success = 1;
+  string error_message = 2;
+  string leader_hint = 3;           // Hint if not the leader
+}
+
+message GetClusterInfoRequest {}
+
+message GetClusterInfoResponse {
+  uint32 node_id = 1;               // This node's ID
+  string role = 2;                  // Current role (Leader, Follower, Candidate)
+  uint64 current_term = 3;          // Current Raft term
+  uint32 leader_id = 4;             // Current leader's ID (0 if unknown)
+  string leader_address = 5;        // Current leader's address
+  repeated ClusterMember members = 6;  // All cluster members
+  uint64 commit_index = 7;          // Current commit index
+  uint64 last_applied = 8;          // Last applied index
+}
+
+message ClusterMember {
+  uint32 server_id = 1;             // Server ID (index in peers list)
+  string address = 2;               // Server's HTTP address
+  bool is_self = 3;                 // True if this is the current node
+}
+
+// ============================================================================
+// Shard Phase 2 Messages
+// ============================================================================
+
+message SplitRangeRequest {
+  string split_key = 1;
+}
+
+message SplitRangeResponse {
+  SplitInfo split = 1;
+}
+
+// One chunk of a range transfer. seq 0 starts a transfer (the target drops
+// what an earlier, incomplete transfer of the split left); each next chunk
+// has the next seq; the chunk with last = true completes it.
+message ReceiveRangeRequest {
+  string split_id = 1;
+  string transfer_id = 2;
+  uint64 seq = 3;
+  string start = 4;
+  optional string end = 5;          // unset: the range is unbounded
+  repeated FileMetadata files = 6;
+  bool last = 7;
+  repeated FileMetadata writes = 8; // staged writes in the range (last chunk)
+  // The source's client sessions (last chunk), JSON: a request applied at
+  // the source before the range froze, and retried at the target, is
+  // answered from them instead of applied again.
+  bytes sessions = 9;
+}
+
+message ReceiveRangeResponse {}
+
+message RegisterMasterRequest {
+  string address = 1;               // Master HTTP address
+  string shard_id = 2;              // Shard this master belongs to
+}
+
+message RegisterMasterResponse {
+  bool success = 1;
+}
+
+message ShardHeartbeatRequest {
+  string address = 1;               // Master HTTP address
+  map<string, double> rps_per_prefix = 2; // Current load info for balancing
+}
+
+message ShardHeartbeatResponse {
+  bool success = 1;
+}
+
+message InitiateShuffleRequest {
+  string prefix = 1;
+}
+
+message InitiateShuffleResponse {
+  bool success = 1;
+  string error_message = 2;
+  string leader_hint = 3;
+}
+
+// ============================================================================
+// Transaction Inquiry (Presumed Abort Recovery)
+// ============================================================================
+
+message InquireTransactionRequest {
+    string tx_id = 1;
+}
+
+message InquireTransactionResponse {
+    string status = 1;
+}

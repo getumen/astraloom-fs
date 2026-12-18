@@ -1,0 +1,107 @@
+# Replication and block maintenance
+
+How the DFS stores copies of blocks, writes them, keeps them at the target count and reads them back. The Masters decide where blocks go; the ChunkServers store them and run the copy, move and delete commands the Masters send in heartbeat replies.
+
+## Block placement
+
+- A replicated block gets 3 copies, or one per live ChunkServer if there are fewer than 3. The factor is fixed (`DEFAULT_REPLICATION_FACTOR` in `dfs/metaserver/src/master.rs`).
+- ChunkServers form one pool shared by all shards. Each ChunkServer fetches the ShardMap from the Config Servers and heartbeats every Master in it every 5 seconds. A Master considers a ChunkServer dead after 15 seconds without a heartbeat.
+- `AllocateBlock` prefers servers with the most free space and takes one server per rack in each round, so copies spread across racks. Set a server's rack with `chunkserver --rack-id <rack>`; each server without a rack counts as its own rack.
+- A file written with erasure coding (`dfs_cli put --ec-data K --ec-parity M`) gets one server per shard instead. Allocation fails if fewer than K+M ChunkServers are live.
+
+## Write pipeline
+
+```
+Client --WriteBlock(next=[CS2,CS3])--> CS1 --ReplicateBlock(next=[CS3])--> CS2 --ReplicateBlock(next=[])--> CS3
+```
+
+1. The client sends the block, its CRC32 and the list of remaining servers to the first ChunkServer.
+2. Each ChunkServer checks the checksum, writes the block to disk, forwards it to the next server and waits for that server's reply.
+3. Each reply carries `replicas_written`: the copies written by this server and every server after it. The first server's reply covers the whole pipeline.
+
+A failure further down does not fail the write. The first server still returns success with a lower `replicas_written`, and the client logs `Block <id> written to N/3 replicas`. The healer adds the missing copies later.
+
+EC blocks are not pipelined: the client encodes the block and writes each shard to its own server in parallel. The write fails if any shard write fails.
+
+## Integrity
+
+- A ChunkServer rejects a block whose CRC32 does not match the one the client sent, before it writes anything.
+- Next to each block, a `<block_id>.meta` file holds a CRC32 for every 512-byte chunk.
+- A full-block read verifies every chunk. On a mismatch the ChunkServer fetches the block from another replica and serves it, or returns `DATA_LOSS` if that fails.
+- A partial read checks only the chunks it covers. On a mismatch it fails with `DATA_LOSS`, so the client reads another replica, and starts the recovery in the background.
+- A scrubber on each ChunkServer checks every block every 60 seconds. It reports corrupt blocks to the Masters in the next heartbeat and fetches a good copy from another replica.
+
+## Epoch fencing
+
+Every block write carries the Raft term of the Master leader that allocated it (`master_term`). A ChunkServer keeps the highest term it has seen, from requests and heartbeat replies. It rejects writes, replications and deletes with an older term or with no term, so a deposed leader cannot change blocks on a server that a newer leader has reached. The admission code (`dfs/chunkserver/src/epoch.rs` and `fence.rs`) is verified with Verus; [formal/README.md](formal/README.md) states what the proof covers.
+
+## Re-replication
+
+The Master's healer looks for blocks with copies on dead servers and schedules new copies:
+
+- right after the liveness check removes a dead ChunkServer;
+- every 5 minutes, starting 60 seconds after the Master starts.
+
+For a replicated block it tells a live holder to copy the block to a live server that does not hold it. For an EC block it tells a server to rebuild each missing shard from the others; this needs at least K live shards.
+
+Copies, moves and deletions follow one protocol, modelled in `formal/tla/BlockLocations.tla`:
+
+- Each copy command has an id. The target reports the copy in its next heartbeat, and the Master records the new location through Raft only if that id is still pending, and only once.
+- A pending copy expires after 10 minutes; the block can then be scheduled again.
+- No copy goes to a server that has a pending copy of the block or has not yet confirmed deleting its previous copy.
+- A move (balancer, shuffle or `move-block`) tells the source to delete its copy only after the new location is recorded.
+
+## Moving blocks
+
+- **Balancer**: every 30 seconds, if the free space of the fullest and the emptiest ChunkServer differs by more than 100 MiB, the Master moves one replicated block from the fullest to the emptiest.
+- **Shuffle**: `dfs_cli shuffle <prefix>` moves blocks of files under the prefix from the fullest to the emptiest server, one every 10 seconds, until none is left to move.
+- **Manual**: `dfs_cli move-block <path> <block_id> <source> <target>` moves one copy. `dfs_cli inspect <path>` lists a file's blocks and their locations.
+
+The balancer and shuffle move only replicated blocks; EC shards stay where they are.
+
+## Cold tier and EC conversion
+
+The Master leader scans its files every `TIERING_SCAN_INTERVAL_SECS` seconds (default 60):
+
+1. A replicated file that has been read at least once, and not read for `COLD_THRESHOLD_SECS` (default 604800, 7 days), moves to the cold tier: its ChunkServers move the blocks to their `--cold-storage-dir`. A ChunkServer started without that flag keeps the blocks where they are and logs a warning; the Master records the file as cold either way.
+2. A file that has been in the cold tier for more than `EC_THRESHOLD_SECS` (default 2592000, 30 days) is converted to erasure coding with `EC_DATA_SHARDS` data and `EC_PARITY_SHARDS` parity shards (default 6 and 3, which needs 9 live ChunkServers). A server holding the block encodes it and writes every shard under a new block id. Only then does the Master commit the change, and only if the file has not been overwritten in the meantime; after that the old replicas are deleted. This is modelled in `formal/tla/EcConvert.tla`.
+
+These settings are environment variables of the `master` binary.
+
+## Garbage collection
+
+Blocks that no version lists any more (overwritten or deleted files, aborted writes, unused multipart parts) are recorded as garbage. The leader deletes a garbage block once it has been garbage for more than `GC_GRACE_SECS` (default 3600), so that readers holding the old metadata can finish. It checks every `GC_INTERVAL_SECS` (default 60). The same pass aborts writes not completed within `STAGED_WRITE_TTL_SECS` (default 86400). This is modelled in `formal/tla/BlockGc.tla`.
+
+## Reads
+
+- The client tries a block's locations in order and uses the first that answers.
+- `ReadBlock` takes an `offset` and a `length` (0 means the rest of the block), so a range read fetches only the bytes it needs. The S3 gateway serves `Range` requests this way.
+- Each ChunkServer keeps an LRU cache of whole blocks it has read; `BLOCK_CACHE_SIZE` sets its size in blocks (default 100). Partial reads do not use the cache.
+- For an EC block the client fetches all shards in parallel and decodes the block if some are missing.
+
+## Trying it
+
+The default cluster has one Master per shard, four ChunkServers and an S3 gateway:
+
+```bash
+docker compose up -d --build
+CLI="docker exec dfs-master1-shard1 /app/dfs_cli --config-servers config-server:50050"
+
+docker exec dfs-master1-shard1 sh -c 'echo hello > /tmp/hello.txt'
+$CLI put /tmp/hello.txt /hello.txt
+$CLI inspect /hello.txt             # three locations
+docker compose stop chunkserver1-shard1
+$CLI get /hello.txt /tmp/out.txt    # still readable
+docker compose down -v
+```
+
+Docker tests for this document (run one at a time; containers have fixed names and ports):
+
+| Script | Checks |
+|--------|--------|
+| `test_scripts/replica_healing_test.sh` | a stopped ChunkServer's copy is replaced on a live server; the file reads back |
+| `test_scripts/move_block_test.sh` | a moved copy reaches the target and the source deletes its copy |
+| `test_scripts/erasure_coding_test.sh` | EC writes, reads, and reads with one ChunkServer down |
+| `test_scripts/ec_conversion_test.sh` | a cold file becomes EC, its old replicas are deleted, it reads back with a shard server down |
+| `test_scripts/block_gc_test.sh` | blocks of overwritten, deleted and aborted writes are deleted; blocks of renamed files are kept |
+| `test_scripts/chaos_test.sh` | reads succeed with one ChunkServer stopped |

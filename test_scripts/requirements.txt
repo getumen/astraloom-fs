@@ -1,0 +1,5 @@
+boto3
+botocore[crt]
+pyjwt
+cryptography
+awscli

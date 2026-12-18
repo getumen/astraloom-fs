@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "dfs/metaserver",
+    "dfs/chunkserver",
+    "dfs/client",
+    "dfs/s3_server",
+    "dfs/common",
+]
+
+[workspace.lints.clippy]
+# gRPC handlers and clients return tonic::Status (~176 bytes) as their error type by design.
+result_large_err = "allow"

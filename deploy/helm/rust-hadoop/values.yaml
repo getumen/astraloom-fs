@@ -1,0 +1,208 @@
+# Default values for rust-hadoop.
+# This is a YAML-formatted file.
+# Declare variables to be passed into your templates.
+
+image:
+  repository: rust-hadoop
+  pullPolicy: IfNotPresent
+  # Overrides the image tag whose default is the chart appVersion.
+  tag: "latest"
+
+# Mutual TLS for every internal connection (required: the servers do not start
+# without it). Each role has a Secret with ca.crt (the cluster CA), tls.crt and
+# tls.key, the layout cert-manager writes. A certificate grants its role by a
+# subjectAltName DNS name: master.dfs.internal, config.dfs.internal,
+# chunkserver.dfs.internal, client.dfs.internal (the S3 gateway) or
+# admin.dfs.internal (dfs_cli). See docs/internal_tls.md.
+tls:
+  # Secret names by role (master, config, chunkserver, client); the default is
+  # <fullname>-tls-<role>.
+  secrets: {}
+  # Issue the Secrets with cert-manager. Disabled: create them yourself.
+  #
+  # Every certificate the issuer signs is trusted by the cluster, with the
+  # roles its names give it. So the issuer must sign for this cluster only:
+  # by default the chart creates a CA of its own for the release (a
+  # self-signed Issuer, a CA certificate and an Issuer of that CA, all in
+  # the release namespace). Limit who may create Certificates or
+  # CertificateRequests for it, e.g. with cert-manager approver-policy; see
+  # docs/internal_tls.md.
+  certManager:
+    enabled: false
+    # Use this Issuer instead of the chart's own CA, e.g.
+    # { name: dfs-cluster-ca, kind: Issuer }. It must be an Issuer in the
+    # release namespace with a CA of its own, used for nothing else.
+    issuerRef: {}
+    # A ClusterIssuer is refused unless this is true: it usually signs for
+    # other workloads too, and the cluster would trust all of them.
+    allowClusterIssuer: false
+    duration: 2160h    # 90 days
+    renewBefore: 360h  # 15 days
+    caDuration: 87600h # 10 years, for the chart's own CA
+
+# Enable multi-Raft sharding architecture
+sharding:
+  enabled: true
+
+# Config Server (Meta-Shard) - Manages ShardMap
+configserver:
+  replicaCount: 1
+  port: 50050
+  httpPort: 8080
+  # Optional initial shard range layout (defaults to "=<metaserver.shardId>,/m=<metaserverShard2.shardId>")
+  initialLayout: ""
+  storage:
+    size: 1Gi
+    mountPath: /data
+    # StorageClass for persistent volumes (leave empty for default)
+    # For Rancher Desktop, use "local-path" (default provisioner)
+    storageClassName: ""
+  resources:
+    requests:
+      cpu: "100m"      # 0.1 CPU core - ShardMap management is lightweight
+      memory: "256Mi"  # 256 MB - Small metadata storage
+    limits:
+      cpu: "500m"      # 0.5 CPU core burst capacity
+      memory: "512Mi"  # 512 MB max memory
+
+# Metaserver Shard-1 (Range: "" to "/m")
+metaserver:
+  replicaCount: 1
+  port: 50051
+  httpPort: 8080
+  shardId: "shard-1"
+  storage:
+    size: 1Gi
+    mountPath: /data
+    # StorageClass for persistent volumes (leave empty for default)
+    # For Rancher Desktop, use "local-path" (default provisioner)
+    storageClassName: ""
+  resources:
+    requests:
+      cpu: "100m"      # 0.1 CPU core - Handles metadata operations and Raft consensus
+      memory: "256Mi"  # 256 MB - Metadata storage and Raft log
+    limits:
+      cpu: "500m"      # 0.5 CPU core burst for high load
+      memory: "512Mi"  # 512 MB max memory
+
+# Metaserver Shard-2 (Range: "/m" to "")
+metaserverShard2:
+  replicaCount: 1
+  port: 50061
+  httpPort: 8090
+  shardId: "shard-2"
+  storage:
+    size: 1Gi
+    mountPath: /data
+    # StorageClass for persistent volumes (leave empty for default)
+    # For Rancher Desktop, use "local-path" (default provisioner)
+    storageClassName: ""
+  resources:
+    requests:
+      cpu: "100m"      # 0.1 CPU core - Handles metadata operations and Raft consensus
+      memory: "256Mi"  # 256 MB - Metadata storage and Raft log
+    limits:
+      cpu: "500m"      # 0.5 CPU core burst for high load
+      memory: "512Mi"  # 512 MB max memory
+
+# Additional Metaserver shards beyond shard-1 and shard-2 (when sharding.enabled is true).
+# Each item supports: name, shardId, replicaCount, port, httpPort, storage, resources.
+# Example:
+# extraMetaserverShards:
+#   - name: shard3
+#     shardId: shard-3
+#     replicaCount: 3
+#     port: 50071
+#     httpPort: 8100
+extraMetaserverShards: []
+
+# ChunkServers - Data storage nodes
+chunkserver:
+  replicaCount: 1
+  port: 50053
+  httpPort: 8080
+  # Optional cold storage tier directory (e.g. "/data/cold")
+  coldStorageDir: ""
+  # Optional number of logical racks for rack-aware placement (0 disables --rack-id)
+  rackCount: 0
+  storage:
+    size: 2Gi
+    mountPath: /data
+    # StorageClass for persistent volumes (leave empty for default)
+    # For Rancher Desktop, use "local-path" (default provisioner)
+    storageClassName: ""
+  resources:
+    requests:
+      cpu: "100m"      # 0.1 CPU core - Handles data I/O operations
+      memory: "256Mi"  # 256 MB - Data caching and buffering
+    limits:
+      cpu: "500m"      # 0.5 CPU core for I/O intensive workloads
+      memory: "512Mi"  # 512 MB max for large data operations
+
+# S3 Server - S3-compatible API frontend
+s3server:
+  replicaCount: 1
+  port: 9000
+  httpPort: 9000
+  resources:
+    requests:
+      cpu: "100m"      # 0.1 CPU core - API gateway, stateless
+      memory: "128Mi"  # 128 MB - Request/response buffering
+    limits:
+      cpu: "500m"      # 0.5 CPU core for high request load
+      memory: "512Mi"  # 512 MB max memory
+  auth:
+    enabled: false
+    requireTls: false
+    oidc:
+      issuerUrl: "" # e.g. https://keycloak.example.com/realms/master
+      clientId: ""   # e.g. rust-hadoop-s3
+    sts:
+      signingKey: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" # 32 bytes hex
+    iamConfig: |
+      {
+        "Roles": [
+          {
+            "RoleName": "tenant-a-role",
+            "Arn": "arn:dfs:iam:::role/tenant-a-role",
+            "AssumeRolePolicyDocument": {
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Principal": { "Federated": "OIDC_ISSUER" },
+                  "Action": "sts:AssumeRoleWithWebIdentity",
+                  "Condition": {
+                    "ForAnyValue:StringEquals": {
+                      "OIDC_ISSUER:groups": ["tenant-a"]
+                    }
+                  }
+                }
+              ]
+            },
+            "Policies": [
+              {
+                "PolicyName": "TenantAReadWrite",
+                "PolicyDocument": {
+                  "Statement": [
+                    {
+                      "Effect": "Allow",
+                      "Action": ["s3:GetObject", "s3:PutObject", "s3:ListBucket"],
+                      "Resource": ["arn:dfs:s3:::tenant-a-*"]
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      }
+
+# Observability
+monitoring:
+  enabled: true
+  # Release name of the Prometheus Operator
+  prometheusRelease: prometheus
+  # Namespace where Prometheus is running
+  namespace: monitoring
+  # Interval for scraping metrics
+  interval: 30s

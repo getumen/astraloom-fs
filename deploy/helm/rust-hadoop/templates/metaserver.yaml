@@ -1,0 +1,128 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "rust-hadoop.fullname" . }}-metaserver-headless
+  labels:
+    {{- include "rust-hadoop.labels" . | nindent 4 }}
+    component: metaserver
+spec:
+  ports:
+    - port: {{ .Values.metaserver.port }}
+      name: api
+    - port: {{ .Values.metaserver.httpPort }}
+      name: http-metrics
+  clusterIP: None
+  selector:
+    {{- include "rust-hadoop.selectorLabels" . | nindent 4 }}
+    component: metaserver
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "rust-hadoop.fullname" . }}-metaserver
+  labels:
+    {{- include "rust-hadoop.labels" . | nindent 4 }}
+    component: metaserver
+spec:
+  serviceName: {{ include "rust-hadoop.fullname" . }}-metaserver-headless
+  replicas: {{ .Values.metaserver.replicaCount }}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      partition: 0
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      {{- include "rust-hadoop.selectorLabels" . | nindent 6 }}
+      component: metaserver
+  template:
+    metadata:
+      labels:
+        {{- include "rust-hadoop.selectorLabels" . | nindent 8 }}
+        component: metaserver
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchLabels:
+                  {{- include "rust-hadoop.selectorLabels" . | nindent 18 }}
+                  component: metaserver
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: metaserver
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - /bin/bash
+            - -c
+            - |
+              ID=${HOSTNAME##*-}
+              REPLICA_COUNT={{ .Values.metaserver.replicaCount }}
+              PEERS=""
+              for i in $(seq 0 $(($REPLICA_COUNT - 1))); do
+                if [ $i -ne $ID ]; then
+                  PEERS="${PEERS}$((i + 1))=https://{{ include "rust-hadoop.fullname" . }}-metaserver-$i.{{ include "rust-hadoop.fullname" . }}-metaserver-headless:{{ .Values.metaserver.httpPort }},"
+                fi
+              done
+              PEERS=${PEERS%,}
+              exec /app/master \
+                --ca-cert /certs/ca.crt --tls-cert /certs/tls.crt --tls-key /certs/tls.key \
+                --id $((ID + 1)) \
+                --addr 0.0.0.0:{{ .Values.metaserver.port }} \
+                --advertise-addr ${HOSTNAME}.{{ include "rust-hadoop.fullname" . }}-metaserver-headless:{{ .Values.metaserver.port }} \
+                --peers "${PEERS}" \
+                --storage-dir /data/raft \
+                --http-port {{ .Values.metaserver.httpPort }} \
+                --shard-id {{ .Values.metaserver.shardId }} \
+                --config-servers {{ include "rust-hadoop.configServers" . }}
+          ports:
+            - containerPort: {{ .Values.metaserver.port }}
+              name: api
+            - containerPort: {{ .Values.metaserver.httpPort }}
+              name: http-metrics
+          livenessProbe:
+            httpGet:
+              scheme: HTTPS
+              path: /health
+              port: {{ .Values.metaserver.httpPort }}
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              scheme: HTTPS
+              path: /health
+              port: {{ .Values.metaserver.httpPort }}
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          volumeMounts:
+            - name: tls
+              mountPath: /certs
+              readOnly: true
+            - name: data
+              mountPath: {{ .Values.metaserver.storage.mountPath }}
+          resources:
+            {{- toYaml .Values.metaserver.resources | nindent 12 }}
+      volumes:
+        - name: tls
+          secret:
+            secretName: {{ include "rust-hadoop.tlsSecret" (list . "master") }}
+            # Readable by the owner only; the containers run as root.
+            defaultMode: 0400
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ "ReadWriteOnce" ]
+        {{- if .Values.metaserver.storage.storageClassName }}
+        storageClassName: {{ .Values.metaserver.storage.storageClassName }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.metaserver.storage.size }}

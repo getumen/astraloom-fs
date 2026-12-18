@@ -1,0 +1,80 @@
+{{- $cm := .Values.tls.certManager }}
+{{- if $cm.enabled }}
+{{- $issuer := $cm.issuerRef }}
+{{- if $issuer.name }}
+{{- if and (eq ($issuer.kind | default "Issuer") "ClusterIssuer") (not $cm.allowClusterIssuer) }}
+{{- fail "tls.certManager.issuerRef is a ClusterIssuer: every certificate it signs, for any workload, would be trusted by the cluster. Use an Issuer of a CA dedicated to this cluster, or set tls.certManager.allowClusterIssuer=true if this ClusterIssuer signs for this cluster only." }}
+{{- end }}
+{{- else }}
+{{- $ca := printf "%s-cluster-ca" (include "rust-hadoop.fullname" .) }}
+{{- $issuer = dict "name" $ca "kind" "Issuer" "group" "cert-manager.io" }}
+# The cluster's own CA: a self-signed Issuer makes the CA certificate, and an
+# Issuer of that CA signs the role certificates. Its key is in the Secret
+# {{ $ca }}: whoever can read it can mint any role.
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $ca }}-selfsigned
+  labels:
+    {{- include "rust-hadoop.labels" . | nindent 4 }}
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $ca }}
+  labels:
+    {{- include "rust-hadoop.labels" . | nindent 4 }}
+spec:
+  isCA: true
+  secretName: {{ $ca }}
+  commonName: {{ include "rust-hadoop.fullname" . }} cluster CA
+  duration: {{ $cm.caDuration }}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: {{ $ca }}-selfsigned
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $ca }}
+  labels:
+    {{- include "rust-hadoop.labels" . | nindent 4 }}
+spec:
+  ca:
+    secretName: {{ $ca }}
+{{- end }}
+{{- range $role := list "master" "config" "chunkserver" "client" }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "rust-hadoop.tlsSecret" (list $ $role) }}
+  labels:
+    {{- include "rust-hadoop.labels" $ | nindent 4 }}
+spec:
+  secretName: {{ include "rust-hadoop.tlsSecret" (list $ $role) }}
+  commonName: {{ $role }}.dfs.internal
+  dnsNames:
+    - {{ $role }}.dfs.internal
+  usages:
+    - digital signature
+    - client auth
+    {{- if ne $role "client" }}
+    - server auth
+    {{- end }}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  duration: {{ $cm.duration }}
+  renewBefore: {{ $cm.renewBefore }}
+  issuerRef:
+    {{- toYaml $issuer | nindent 4 }}
+{{- end }}
+{{- end }}

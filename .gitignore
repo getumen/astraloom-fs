@@ -1,0 +1,14 @@
+/target
+*.log
+certs/
+corporate_ca.pem
+*.pem
+/vendor/
+.worktrees/
+.venv/
+
+# Python bytecode and local environment files
+__pycache__/
+*.pyc
+.env
+.env.*

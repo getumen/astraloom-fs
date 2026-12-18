@@ -1,0 +1,122 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "rust-hadoop.fullname" . }}-chunkserver
+  labels:
+    {{- include "rust-hadoop.labels" . | nindent 4 }}
+    component: chunkserver
+spec:
+  clusterIP: None
+  ports:
+    - port: {{ .Values.chunkserver.port }}
+      name: api
+    - port: {{ .Values.chunkserver.httpPort }}
+      name: http-metrics
+  selector:
+    {{- include "rust-hadoop.selectorLabels" . | nindent 4 }}
+    component: chunkserver
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "rust-hadoop.fullname" . }}-chunkserver
+  labels:
+    {{- include "rust-hadoop.labels" . | nindent 4 }}
+    component: chunkserver
+spec:
+  serviceName: {{ include "rust-hadoop.fullname" . }}-chunkserver
+  replicas: {{ .Values.chunkserver.replicaCount }}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      partition: 0
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      {{- include "rust-hadoop.selectorLabels" . | nindent 6 }}
+      component: chunkserver
+  template:
+    metadata:
+      labels:
+        {{- include "rust-hadoop.selectorLabels" . | nindent 8 }}
+        component: chunkserver
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchLabels:
+                  {{- include "rust-hadoop.selectorLabels" . | nindent 18 }}
+                  component: chunkserver
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: chunkserver
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - /bin/bash
+            - -c
+            - |
+              {{- if and .Values.chunkserver.rackCount (gt (int .Values.chunkserver.rackCount) 0) }}
+              IDX=${HOSTNAME##*-}
+              RACK="rack-$((IDX % {{ .Values.chunkserver.rackCount }}))"
+              {{- end }}
+              exec /app/chunkserver \
+                --ca-cert /certs/ca.crt --tls-cert /certs/tls.crt --tls-key /certs/tls.key \
+                --addr 0.0.0.0:{{ .Values.chunkserver.port }} \
+                --advertise-addr ${HOSTNAME}.{{ include "rust-hadoop.fullname" . }}-chunkserver:{{ .Values.chunkserver.port }} \
+                --config-servers {{ include "rust-hadoop.configServers" . }} \
+                --storage-dir /data/chunks \
+                {{- if .Values.chunkserver.coldStorageDir }}
+                --cold-storage-dir {{ .Values.chunkserver.coldStorageDir }} \
+                {{- end }}
+                {{- if and .Values.chunkserver.rackCount (gt (int .Values.chunkserver.rackCount) 0) }}
+                --rack-id "${RACK}" \
+                {{- end }}
+                --http-port {{ .Values.chunkserver.httpPort }}
+          ports:
+            - containerPort: {{ .Values.chunkserver.port }}
+              name: api
+            - containerPort: {{ .Values.chunkserver.httpPort }}
+              name: http-metrics
+          livenessProbe:
+            tcpSocket:
+              port: {{ .Values.chunkserver.port }}
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            tcpSocket:
+              port: {{ .Values.chunkserver.port }}
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          volumeMounts:
+            - name: tls
+              mountPath: /certs
+              readOnly: true
+            - name: data
+              mountPath: {{ .Values.chunkserver.storage.mountPath }}
+          resources:
+            {{- toYaml .Values.chunkserver.resources | nindent 12 }}
+      volumes:
+        - name: tls
+          secret:
+            secretName: {{ include "rust-hadoop.tlsSecret" (list . "chunkserver") }}
+            # Readable by the owner only; the containers run as root.
+            defaultMode: 0400
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ "ReadWriteOnce" ]
+        {{- if .Values.chunkserver.storage.storageClassName }}
+        storageClassName: {{ .Values.chunkserver.storage.storageClassName }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.chunkserver.storage.size }}
