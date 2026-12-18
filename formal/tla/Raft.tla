@@ -36,14 +36,17 @@
      makes the receiver a follower of the term. If the entry at prev has
      prev's term, the entries are compared in order; at the first that is
      missing or has another term the log is cut there and the rest is
-     appended (matching entries and a longer log are kept). The commit index
+     appended (matching entries and a longer log are kept); a refusal
+     carries the follower's commit index. The commit index
      moves up to min(leaderCommit, prev + number of entries): only the entries
      the request covers are known to match the leader's (CommitToPrefix);
    - handle_append_reply and advance_commit: a reply of the leader's term
      raises nextIndex to match + 1 and matchIndex to match (success; a
      reply that crossed a later one does not lower them), or
      decrements nextIndex, to the snapshot's last index below the first
-     entry after it (failure); a reply of a higher term makes the leader a
+     entry after it, but never below the follower's commit index + 1, which
+     a refusal carries and which raises matchIndex (failure); a reply of a
+     higher term makes the leader a
      follower. The leader then takes the largest index stored on a majority
      of its configuration (its own last index counted) and commits it if it
      is newer than its commit index and of the current term;
@@ -109,7 +112,13 @@
    - a successful AppendEntries reply, or an InstallSnapshot reply, of the
      leader's term acks the reads of that term whose round is not above the
      reply's;
-   - a read acked by a majority is served by its node as soon as the node's
+   - a read is confirmed once its acks form a majority (a joint one during
+     a change) of the leader's configuration at the time of the last ack;
+     it stays confirmed when the configuration changes after (PendingRead
+     ::ack latches `confirmed`): those acks show that no leader of a later
+     term existed when the round was sent (dissertation 6.4), whatever
+     configuration follows;
+   - a confirmed read is served by its node as soon as the node's
      applied index reaches the read's index, whatever the node's role by
      then (RaftNode::check_read_indices);
    - a leader that steps down fails its reads, and a restart loses them.
@@ -365,9 +374,9 @@ BecomeLeader(s, i) ==
                               ELSE NoChange]
     IN AdvanceCommit(s1, i)
 
-\* check_read_indices: a read acked by a majority whose index the node has
-\* applied is served.
-Ready(s, r) == JointQuorum(s.config, r.acks) /\ s.commit >= r.index
+\* check_read_indices: a confirmed read whose index the node has applied is
+\* served.
+Ready(s, r) == r.confirmed /\ s.commit >= r.index
 Serve(s) == [s EXCEPT !.reads = {r \in @ : ~Ready(s, r)}]
 ServedBy(s) == {<<r.index, r.need>> : r \in {r \in s.reads : Ready(s, r)}}
 
@@ -412,7 +421,13 @@ Timeout(i) ==
    that heard from a leader recently tells apart (it ignores the others, as
    a lost message). *)
 TimeoutNow(i) ==
-    /\ Cardinality(Members(srv[i].config)) > 1
+    \* The code's guard (handle_timeout_now): the sender is another voter of
+    \* the receiver's configuration and the message carries the receiver's
+    \* term, so the sender was in that term when it sent it and is in it or
+    \* a later one now; the receiver is a voter that is not the leader
+    \* (Timeout). The model has no TimeoutNow message, so any such voter
+    \* stands for the sender.
+    /\ \E j \in Members(srv[i].config) \ {i} : srv[j].term >= srv[i].term
     /\ Timeout(i)
 
 (* check_quorum: a leader that has not heard from a majority of its
@@ -647,11 +662,9 @@ HandleAppendEntries(i, m, rest) ==
                         ELSE LastIndex(s2)
              c1 == IF ok /\ Min(m.commit, covered) > s.commit
                      THEN Min(m.commit, covered) ELSE s.commit
-             match == IF ok THEN m.prevIndex + Len(m.entries)
-                      ELSE IF m.prevIndex < s.snap THEN s.snap
-                      ELSE IF m.prevIndex = s.snap THEN 0
-                      ELSE IF m.prevIndex <= LastIndex(s) THEN m.prevIndex
-                      ELSE s.snap
+             \* A refusal carries the follower's commit index: its entries
+             \* up to there are the leader's (LeaderCompleteness).
+             match == IF ok THEN m.prevIndex + Len(m.entries) ELSE s.commit
          IN /\ Committing(i, [s2 EXCEPT !.commit = c1], s.commit, m.term)
             /\ messages' = rest \cup
                   {[type |-> "AppendEntriesReply", term |-> m.term, success |-> ok,
@@ -664,7 +677,9 @@ Known(s, j) == j \in s.peers /\ j \in Members(s.config) \cup s.nonVoting
 \* PendingRead::ack for the leader's reads.
 AckReads(s, m) ==
     {IF r.term = m.term /\ (m.round >= r.round \/ ~ReadRounds)
-       THEN [r EXCEPT !.acks = @ \cup {m.src}] ELSE r : r \in s.reads}
+       THEN [r EXCEPT !.acks = @ \cup {m.src},
+                      !.confirmed = @ \/ JointQuorum(s.config, r.acks \cup {m.src})]
+       ELSE r : r \in s.reads}
 
 (* handle_append_reply, catch-up progress, read acks, then advance_commit *)
 HandleAppendReply(i, m, rest) ==
@@ -686,8 +701,11 @@ HandleAppendReply(i, m, rest) ==
                                                         CatchUpRounds)]
                                    ELSE s.progress[k]],
                               !.reads = AckReads(s, m)]
-                      ELSE [s EXCEPT !.next[j] = IF @ > s.snap + 1 THEN @ - 1
-                                                 ELSE IF s.snap > 0 THEN s.snap ELSE @]
+                      ELSE LET match == Max({s.match[j], m.match})
+                               back == IF s.next[j] > s.snap + 1 THEN s.next[j] - 1
+                                       ELSE IF s.snap > 0 THEN s.snap ELSE s.next[j]
+                           IN [s EXCEPT !.match[j] = match,
+                                        !.next[j] = Max({back, match + 1})]
             IN /\ Committing(i, AdvanceCommit(s1, i), s.commit, s.term)
                /\ UNCHANGED elected
           ELSE IF m.term > s.term
@@ -776,16 +794,20 @@ NoOpIndex(s) ==
 ReadIndex(i) ==
     LET s == srv[i]
         index == IF ReadAfterNoOp THEN Max({s.commit, NoOpIndex(s)}) ELSE s.commit
+        s1 == [s EXCEPT !.readRound = @ + 1,
+                        !.reads = @ \cup
+                          {[term |-> s.term, round |-> s.readRound + 1,
+                            index |-> index, need |-> MaxCommitted,
+                            acks |-> {i},
+                            confirmed |-> JointQuorum(s.config, {i})]}]
     IN /\ s.role = "Leader"
        /\ counts.reads < MaxReads
        /\ counts' = [counts EXCEPT !.reads = @ + 1]
-       /\ srv' = [srv EXCEPT ![i] =
-                    [s EXCEPT !.readRound = @ + 1,
-                              !.reads = @ \cup
-                                {[term |-> s.term, round |-> s.readRound + 1,
-                                  index |-> index, need |-> MaxCommitted,
-                                  acks |-> {i}]}]]
-       /\ UNCHANGED <<messages, elected, committed, served>>
+       \* A leader that is a majority alone serves the read at once
+       \* (check_read_indices on GetReadIndex).
+       /\ srv' = [srv EXCEPT ![i] = Serve(s1)]
+       /\ served' = served \cup ServedBy(s1)
+       /\ UNCHANGED <<messages, elected, committed>>
 
 Next ==
     \/ \E i \in Servers : \/ ReadIndex(i) \/ Timeout(i) \/ TimeoutNow(i) \/ CheckQuorum(i)

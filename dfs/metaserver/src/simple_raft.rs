@@ -682,6 +682,8 @@ pub struct AppendEntriesArgs {
 pub struct AppendEntriesReply {
     pub term: u64,
     pub success: bool,
+    /// On success the last index the request covered; on a refusal the
+    /// follower's commit index, which the leader's log holds too.
     pub match_index: usize,
     pub peer_id: usize,
     /// The request's read_round.
@@ -1635,15 +1637,14 @@ impl RaftCore {
 
             // Check if prev_log_index is in snapshot
             if args.prev_log_index < self.last_included_index {
-                // Leader's prev_log_index is older than our snapshot,
-                // meaning we are ahead. This should not happen if leader is healthy.
-                // Or, leader needs to send a snapshot.
-                tracing::warn!(
-                    "Node {} (F) prev_log_index {} < last_included_index {}. Leader needs to send snapshot.",
+                // The entries up to the snapshot are committed, so the
+                // leader holds them: the refusal's commit index (below)
+                // moves its nextIndex past them.
+                tracing::info!(
+                    "Node {} (F) prev_log_index {} < last_included_index {}: refused with the commit index.",
                     self.id, args.prev_log_index, self.last_included_index
                 );
                 success = false;
-                match_index = self.last_included_index; // Suggest leader to send snapshot from here
             } else if args.prev_log_index == self.last_included_index {
                 // Prev log is the snapshot point
                 success = args.prev_log_term == self.last_included_term;
@@ -1753,15 +1754,19 @@ impl RaftCore {
                         args.prev_log_term
                     );
                     success = false;
-                    match_index = self.last_included_index; // Fallback to snapshot index
-                    if prev_log_index_local < self.log.len() {
-                        match_index = self.last_included_index + prev_log_index_local;
-                    }
                 }
             }
 
             if success {
                 self.refresh_config();
+            } else {
+                // A refusal tells the leader the follower's commit index:
+                // its entries up to there are committed, so the leader's
+                // match them (leader completeness). Without it a leader
+                // whose nextIndex fell below the follower's snapshot (two
+                // refusals of one prev, crossed) would retry entries the
+                // follower refuses for ever.
+                match_index = self.commit_index;
             }
             // Only the entries this request covers are known to match the
             // leader's: an entry after them may be a deposed leader's that
@@ -1828,6 +1833,9 @@ impl RaftCore {
                         self.match_index[peer_idx]
                     );
                 } else {
+                    // The peer holds the leader's entries up to its commit
+                    // index (the refusal's match_index).
+                    self.match_index[peer_idx] = self.match_index[peer_idx].max(reply.match_index);
                     // Decrement next_index and retry. Below the first entry
                     // after the snapshot the peer needs the snapshot:
                     // next_index at the snapshot's last index sends it
@@ -1845,6 +1853,9 @@ impl RaftCore {
                             self.id, reply.peer_id, self.last_included_index
                         );
                     }
+                    // Never below what the peer is known to hold.
+                    self.next_index[peer_idx] =
+                        self.next_index[peer_idx].max(self.match_index[peer_idx] + 1);
                 }
             } else {
                 tracing::warn!(
@@ -5048,6 +5059,61 @@ mod tests {
         };
         follower.handle_append_entries(&older, &db).unwrap();
         assert_eq!(follower.commit_index, 4, "the commit index went back");
+    }
+
+    /// The audit's case: a follower with a snapshot at 3 refuses two
+    /// requests of one prev (a heartbeat and an AppendEntries, crossed),
+    /// and the leader, which has no snapshot, takes nextIndex down to 1.
+    /// Its refusals carry its commit index, and nextIndex never goes below
+    /// it again; on the code before it stayed at 1, refused for ever.
+    #[test]
+    fn test_a_refusal_keeps_next_index_above_the_followers_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open_default(dir.path()).unwrap();
+        let mut follower = leader_with_entries(&db, 5);
+        follower.role = Role::Follower;
+        follower.commit_index = 3;
+        follower.last_included_index = 3;
+        follower.last_included_term = 1;
+        follower.log.drain(1..4);
+        let refused = follower
+            .handle_append_entries(
+                &AppendEntriesArgs {
+                    term: 1,
+                    leader_id: 2,
+                    prev_log_index: 1,
+                    prev_log_term: 1,
+                    entries: vec![],
+                    leader_commit: 3,
+                    leader_address: member(2).1,
+                    read_round: 0,
+                },
+                &db,
+            )
+            .unwrap();
+        assert!(!refused.success);
+        assert_eq!(refused.match_index, 3, "the follower's commit index");
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open_default(dir.path()).unwrap();
+        let mut leader = leader_with_entries(&db, 5);
+        let to_2 = leader.peer_index(2).unwrap();
+        leader.next_index[to_2] = 2;
+        leader.match_index[to_2] = 0;
+        let reply = AppendEntriesReply {
+            term: 1,
+            success: false,
+            match_index: 3,
+            peer_id: 2,
+            read_round: 0,
+        };
+        leader.handle_append_reply(&reply, &db);
+        leader.handle_append_reply(&reply, &db);
+        assert_eq!(leader.match_index[to_2], 3);
+        assert_eq!(
+            leader.next_index[to_2], 4,
+            "stuck below the follower's snapshot"
+        );
     }
 
     /// A heartbeat's reply (match 2) that arrives after the reply to the

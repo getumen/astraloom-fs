@@ -219,8 +219,8 @@ for mode in checkThenDelete noCommitCheck; do
 done
 
 # Raft: millions of states, so these runs use every core.
-for cfg in RaftSmall Raft RaftReadSmall RaftRead RaftMembershipSmall RaftMembership RaftMembershipOneTerm \
-    RaftSnapshotSmall RaftSnapshot; do
+for cfg in RaftSmall Raft RaftReadSmall RaftRead RaftReadMembership RaftMembershipSmall RaftMembership \
+    RaftMembershipOneTerm RaftSnapshotSmall RaftSnapshot; do
     java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers auto -metadir "$tmp/$cfg" \
         -config "$root/formal/tla/$cfg.cfg" "$root/formal/tla/Raft.tla"
 done

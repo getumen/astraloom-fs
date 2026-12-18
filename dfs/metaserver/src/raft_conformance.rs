@@ -114,7 +114,7 @@ fn bounds() -> Vec<Bounds> {
             Bounds {
                 name: "RaftSmall",
                 partial_appends: true,
-                tlc_states: 366_969,
+                tlc_states: 238_710,
                 ..BASE
             },
         ),
@@ -125,7 +125,7 @@ fn bounds() -> Vec<Bounds> {
                 partial_appends: true,
                 max_term: 1,
                 max_reads: 1,
-                tlc_states: 151_657,
+                tlc_states: 92_005,
                 ..BASE
             },
         ),
@@ -138,7 +138,7 @@ fn bounds() -> Vec<Bounds> {
                 init_members: 2,
                 max_config_changes: 1,
                 max_in_flight: 1,
-                tlc_states: 46_003,
+                tlc_states: 43_450,
                 ..BASE
             },
         ),
@@ -149,7 +149,7 @@ fn bounds() -> Vec<Bounds> {
                 partial_appends: true,
                 max_term: 1,
                 max_snapshots: 1,
-                tlc_states: 81_911,
+                tlc_states: 39_741,
                 ..BASE
             },
         ),
@@ -159,7 +159,7 @@ fn bounds() -> Vec<Bounds> {
                 name: "Raft",
                 max_term: 3,
                 max_restarts: 1,
-                tlc_states: 3_861_157,
+                tlc_states: 2_502_206,
                 ..BASE
             },
         ),
@@ -170,7 +170,7 @@ fn bounds() -> Vec<Bounds> {
                 max_log_len: 2,
                 max_reads: 1,
                 quorum_step_down: false,
-                tlc_states: 12_951_036,
+                tlc_states: 4_044_725,
                 ..BASE
             },
         ),
@@ -184,7 +184,7 @@ fn bounds() -> Vec<Bounds> {
                 max_config_changes: 1,
                 max_snapshots: 1,
                 max_in_flight: 1,
-                tlc_states: 660_913,
+                tlc_states: 640_623,
                 ..BASE
             },
         ),
@@ -196,7 +196,21 @@ fn bounds() -> Vec<Bounds> {
                 max_log_len: 3,
                 init_members: 2,
                 max_config_changes: 1,
-                tlc_states: 64_759,
+                tlc_states: 27_665,
+                ..BASE
+            },
+        ),
+        (
+            true,
+            Bounds {
+                name: "RaftReadMembership",
+                partial_appends: true,
+                max_log_len: 3,
+                init_members: 2,
+                max_config_changes: 1,
+                max_in_flight: 1,
+                max_reads: 1,
+                tlc_states: 265_932,
                 ..BASE
             },
         ),
@@ -205,7 +219,7 @@ fn bounds() -> Vec<Bounds> {
             Bounds {
                 name: "RaftSnapshot",
                 max_snapshots: 1,
-                tlc_states: 804_581,
+                tlc_states: 408_513,
                 ..BASE
             },
         ),
@@ -649,8 +663,9 @@ impl Stats {
     }
 }
 
-/// A pending read as the model sees it: term, round, index, need, acks.
-type ReadState = (u64, u64, usize, usize, Vec<usize>);
+/// A pending read as the model sees it: term, round, index, need, acks,
+/// confirmed.
+type ReadState = (u64, u64, usize, usize, Vec<usize>, bool);
 
 /// A membership change in progress as the model sees it: None, Adding
 /// server, or Joint index target.
@@ -789,7 +804,7 @@ impl World {
             .map(|(r, need)| {
                 let mut acks: Vec<usize> = r.acks.iter().map(|&n| rename(n)).collect();
                 acks.sort_unstable();
-                (r.term, r.round, r.read_index, *need, acks)
+                (r.term, r.round, r.read_index, *need, acks, r.confirmed)
             })
             .collect();
         reads.sort_unstable();
@@ -1178,7 +1193,9 @@ fn successors(w: &World, b: &Bounds) -> Vec<(Step, World, Events)> {
                 .cluster_config
                 .all_members()
                 .into_keys()
-                .filter(|&n| n != i)
+                // The model's guard: another voter of the receiver's
+                // configuration, in the receiver's term or a later one.
+                .filter(|&n| n != i && w.nodes[n - 1].core.current_term >= term)
                 .min();
             let allowed = !leader && core.is_voter() && sender.is_some();
             let mut v = w.clone();
