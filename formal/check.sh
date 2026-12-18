@@ -28,7 +28,7 @@ fi
 
 java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/shard-epoch" \
     -config "$root/formal/tla/ShardEpoch.cfg" "$root/formal/tla/ShardEpoch.tla"
-for variant in Shared:LeaderNotFencedByOtherShard Unfenced:NoStaleAdmit; do
+for variant in Shared:LeaderNotFencedByOtherShard Unfenced:NoStaleAdmit AnyNode:LeaderNotFencedByNonLeader; do
     mode=${variant%%:*}
     invariant=${variant#*:}
     set +e

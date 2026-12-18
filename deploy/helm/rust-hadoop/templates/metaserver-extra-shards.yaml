@@ -83,6 +83,7 @@ spec:
                 --id $((ID + 1)) \
                 --addr 0.0.0.0:{{ $port }} \
                 --advertise-addr ${HOSTNAME}.{{ $fullname }}-{{ $component }}-headless:{{ $port }} \
+                --raft-url https://${HOSTNAME}.{{ $fullname }}-{{ $component }}-headless:{{ $httpPort }} \
                 --peers "${PEERS}" \
                 --storage-dir /data/raft \
                 --http-port {{ $httpPort }} \

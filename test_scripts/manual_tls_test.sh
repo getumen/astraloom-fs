@@ -51,6 +51,7 @@ RUST_LOG=info ./target/debug/config_server \
     --id 1 \
     --addr 127.0.0.1:50050 \
     --http-port 8080 \
+    --raft-url https://127.0.0.1:8080 \
     --storage-dir /tmp/config_server_tls \
     --initial-layout "=shard-0" \
     $(tls_flags config) \
@@ -65,6 +66,7 @@ RUST_LOG=info ./target/debug/master \
     --id 1 \
     --addr 127.0.0.1:50051 \
     --http-port 8081 \
+    --raft-url https://127.0.0.1:8081 \
     --storage-dir /tmp/master_tls \
     --config-servers 127.0.0.1:50050 \
     --shard-id shard-0 \

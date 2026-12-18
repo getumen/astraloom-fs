@@ -912,7 +912,7 @@ impl HttpAccess {
     };
     /// A Config Server's HTTP port: Raft from Config Servers.
     pub const CONFIG_SERVER: HttpAccess = HttpAccess {
-        open: &["/shards"],
+        open: &["/raft/state", "/shards"],
         roles: &[Role::ConfigServer],
     };
     /// A ChunkServer's HTTP port: observability only.

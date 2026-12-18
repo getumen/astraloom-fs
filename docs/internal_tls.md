@@ -56,7 +56,7 @@ Masters, Config Servers and ChunkServers serve HTTPS on their `--http-port`. A c
 
 So a Prometheus scraper or a Kubernetes probe needs no client certificate, but must speak HTTPS and, to verify the server, trust the cluster CA and expect the role name (`tls_config.server_name: master.dfs.internal`). The observability endpoints are readable by anyone who can reach the port: they show Raft state, the ShardMap and file counts, not file data.
 
-Raft peers in `--peers` are `https://` URLs of the peers' HTTP ports (`2=https://host:8080`).
+Raft peers in `--peers` are `https://` URLs of the peers' HTTP ports (`2=https://host:8080`), and `--raft-url` is the node's own (`https://host:8080`).
 
 ## Issuing certificates
 

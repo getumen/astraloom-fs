@@ -2716,14 +2716,30 @@ impl RpcsInFlight {
     }
 }
 
+/// How a node takes part in its cluster when its log and snapshot have no
+/// configuration.
+#[derive(Debug, Clone)]
+pub enum Start {
+    /// An initial member of a new cluster: its own Raft URL and the other
+    /// initial members, by id and Raft URL. Every member's entry of the
+    /// configuration is its Raft URL, its own included: the leader
+    /// replicates the configuration, and the others send Raft RPCs to the
+    /// URLs it names.
+    Member {
+        raft_url: String,
+        peers: Vec<(usize, String)>,
+    },
+    /// Started to be added to a running cluster: it has no initial
+    /// members, and it is not a voter until a configuration in its log or
+    /// snapshot names it (with the URL the add gave).
+    Join,
+}
+
 pub struct RaftNodeConfig {
     pub id: usize,
-    /// The other initial members ("ID=URL"), for a node of a new cluster.
-    pub peers: Vec<String>,
-    /// The node starts to be added to a running cluster: it has no
-    /// initial members (`peers` is empty), and it is not a voter until a
-    /// configuration in its log or snapshot names it.
-    pub join: bool,
+    pub start: Start,
+    /// The gRPC address clients are redirected to when this node leads; not
+    /// a Raft URL.
     pub client_address: String,
     pub storage_dir: String,
     pub app_state: Arc<Mutex<AppState>>,
@@ -3612,6 +3628,40 @@ pub(crate) fn apply_config_command(config_state: &mut ConfigStateInner, cmd: &Co
     }
 }
 
+/// Checks that `url` names a node's Raft endpoint as peers reach it: an
+/// https URL with a host and nothing after the port, to which "/raft/..."
+/// paths are appended. A configuration entry is replicated to every member,
+/// and every member sends Raft RPCs to the URLs it names, so an entry that
+/// is not one (a gRPC address such as "10.0.0.1:50051") cuts its node off.
+pub fn check_raft_url(url: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|e| format!("not a URL ({}): give https://HOST:PORT", e))?;
+    if parsed.scheme() != "https" {
+        return Err(format!(
+            "scheme '{}' is not https: give https://HOST:PORT",
+            parsed.scheme()
+        ));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err("no host: give https://HOST:PORT".to_string());
+    }
+    // The url crate drops a default port (443), so look at the text too.
+    let explicit_443 = url.rsplit_once(':').is_some_and(|(_, port)| port == "443");
+    if parsed.port().is_none() && !explicit_443 {
+        return Err("no port: give https://HOST:PORT".to_string());
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.path() != "/"
+        || url.ends_with('/')
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("only https://HOST:PORT, with nothing after the port".to_string());
+    }
+    Ok(())
+}
+
 impl RaftNode {
     /// The configuration a node starts with when its log and snapshot have
     /// none: the initial members of a new cluster (its peers and itself),
@@ -3619,20 +3669,15 @@ impl RaftNode {
     /// that it neither campaigns nor counts itself before the cluster adds
     /// it. A joining node that counted its command-line peers could form a
     /// majority disjoint from the cluster's if they were wrong.
-    pub fn initial_config(
-        id: usize,
-        client_address: &str,
-        peers: Vec<(usize, String)>,
-        join: bool,
-    ) -> ClusterConfiguration {
-        assert!(
-            !join || peers.is_empty(),
-            "a node started to join a cluster has no initial members: give --join or --peers"
-        );
-        let mut members: HashMap<usize, String> = peers.into_iter().collect();
-        if !join {
-            members.insert(id, client_address.to_string());
-        }
+    pub fn initial_config(id: usize, start: &Start) -> ClusterConfiguration {
+        let members = match start {
+            Start::Member { raft_url, peers } => {
+                let mut members: HashMap<usize, String> = peers.iter().cloned().collect();
+                members.insert(id, raft_url.clone());
+                members
+            }
+            Start::Join => HashMap::new(),
+        };
         ClusterConfiguration::Simple {
             members,
             version: 0,
@@ -3642,8 +3687,7 @@ impl RaftNode {
     pub fn new(config: RaftNodeConfig) -> Self {
         let RaftNodeConfig {
             id,
-            peers,
-            join,
+            start,
             client_address,
             storage_dir,
             app_state,
@@ -3651,21 +3695,6 @@ impl RaftNode {
             self_tx,
             http_client,
         } = config;
-        // Peers are "ID=URL" or a bare URL whose node ID is derived from a
-        // Kubernetes-style hostname (see extract_node_id_from_address).
-        let parsed_peers: Vec<(usize, String)> = peers
-            .iter()
-            .map(|p| {
-                Self::parse_peer(p).unwrap_or_else(|| {
-                    panic!(
-                        "Cannot determine the Raft node ID of peer '{}': use ID=URL \
-                         (e.g. 2=https://host:8080) or a metaserver-N/configserver-N hostname",
-                        p
-                    )
-                })
-            })
-            .collect();
-
         let path = format!("{}/raft_node_{}", storage_dir, id);
         let db = DB::open_default(&path).expect("Failed to open RocksDB");
         let db = Arc::new(db);
@@ -3676,7 +3705,7 @@ impl RaftNode {
 
         // The configuration of the log or the snapshot, or the initial
         // members if neither has one (RaftCore::new).
-        let initial_config = Self::initial_config(id, &client_address, parsed_peers, join);
+        let initial_config = Self::initial_config(id, &start);
         let core = RaftCore::new(id, client_address, persisted, initial_config);
 
         let mut server_roles = HashMap::new();
@@ -3709,14 +3738,32 @@ impl RaftNode {
         }
     }
 
-    /// Extract node ID from peer address
-    ///
-    /// Expected formats:
-    /// - http://...-configserver-0...:8080 -> ID 1
-    /// - http://...-configserver-1...:8080 -> ID 2
-    /// - http://...-metaserver-0...:8080 -> ID 1
-    ///
-    /// The function extracts the pod index and adds 1 to get the node ID
+    /// The initial members a node is started with: its own Raft URL and its
+    /// peers' specs ("ID=URL" or a bare URL with a Kubernetes-style
+    /// hostname, see `parse_peer`), every URL checked by `check_raft_url`.
+    pub fn member_start(id: usize, raft_url: &str, peers: &[String]) -> Result<Start, String> {
+        check_raft_url(raft_url).map_err(|e| format!("--raft-url: {}", e))?;
+        let mut parsed = Vec::with_capacity(peers.len());
+        for spec in peers {
+            let (peer_id, url) = Self::parse_peer(spec).ok_or_else(|| {
+                format!(
+                    "Cannot determine the Raft node ID of peer '{}': use ID=URL \
+                     (e.g. 2=https://host:8080) or a metaserver-N/configserver-N hostname",
+                    spec
+                )
+            })?;
+            check_raft_url(&url).map_err(|e| format!("peer '{}': {}", spec, e))?;
+            if peer_id == id || parsed.iter().any(|(p, _)| *p == peer_id) {
+                return Err(format!("peer '{}': node {} is given twice", spec, peer_id));
+            }
+            parsed.push((peer_id, url));
+        }
+        Ok(Start::Member {
+            raft_url: raft_url.to_string(),
+            peers: parsed,
+        })
+    }
+
     /// Parse a peer spec: "ID=URL" (explicit node ID) or a bare URL whose ID is
     /// derived from a Kubernetes-style hostname. Returns None if no ID can be found.
     pub fn parse_peer(spec: &str) -> Option<(usize, String)> {
@@ -3728,6 +3775,8 @@ impl RaftNode {
         Self::extract_node_id_from_address(spec).map(|id| (id, spec.to_string()))
     }
 
+    /// The node id of a Kubernetes-style hostname: pod index N of
+    /// "...-metaserver-N..." or "...-configserver-N..." is node N + 1.
     fn extract_node_id_from_address(address: &str) -> Option<usize> {
         // Look for patterns like "configserver-N" or "metaserver-N"
         for pattern in &["configserver-", "metaserver-"] {
@@ -4020,14 +4069,34 @@ impl RaftNode {
     /// fail its pending requests before their indices are applied.
     fn after_core(&mut self) {
         // Leader bookkeeping (membership changes) is the core's.
-        if self.core.take_elected() {
+        let elected = self.core.take_elected();
+        if elected {
             self.reply_times.start(Instant::now());
             self.snapshots_in_flight.clear();
             self.appends_in_flight.clear();
             self.heartbeats_in_flight.clear();
         }
-        if let Some(leader_hint) = self.core.take_stepped_down() {
+        let stepped_down = self.core.take_stepped_down();
+        let changed = elected || stepped_down.is_some();
+        if let Some(leader_hint) = stepped_down {
             self.on_stepped_down(leader_hint);
+        }
+        if changed {
+            let term = if self.core.role == Role::Leader {
+                self.core.current_term
+            } else {
+                0
+            };
+            self.set_leadership(term);
+        }
+    }
+
+    /// Tells the Master's state that this node leads in `term` (0: no
+    /// longer leads): only a leader queues ChunkServer commands and answers
+    /// their heartbeats with its term (MasterState::set_leadership).
+    fn set_leadership(&self, term: u64) {
+        if let AppState::Master(ref mut state) = *self.app_state.lock().expect("Mutex poisoned") {
+            state.set_leadership(term);
         }
     }
 
@@ -4304,8 +4373,15 @@ impl RaftNode {
                 }
                 let result = match change {
                     MembershipChange::Add { server_id, address } => {
-                        self.handle_add_servers_request(HashMap::from([(server_id, address)]))
-                            .await
+                        match check_raft_url(&address) {
+                            Ok(()) => {
+                                self.handle_add_servers_request(HashMap::from([(
+                                    server_id, address,
+                                )]))
+                                .await
+                            }
+                            Err(e) => Err(format!("server address '{}': {}", address, e)),
+                        }
                     }
                     MembershipChange::Remove { server_id } => {
                         self.handle_remove_servers_request(vec![server_id]).await
@@ -5478,7 +5554,7 @@ mod tests {
 
     #[test]
     fn test_a_server_to_be_added_does_not_campaign() {
-        let initial = RaftNode::initial_config(4, &member(4).1, vec![], true);
+        let initial = RaftNode::initial_config(4, &Start::Join);
         let dir = tempfile::tempdir().unwrap();
         let db = DB::open_default(dir.path()).unwrap();
         let mut core = boot_core(4, &db, &initial);
@@ -5723,9 +5799,11 @@ mod tests {
         let (tx, rx) = mpsc::channel(1024);
         let mut node = RaftNode::new(RaftNodeConfig {
             id: 1,
-            peers: vec![format!("2={}", peer_urls[0]), format!("3={}", peer_urls[1])],
-            join: false,
-            client_address: "http://127.0.0.1:1".to_string(),
+            start: Start::Member {
+                raft_url: "http://127.0.0.1:1".to_string(),
+                peers: vec![(2, peer_urls[0].to_string()), (3, peer_urls[1].to_string())],
+            },
+            client_address: "127.0.0.1:2".to_string(),
             storage_dir: dir.to_str().unwrap().to_string(),
             app_state: Arc::new(Mutex::new(AppState::Master(MasterState::default()))),
             inbox: rx,
@@ -6257,6 +6335,192 @@ mod tests {
         );
     }
 
+    /// A Master's healer and scanners may have queued ChunkServer commands
+    /// and tracked copies as a follower, or as the leader of an earlier term.
+    /// None of them was sent under the new term, so a node that becomes
+    /// leader (or steps down) drops them: kept, they would hold back the
+    /// repair of an under-replicated block until they expire (10 min).
+    #[tokio::test]
+    async fn test_leadership_changes_drop_the_chunkserver_work_of_another_term() {
+        let queue_stale_work = |node: &RaftNode| {
+            if let AppState::Master(ref mut ms) = *node.app_state.lock().unwrap() {
+                ms.pending_commands
+                    .insert("cs1:1".to_string(), vec![Default::default()]);
+                ms.copy_tracker.copies.insert(
+                    "cmd".to_string(),
+                    crate::master::PendingCopy {
+                        block_id: "b".to_string(),
+                        target: "cs2:1".to_string(),
+                        scheduled_at_ms: 0,
+                    },
+                );
+            }
+        };
+        let work = |node: &RaftNode| match &*node.app_state.lock().unwrap() {
+            AppState::Master(ms) => (
+                ms.leader_term,
+                ms.pending_commands.len() + ms.copy_tracker.copies.len(),
+            ),
+            _ => unreachable!(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::channel(1024);
+        let mut node = RaftNode::new(RaftNodeConfig {
+            id: 1,
+            start: Start::Member {
+                raft_url: "http://127.0.0.1:1".to_string(),
+                peers: vec![
+                    (2, "http://127.0.0.1:9".to_string()),
+                    (3, "http://127.0.0.1:9".to_string()),
+                ],
+            },
+            client_address: "127.0.0.1:2".to_string(),
+            storage_dir: dir.path().to_str().unwrap().to_string(),
+            app_state: Arc::new(Mutex::new(AppState::Master(MasterState::default()))),
+            inbox: rx,
+            self_tx: tx,
+            http_client: reqwest::Client::new(),
+        });
+        // Queued as a follower; then elected.
+        queue_stale_work(&node);
+        node.core.start_election(&*node.db).unwrap().unwrap();
+        node.core.handle_vote_reply(
+            &RequestVoteReply {
+                term: node.core.current_term,
+                vote_granted: true,
+                peer_id: 2,
+            },
+            &*node.db,
+        );
+        node.after_core();
+        assert_eq!(node.core.role, Role::Leader);
+        assert_eq!(work(&node), (1, 0), "the follower's work was kept");
+
+        // Queued as leader of term 1; then deposed.
+        queue_stale_work(&node);
+        node.core.step_down(&*node.db, 2, None);
+        node.after_core();
+        assert_eq!(work(&node), (0, 0), "the deposed leader's work was kept");
+    }
+
+    /// Each member of a statically started cluster sends Raft RPCs to the
+    /// URLs of the configuration the leader replicates, so the leader's own
+    /// entry must be its Raft URL, not the gRPC address clients use: as the
+    /// gRPC address "192.168.10.100:51012" it cut node 1 off for good.
+    #[test]
+    fn test_every_member_of_a_new_cluster_is_named_by_its_raft_url() {
+        let peers = [
+            "2=https://192.168.10.101:51023".to_string(),
+            "3=https://192.168.10.102:51033".to_string(),
+        ];
+        let start = RaftNode::member_start(1, "https://192.168.10.100:51013", &peers).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::channel(16);
+        let node = RaftNode::new(RaftNodeConfig {
+            id: 1,
+            start,
+            client_address: "192.168.10.100:51012".to_string(),
+            storage_dir: dir.path().to_str().unwrap().to_string(),
+            app_state: Arc::new(Mutex::new(AppState::Master(MasterState::default()))),
+            inbox: rx,
+            self_tx: tx,
+            http_client: reqwest::Client::new(),
+        });
+        let members = node.core.cluster_config.all_members();
+        assert_eq!(
+            members,
+            HashMap::from([
+                (1, "https://192.168.10.100:51013".to_string()),
+                (2, "https://192.168.10.101:51023".to_string()),
+                (3, "https://192.168.10.102:51033".to_string()),
+            ])
+        );
+        for url in members.values() {
+            check_raft_url(url).unwrap();
+        }
+        // Clients are still redirected to the gRPC address.
+        assert_eq!(node.core.client_address, "192.168.10.100:51012");
+    }
+
+    #[test]
+    fn test_a_raft_url_is_an_https_url_of_a_host_and_port() {
+        for good in [
+            "https://10.0.0.1:8080",
+            "https://master-0.dfs:8080",
+            "https://h:443",
+            "https://[::1]:8080",
+        ] {
+            assert_eq!(check_raft_url(good), Ok(()), "{}", good);
+        }
+        for bad in [
+            "192.168.10.100:51012",
+            "master:50051",
+            "http://10.0.0.1:8080",
+            "https://10.0.0.1:8080/",
+            "https://10.0.0.1:8080/raft",
+            "https://u@10.0.0.1:8080",
+            "https://10.0.0.1:8080?x",
+            "https://h",
+            "https://10.0.0.1",
+            "https://[::1]",
+            "",
+        ] {
+            assert!(check_raft_url(bad).is_err(), "{} accepted", bad);
+        }
+    }
+
+    #[test]
+    fn test_a_node_is_started_only_with_raft_urls() {
+        let ok = |url: &str, peers: &[&str]| {
+            let peers: Vec<String> = peers.iter().map(|p| p.to_string()).collect();
+            RaftNode::member_start(1, url, &peers).map(|_| ())
+        };
+        assert!(ok("https://a:1", &["2=https://b:1"]).is_ok());
+        assert!(ok("a:50051", &["2=https://b:1"]).is_err(), "own URL");
+        assert!(ok("https://a:1", &["2=b:50051"]).is_err(), "peer URL");
+        assert!(ok("https://a:1", &["1=https://b:1"]).is_err(), "own id");
+        assert!(
+            ok("https://a:1", &["2=https://b:1", "2=https://c:1"]).is_err(),
+            "id twice"
+        );
+        assert!(ok("https://a:1", &["https://b:1"]).is_err(), "no id");
+    }
+
+    /// A server is added by its Raft URL: the configuration with it is
+    /// replicated, and every member sends it Raft RPCs at that URL.
+    #[tokio::test]
+    async fn test_a_server_is_added_only_by_its_raft_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut node, _tx) = leader_node(dir.path(), ["http://127.0.0.1:9", "http://127.0.0.1:9"]);
+        let add = |address: &str| {
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            (
+                Event::ChangeMembership {
+                    change: MembershipChange::Add {
+                        server_id: 4,
+                        address: address.to_string(),
+                    },
+                    reply_tx,
+                },
+                reply_rx,
+            )
+        };
+        let (event, reply) = add("10.0.0.4:50051");
+        node.handle_event(event).await.unwrap();
+        assert!(
+            matches!(reply.await, Ok(Err(MembershipChangeError::Rejected(_)))),
+            "a gRPC address was added"
+        );
+        assert!(node.core.non_voting_members.is_empty());
+        let (event, reply) = add("https://10.0.0.4:8080");
+        node.handle_event(event).await.unwrap();
+        assert!(matches!(reply.await, Ok(Ok(()))));
+        assert_eq!(
+            node.core.non_voting_members.get(&4).map(String::as_str),
+            Some("https://10.0.0.4:8080")
+        );
+    }
+
     #[test]
     fn test_parse_peer_explicit_id() {
         assert_eq!(
@@ -6479,6 +6743,7 @@ mod tests {
             transaction_records: std::collections::HashMap::new(),
             shuffling_prefixes: std::collections::HashSet::new(),
             chunk_servers: std::collections::HashMap::new(),
+            leader_term: 0,
             pending_commands: std::collections::HashMap::new(),
             safe_mode: false,
             safe_mode_entered_at: 0,

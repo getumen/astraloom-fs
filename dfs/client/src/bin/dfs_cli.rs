@@ -219,7 +219,7 @@ enum ClusterAction {
     AddServer {
         /// Server ID to add
         server_id: u32,
-        /// Server HTTP address for Raft RPC
+        /// The server's Raft URL, https://HOST:HTTP-PORT
         server_address: String,
     },
     /// Remove a server from the Raft cluster

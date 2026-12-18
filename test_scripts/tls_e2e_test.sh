@@ -54,13 +54,14 @@ wait_port() { # port
 echo "0. A server without --ca-cert/--tls-cert/--tls-key does not start"
 if (unset DFS_CA_CERT DFS_TLS_CERT DFS_TLS_KEY
     timeout 10 ./target/debug/config_server --id 1 --addr 127.0.0.1:60050 --http-port 9080 \
+        --raft-url https://127.0.0.1:9080 \
         --storage-dir /tmp/tls_test_config > /tmp/tls_test_noflags.log 2>&1); then
     fail "Config Server started without certificates"
 else
     pass "Config Server refused to start without certificates"
 fi
 if timeout 10 ./target/debug/config_server --id 1 --addr 127.0.0.1:60050 --http-port 9080 \
-    --storage-dir /tmp/tls_test_config $(tls_flags admin) > /tmp/tls_test_noflags.log 2>&1; then
+    --raft-url https://127.0.0.1:9080 --storage-dir /tmp/tls_test_config $(tls_flags admin) > /tmp/tls_test_noflags.log 2>&1; then
     fail "Config Server started with an admin certificate"
 else
     grep -q "does not grant the role config" /tmp/tls_test_noflags.log &&
@@ -74,6 +75,7 @@ RUST_LOG=info ./target/debug/config_server \
     --id 1 \
     --addr 127.0.0.1:60050 \
     --http-port 9080 \
+    --raft-url https://127.0.0.1:9080 \
     --storage-dir /tmp/tls_test_config \
     --initial-layout "=shard-0" \
     $(tls_flags config) \
@@ -94,6 +96,7 @@ RUST_LOG=info ./target/debug/master \
     --id 1 \
     --addr 127.0.0.1:60051 \
     --http-port 9081 \
+    --raft-url https://127.0.0.1:9081 \
     --advertise-addr 127.0.0.1:60051 \
     --storage-dir /tmp/tls_test_master \
     --config-servers https://127.0.0.1:60050 \

@@ -20,14 +20,14 @@ A group of N nodes keeps working while a majority is up: 3 nodes tolerate 1 fail
 
 ## Running a group
 
-Each node needs a unique `--id`, the other members in `--peers` (comma-separated `ID=URL`, where the URL is the `https://` URL of the peer's HTTP port), its own `--storage-dir`, and the cluster CA and its certificate (`--ca-cert`, `--tls-cert`, `--tls-key`; `bash test_scripts/generate_certs.sh` makes test ones in `certs/`). `--advertise-addr` is the gRPC address registered in the ShardMap. A three-node shard on one host:
+Each node needs a unique `--id`, the other members in `--peers` (comma-separated `ID=URL`, where the URL is the `https://` URL of the peer's HTTP port), its own Raft URL in `--raft-url` (the `https://` URL of its own HTTP port, as its peers reach it), its own `--storage-dir`, and the cluster CA and its certificate (`--ca-cert`, `--tls-cert`, `--tls-key`; `bash test_scripts/generate_certs.sh` makes test ones in `certs/`). `--advertise-addr` is the gRPC address registered in the ShardMap and sent to clients as the leader hint. The configuration the leader replicates names every member by its Raft URL, its own included, and the other members send Raft RPCs to those URLs, so `--raft-url` must be reachable from them; every URL is checked to be `https://HOST:PORT` at start. A three-node shard on one host:
 
 ```bash
 for i in 1 2 3; do
   peers=$(for j in 1 2 3; do [ $j != $i ] && printf '%s=https://127.0.0.1:1808%s,' $j $j; done)
   ./target/release/master --id $i \
     --addr 127.0.0.1:1505$i --advertise-addr 127.0.0.1:1505$i \
-    --http-port 1808$i --peers "${peers%,}" \
+    --http-port 1808$i --raft-url https://127.0.0.1:1808$i --peers "${peers%,}" \
     --ca-cert certs/ca.crt --tls-cert certs/master.crt --tls-key certs/master.key \
     --storage-dir /tmp/shard-1/node$i --shard-id shard-1 &
 done
@@ -36,7 +36,7 @@ curl -s --cacert certs/ca.crt https://127.0.0.1:18081/raft/state | jq '{role, cu
 
 Without `--config-servers` a Master serves every path itself; with it, the Master registers with the Config Servers and serves the ranges the ShardMap gives its shard.
 
-`config_server` takes the same `--id`, `--peers`, `--http-port`, `--advertise-addr` and `--storage-dir` flags. A peer given as a bare URL gets its ID from a Kubernetes pod name (`...metaserver-N...` or `...configserver-N...` becomes ID N+1); this is what the Helm chart uses.
+`config_server` takes the same `--id`, `--peers`, `--raft-url`, `--http-port`, `--advertise-addr` and `--storage-dir` flags. A peer given as a bare URL gets its ID from a Kubernetes pod name (`...metaserver-N...` or `...configserver-N...` becomes ID N+1); this is what the Helm chart uses.
 
 The default `docker-compose.yml` runs one Config Server and one Master per shard, so it shows sharding but not failover. The Helm chart (`deploy/`) runs one replica of each by default; raise the replica counts for real groups.
 
@@ -50,7 +50,7 @@ dfs_cli --master <leader-grpc> cluster add-server 4 https://<new-node-host>:<htt
 dfs_cli --master <leader-grpc> cluster remove-server 2
 ```
 
-- Start the new node first, with `--join` instead of `--peers`. It is not a voter, and does not campaign, until a configuration in its log or snapshot names it, so it cannot form a majority of its own before the add, after an abandoned add, or while it catches up. `--peers` is for the initial members of a new group only.
+- Start the new node first, with `--join` instead of `--peers` and `--raft-url`; the URL given to `add-server` becomes its entry in the configuration, and an address that is not `https://HOST:PORT` is rejected. It is not a voter, and does not campaign, until a configuration in its log or snapshot names it, so it cannot form a majority of its own before the add, after an abandoned add, or while it catches up. `--peers` is for the initial members of a new group only.
 - An added server first receives the log as a non-voting member. Once its log matches the leader's commit index for 10 consecutive rounds, the leader commits the joint configuration (old and new members, which needs a majority of each), then the new configuration. An add that does not catch up within 30 seconds is abandoned.
 - A removal goes straight to the joint configuration. Removing the leader works: it steps down once the new configuration is committed, and the remaining members elect a leader.
 - Only one change runs at a time. Adding an existing member, removing an unknown one, removing every member, or sending the request to a follower is rejected.

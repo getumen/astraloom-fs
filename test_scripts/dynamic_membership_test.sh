@@ -58,7 +58,7 @@ start_node() { # id peer-ids... (no peers: start to join a running cluster)
     local id=$1; shift
     local peers=""
     for p in "$@"; do peers="${peers:+$peers,}$p=$(http_url "$p")"; done
-    local membership=(--peers "$peers")
+    local membership=(--peers "$peers" --raft-url "$(http_url "$id")")
     [ $# -eq 0 ] && membership=(--join)
     for port in $((HTTP_BASE + id)) $((GRPC_BASE + id)); do
         if ss -Htln "sport = :$port" | grep -q .; then fail "port $port already in use"; fi
@@ -66,7 +66,7 @@ start_node() { # id peer-ids... (no peers: start to join a running cluster)
     "$MASTER" --id "$id" \
         --addr "127.0.0.1:$((GRPC_BASE + id))" \
         --http-port $((HTTP_BASE + id)) \
-        --advertise-addr "$(http_url "$id")" \
+        --advertise-addr "127.0.0.1:$((GRPC_BASE + id))" \
         "${membership[@]}" \
         --storage-dir "$TEST_DIR/node$id" \
         --shard-id test-shard \

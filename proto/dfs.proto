@@ -103,9 +103,12 @@ message ReplicaReport {
 }
 
 message HeartbeatResponse {
+  // True only from the shard's leader: a follower or candidate answers false,
+  // no commands and term 0, so that a term no leader has never raises the
+  // ChunkServer's fence. The ChunkServer ignores a response that is false.
   bool success = 1;
   repeated ChunkServerCommand commands = 2;
-  uint64 master_term = 3;
+  uint64 master_term = 3; // the leader's term
   string shard_id = 4; // Raft shard whose term master_term belongs to
 }
 

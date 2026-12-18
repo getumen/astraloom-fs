@@ -15,7 +15,7 @@ services:
     build:
       context: ../..
       dockerfile: Dockerfile
-    command: [ "/app/config_server", "--addr", "0.0.0.0:50050", "--id", "1", "--peers", "", "--http-port", "8080", "--storage-dir", "/data/config-raft", "--advertise-addr", "config-server:50050", "--initial-layout", "=shard-1,/m=shard-2", "--ca-cert", "/certs/ca.crt", "--tls-cert", "/certs/config.crt", "--tls-key", "/certs/config.key" ]
+    command: [ "/app/config_server", "--addr", "0.0.0.0:50050", "--id", "1", "--peers", "", "--raft-url", "https://config-server:8080", "--http-port", "8080", "--storage-dir", "/data/config-raft", "--advertise-addr", "config-server:50050", "--initial-layout", "=shard-1,/m=shard-2", "--ca-cert", "/certs/ca.crt", "--tls-cert", "/certs/config.crt", "--tls-key", "/certs/config.key" ]
     environment:
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
       - DFS_CA_CERT=/certs/ca.crt
@@ -33,7 +33,7 @@ services:
     build:
       context: ../..
       dockerfile: Dockerfile
-    command: [ "/app/master", "--id", "1", "--addr", "0.0.0.0:50051", "--http-port", "8080", "--peers", "", "--storage-dir", "/data/raft", "--config-servers", "config-server:50050", "--advertise-addr", "oidc-dfs-master1-shard1:50051", "--shard-id", "shard-1", "--ca-cert", "/certs/ca.crt", "--tls-cert", "/certs/master.crt", "--tls-key", "/certs/master.key" ]
+    command: [ "/app/master", "--id", "1", "--addr", "0.0.0.0:50051", "--http-port", "8080", "--peers", "", "--raft-url", "https://master1-shard1:8080", "--storage-dir", "/data/raft", "--config-servers", "config-server:50050", "--advertise-addr", "oidc-dfs-master1-shard1:50051", "--shard-id", "shard-1", "--ca-cert", "/certs/ca.crt", "--tls-cert", "/certs/master.crt", "--tls-key", "/certs/master.key" ]
     environment:
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
       - DFS_CA_CERT=/certs/ca.crt
@@ -52,7 +52,7 @@ services:
     build:
       context: ../..
       dockerfile: Dockerfile
-    command: [ "/app/master", "--id", "1", "--addr", "0.0.0.0:50051", "--http-port", "8080", "--peers", "", "--storage-dir", "/data/raft", "--config-servers", "config-server:50050", "--advertise-addr", "oidc-dfs-master1-shard2:50051", "--shard-id", "shard-2", "--ca-cert", "/certs/ca.crt", "--tls-cert", "/certs/master.crt", "--tls-key", "/certs/master.key" ]
+    command: [ "/app/master", "--id", "1", "--addr", "0.0.0.0:50051", "--http-port", "8080", "--peers", "", "--raft-url", "https://master1-shard2:8080", "--storage-dir", "/data/raft", "--config-servers", "config-server:50050", "--advertise-addr", "oidc-dfs-master1-shard2:50051", "--shard-id", "shard-2", "--ca-cert", "/certs/ca.crt", "--tls-cert", "/certs/master.crt", "--tls-key", "/certs/master.key" ]
     environment:
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
       - DFS_CA_CERT=/certs/ca.crt

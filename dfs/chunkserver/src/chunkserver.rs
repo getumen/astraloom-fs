@@ -64,10 +64,13 @@ pub struct MyChunkServer {
 }
 
 impl MyChunkServer {
-    /// Raises the known term to a Master's term, from the Master's heartbeat
-    /// response, once the writes admitted under the old term finish locally.
-    /// Only a Master's response may raise it: data RPCs come from clients,
-    /// and a term they make up would fence off the real leader for good.
+    /// Raises the known term to a Master's term, from the Master's successful
+    /// heartbeat response, once the writes admitted under the old term finish
+    /// locally. Only a leader answers with success and its term: a follower's
+    /// or candidate's term may be one no leader has, and would refuse the
+    /// leader's writes. Only a Master's response may raise it: data RPCs
+    /// come from clients, and a term they make up would fence off the real
+    /// leader for good.
     pub async fn observe_master_term(&self, shard_id: &str, term: u64) -> u64 {
         if !dfs_common::ids::is_shard_id(shard_id) {
             tracing::warn!("Ignoring the term of invalid shard id {:?}", shard_id);

@@ -25,13 +25,21 @@ struct Args {
     #[arg(long, default_value = "1")]
     id: usize,
 
-    /// The other members, ID=URL. Config Servers have no membership RPC.
+    /// The other members, ID=URL, each URL the member's Raft endpoint
+    /// (https://HOST:HTTP-PORT). Config Servers have no membership RPC.
     #[arg(long, value_delimiter = ',')]
     peers: Vec<String>, // ID=https://host:port
+
+    /// This node's Raft endpoint as its peers reach it
+    /// (https://HOST:HTTP-PORT), its entry in the cluster configuration.
+    #[arg(long)]
+    raft_url: String,
 
     #[arg(long, default_value = "8081")] // Default HTTP port different from Master
     http_port: u16,
 
+    /// The gRPC address clients reach this node at (HOST:PORT), sent to
+    /// them as the leader hint; `--addr` if not given.
     #[arg(long)]
     advertise_addr: Option<String>,
 
@@ -109,8 +117,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut raft_node = RaftNode::new(dfs_metaserver::simple_raft::RaftNodeConfig {
         id: args.id,
-        peers: peers.clone(),
-        join: false,
+        start: RaftNode::member_start(args.id, &args.raft_url, &peers)?,
         client_address: advertise_addr,
         storage_dir: args.storage_dir.clone(),
         app_state: state.clone(),
@@ -137,6 +144,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/raft/vote", post(handle_vote))
         .route("/raft/append", post(handle_append))
         .route("/raft/snapshot", post(handle_snapshot))
+        .route("/raft/state", axum::routing::get(handle_raft_state))
         .route("/shards", axum::routing::get(handle_get_shards))
         .layer(axum::extract::DefaultBodyLimit::max(
             dfs_metaserver::simple_raft::RAFT_RPC_BODY_LIMIT,
@@ -175,6 +183,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await?;
 
     Ok(())
+}
+
+/// The node's Raft state, as the Master's `/raft/state`.
+async fn handle_raft_state(
+    State(app_state): State<AxumState>,
+) -> Result<Json<dfs_metaserver::simple_raft::ClusterInfo>, InternalError> {
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    if app_state
+        .raft_tx
+        .send(Event::GetClusterInfo { reply_tx })
+        .await
+        .is_err()
+    {
+        return Err(InternalError);
+    }
+    reply_rx.await.map(Json).map_err(|_| InternalError)
 }
 
 async fn handle_vote(

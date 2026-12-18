@@ -232,6 +232,8 @@ async fn main() -> anyhow::Result<()> {
                             Ok(response) => {
                                 tracing::debug!("Heartbeat successful to {}", master_url);
                                 let resp = response.into_inner();
+                                // Only a leader answers with success; a
+                                // follower's term must not raise the fence.
                                 if !resp.success {
                                     continue;
                                 }

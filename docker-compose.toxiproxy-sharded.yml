@@ -26,7 +26,7 @@ services:
       secrets:
         - ca_cert
     container_name: dfs-config-server
-    command: /app/config_server --addr 0.0.0.0:50050 --id 1 --peers "" --http-port 8080 --storage-dir /data/config-raft --advertise-addr toxiproxy:60150 --initial-layout "=shard-2,/m=shard-1" --ca-cert /certs/ca.crt --tls-cert /certs/config.crt --tls-key /certs/config.key
+    command: /app/config_server --addr 0.0.0.0:50050 --id 1 --peers "" --raft-url https://config-server:8080 --http-port 8080 --storage-dir /data/config-raft --advertise-addr toxiproxy:60150 --initial-layout "=shard-2,/m=shard-1" --ca-cert /certs/ca.crt --tls-cert /certs/config.crt --tls-key /certs/config.key
     environment:
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
       - DFS_CA_CERT=/certs/ca.crt
@@ -49,7 +49,7 @@ services:
       secrets:
         - ca_cert
     container_name: dfs-master1-shard1
-    command: /app/master --addr 0.0.0.0:50051 --id 1 --peers "" --http-port 8080 --storage-dir /data/raft --advertise-addr toxiproxy:60151 --shard-id shard-1 --config-servers toxiproxy:60150 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
+    command: /app/master --addr 0.0.0.0:50051 --id 1 --peers "" --raft-url https://master1-shard1:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr toxiproxy:60151 --shard-id shard-1 --config-servers toxiproxy:60150 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
     environment:
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
       - DFS_CA_CERT=/certs/ca.crt
@@ -79,7 +79,7 @@ services:
       secrets:
         - ca_cert
     container_name: dfs-master1-shard2
-    command: /app/master --addr 0.0.0.0:50051 --id 1 --peers "" --http-port 8080 --storage-dir /data/raft --advertise-addr toxiproxy:60161 --shard-id shard-2 --config-servers toxiproxy:60150 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
+    command: /app/master --addr 0.0.0.0:50051 --id 1 --peers "" --raft-url https://master1-shard2:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr toxiproxy:60161 --shard-id shard-2 --config-servers toxiproxy:60150 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
     environment:
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
       - DFS_CA_CERT=/certs/ca.crt

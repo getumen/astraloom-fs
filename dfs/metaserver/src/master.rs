@@ -464,6 +464,14 @@ pub struct MasterState {
     #[serde(skip)]
     pub chunk_servers: HashMap<String, ChunkServerStatus>, // address -> status
 
+    /// The Raft term in which this node is the leader, 0 when it is not
+    /// (local, not persisted): set by the Raft node, under this state's lock,
+    /// when it becomes leader or steps down (`set_leadership`). Only a
+    /// leader queues ChunkServer commands, and only it answers a heartbeat
+    /// with success and its term.
+    #[serde(skip)]
+    pub leader_term: u64,
+
     /// Pending commands for ChunkServers (not persisted via Raft)
     #[serde(skip)]
     pub pending_commands: HashMap<String, Vec<ChunkServerCommand>>, // address -> commands
@@ -1340,6 +1348,20 @@ impl MasterState {
 
     /// Queues a REPLICATE or RECONSTRUCT_EC_SHARD command for `recipient`
     /// under a fresh command id and remembers the copy until it is reported.
+    /// Records that this node became leader of `term`, or (0) stopped being
+    /// leader. The commands queued for ChunkServers and the copies, deletes
+    /// and encodes awaiting reports are a leader's volatile state: those of
+    /// another term were never sent under this one, so they are dropped, or
+    /// they would hold back rescheduling until they expire. A new leader
+    /// heals at once.
+    pub fn set_leadership(&mut self, term: u64) {
+        self.leader_term = term;
+        self.pending_commands.clear();
+        *self.copy_tracker = CopyTracker::default();
+        self.suspect_copies.clear();
+        self.heal_wanted = term != 0;
+    }
+
     pub fn schedule_copy(&mut self, recipient: &str, mut cmd: ChunkServerCommand) {
         cmd.command_id = Uuid::new_v4().to_string();
         self.copy_tracker.copies.insert(
@@ -2408,6 +2430,10 @@ async fn run_liveness_checker(state: Arc<Mutex<AppState>>) {
                 state.pending_commands.remove(addr);
             }
 
+            // Only the leader schedules work for the ChunkServers.
+            if state.leader_term == 0 {
+                continue;
+            }
             state.expire_pending_copies(now, PENDING_COPY_TTL_MS);
             state.expire_pending_encodes(now, PENDING_COPY_TTL_MS);
 
@@ -2430,7 +2456,9 @@ async fn run_periodic_healer(state: Arc<Mutex<AppState>>) {
 
         let mut state_lock = state.lock().expect("Mutex poisoned");
         if let AppState::Master(ref mut master_state) = *state_lock {
-            heal_under_replicated_blocks(master_state);
+            if master_state.leader_term != 0 {
+                heal_under_replicated_blocks(master_state);
+            }
         }
     }
 }
@@ -2441,6 +2469,9 @@ async fn run_block_balancer(state: Arc<Mutex<AppState>>) {
         interval.tick().await;
         let mut state_lock = state.lock().expect("Mutex poisoned");
         if let AppState::Master(ref mut state) = *state_lock {
+            if state.leader_term == 0 {
+                continue;
+            }
             let servers: Vec<(String, u64)> = state
                 .chunk_servers
                 .iter()
@@ -2828,6 +2859,9 @@ async fn run_data_shuffler(state: Arc<Mutex<AppState>>, raft_tx: mpsc::Sender<Ev
         let (prefixes, servers) = {
             let state_lock = state.lock().expect("Mutex poisoned");
             if let AppState::Master(ref state) = *state_lock {
+                if state.leader_term == 0 {
+                    continue;
+                }
                 let prefixes: Vec<String> = state.shuffling_prefixes.iter().cloned().collect();
                 let servers: Vec<(String, u64)> = state
                     .chunk_servers
@@ -3183,6 +3217,9 @@ impl MyMaster {
             {
                 let mut state = self.state.lock().expect("Mutex poisoned");
                 if let AppState::Master(ref mut ms) = *state {
+                    if ms.leader_term == 0 {
+                        return;
+                    }
                     for block in &blocks {
                         for loc in &block.locations {
                             ms.pending_commands.entry(loc.clone()).or_default().push(
@@ -3236,6 +3273,9 @@ impl MyMaster {
             let AppState::Master(ref mut ms) = *state else {
                 return;
             };
+            if ms.leader_term == 0 {
+                return;
+            }
             let now = now_ms();
             (
                 ms.collect_garbage(now, self.config.gc_grace_secs * 1000),
@@ -3314,6 +3354,9 @@ impl MyMaster {
         let AppState::Master(ref mut ms) = *state else {
             return;
         };
+        if ms.leader_term == 0 {
+            return;
+        }
         let blocks: Vec<(String, String)> = ms
             .files
             .values()
@@ -3787,7 +3830,24 @@ impl MyMaster {
                     .remove(&req.chunk_server_address)
                     .unwrap_or_default();
 
-                let term = self.current_term.load(Ordering::Relaxed);
+                // A ChunkServer raises its fence of this shard to the term
+                // of a successful response, so only a leader answers with
+                // success and its term. A follower or candidate may have a
+                // term no leader has (a partitioned candidate's rises with
+                // every election it starts): reporting it would refuse the
+                // real leader's writes until a leader reached that term.
+                // A non-leader still records the server above, so that it
+                // knows the live servers if it is elected; the commands its
+                // queue is empty (`set_leadership`).
+                let term = state.leader_term;
+                if term == 0 {
+                    return Ok(Response::new(HeartbeatResponse {
+                        success: false,
+                        commands: vec![],
+                        master_term: 0,
+                        shard_id: self.shard_id.clone(),
+                    }));
+                }
                 Ok(Response::new(HeartbeatResponse {
                     success: true,
                     commands,
@@ -4911,6 +4971,9 @@ impl MasterService for MyMaster {
         let AppState::Master(ref mut state) = *state_lock else {
             return Err(Status::internal("Wrong state type"));
         };
+        if state.leader_term == 0 {
+            return Err(Status::failed_precondition("Not Leader"));
+        }
         let result = state.schedule_move(&req.path, &req.block_id, &req.source, &req.target);
         Ok(Response::new(crate::dfs::MoveBlockResponse {
             success: result.is_ok(),
@@ -6460,7 +6523,11 @@ mod tests {
     async fn make_test_master_losing(
         lose: Arc<std::sync::atomic::AtomicUsize>,
     ) -> (MyMaster, Arc<Mutex<AppState>>) {
-        let mut master_state = MasterState::default();
+        let mut master_state = MasterState {
+            // The fake Raft below answers as the leader.
+            leader_term: 1,
+            ..Default::default()
+        };
         master_state
             .ranges
             .set_owned(vec![dfs_common::sharding::KeyRange {
@@ -6550,6 +6617,81 @@ mod tests {
         );
 
         (master, app_state)
+    }
+
+    /// A ChunkServer raises its fence of a shard to the term of any
+    /// successful heartbeat response. A Master that is not the leader, such
+    /// as a partitioned candidate whose term rose with every election it
+    /// started, must not send its term: the leader of the majority, at a
+    /// lower term, would have every write refused as stale.
+    #[tokio::test]
+    async fn test_only_the_leader_answers_a_heartbeat_with_its_term() {
+        let app_state = Arc::new(Mutex::new(AppState::Master(MasterState::default())));
+        let (raft_tx, _raft_rx) = mpsc::channel::<Event>(64);
+        let master = MyMaster::new(
+            app_state.clone(),
+            raft_tx,
+            Arc::new(Mutex::new(ShardMap::new())),
+            MasterConfig {
+                shard_id: "shard-1".to_string(),
+                config_server_addrs: vec![],
+                master_address: "127.0.0.1:9000".to_string(),
+                split_threshold_rps: 1_000_000.0,
+                split_cooldown_secs: 3600,
+                auto_split: false,
+                tls: dfs_common::security::test_certs::throwaway(&[PeerRole::Master]),
+                cold_threshold_secs: 604800,
+                ec_threshold_secs: 2592000,
+                ec_conversion: (6, 3),
+                gc_grace_secs: 3600,
+                staged_write_ttl_secs: 86400,
+            },
+        );
+        let heartbeat = || {
+            master
+                .handle_heartbeat(HeartbeatRequest {
+                    chunk_server_address: "cs1:1".to_string(),
+                    ..Default::default()
+                })
+                .unwrap()
+                .into_inner()
+        };
+        let lead = |term: u64| {
+            if let AppState::Master(ref mut ms) = *app_state.lock().unwrap() {
+                ms.set_leadership(term);
+                ms.pending_commands.insert(
+                    "cs1:1".to_string(),
+                    vec![ChunkServerCommand {
+                        r#type: crate::dfs::chunk_server_command::CommandType::Delete as i32,
+                        block_id: "b".to_string(),
+                        ..Default::default()
+                    }],
+                );
+            }
+        };
+
+        // A follower or candidate (any term, e.g. 123) does not lead.
+        lead(0);
+        let response = heartbeat();
+        assert!(
+            !response.success && response.master_term == 0 && response.commands.is_empty(),
+            "a node that does not lead raised the fence: {:?}",
+            response
+        );
+        match &*app_state.lock().unwrap() {
+            AppState::Master(ms) => assert!(
+                ms.chunk_servers.contains_key("cs1:1"),
+                "a follower still records the live server"
+            ),
+            _ => unreachable!(),
+        }
+
+        lead(2);
+        let response = heartbeat();
+        assert!(response.success, "{:?}", response);
+        assert_eq!(response.master_term, 2);
+        assert_eq!(response.commands.len(), 1);
+        assert_eq!(response.shard_id, "shard-1");
     }
 
     fn session(client: &str, seq: u64) -> Option<crate::dfs::ClientSession> {

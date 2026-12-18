@@ -50,7 +50,7 @@ use crate::simple_raft::{
     AppState, AppendEntriesArgs, AppendEntriesReply, AppendReplyOutcome, ClusterConfiguration,
     Command, ConfigChangeState, ConfigCommand, ConfigStateInner, InstallSnapshotArgs,
     InstallSnapshotReply, LogEntry, MasterInfo, MembershipCommand, PendingRead, RaftCore, RaftNode,
-    RaftStore, Replication, RequestVoteArgs, RequestVoteReply, Role, TimeoutNowArgs,
+    RaftStore, Replication, RequestVoteArgs, RequestVoteReply, Role, Start, TimeoutNowArgs,
 };
 use anyhow::Result;
 use std::cell::RefCell;
@@ -270,16 +270,18 @@ fn members(ids: impl IntoIterator<Item = usize>) -> HashMap<usize, String> {
 /// RaftNode::new makes it: the initial members, or none for a node started
 /// to join them.
 fn initial_config(id: usize, b: &Bounds) -> ClusterConfiguration {
-    let join = id > b.init_members;
-    let peers = if join {
-        vec![]
+    let start = if id > b.init_members {
+        Start::Join
     } else {
-        (1..=b.init_members)
-            .filter(|&n| n != id)
-            .map(|n| (n, address(n)))
-            .collect()
+        Start::Member {
+            raft_url: address(id),
+            peers: (1..=b.init_members)
+                .filter(|&n| n != id)
+                .map(|n| (n, address(n)))
+                .collect(),
+        }
     };
-    RaftNode::initial_config(id, &address(id), peers, join)
+    RaftNode::initial_config(id, &start)
 }
 
 thread_local! {

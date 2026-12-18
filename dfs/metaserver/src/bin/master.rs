@@ -11,7 +11,7 @@ use dfs_metaserver::dfs::master_service_server::MasterServiceServer;
 use dfs_metaserver::master::{MasterState, MyMaster};
 use dfs_metaserver::simple_raft::{
     AppendEntriesArgs, ClusterInfo, Event, InstallSnapshotArgs, RaftNode, RequestVoteArgs,
-    RpcMessage, TimeoutNowArgs,
+    RpcMessage, Start, TimeoutNowArgs,
 };
 use prometheus::{Encoder, Gauge, Registry, TextEncoder};
 use std::sync::{Arc, Mutex};
@@ -27,9 +27,16 @@ struct Args {
     #[arg(long, default_value = "1")]
     id: usize,
 
-    /// The other initial members of a new cluster, ID=URL.
+    /// The other initial members of a new cluster, ID=URL, each URL the
+    /// member's Raft endpoint (https://HOST:HTTP-PORT).
     #[arg(long, value_delimiter = ',')]
     peers: Vec<String>, // ID=https://host:port
+
+    /// This node's Raft endpoint as its peers reach it
+    /// (https://HOST:HTTP-PORT), its entry in the cluster configuration.
+    /// A node started with --join gets its entry from `cluster add-server`.
+    #[arg(long, required_unless_present = "join", conflicts_with = "join")]
+    raft_url: Option<String>,
 
     /// Start to be added to a running cluster (with `cluster add-server`),
     /// instead of as an initial member: the node is not a voter, and does not
@@ -40,6 +47,8 @@ struct Args {
     #[arg(long, default_value = "8080")]
     http_port: u16,
 
+    /// The gRPC address clients reach this node at (HOST:PORT), sent to
+    /// them as the leader hint; `--addr` if not given.
     #[arg(long)]
     advertise_addr: Option<String>,
 
@@ -134,10 +143,15 @@ async fn main() -> anyhow::Result<()> {
         .cloned()
         .collect();
 
+    let start = match &args.raft_url {
+        None => Start::Join,
+        Some(raft_url) => {
+            RaftNode::member_start(args.id, raft_url, &peers).map_err(anyhow::Error::msg)?
+        }
+    };
     let mut raft_node = RaftNode::new(dfs_metaserver::simple_raft::RaftNodeConfig {
         id: args.id,
-        peers: peers.clone(),
-        join: args.join,
+        start,
         client_address: advertise_addr.clone(),
         storage_dir: args.storage_dir.clone(),
         app_state: state.clone(),

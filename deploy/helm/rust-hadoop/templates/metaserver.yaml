@@ -73,6 +73,7 @@ spec:
                 --id $((ID + 1)) \
                 --addr 0.0.0.0:{{ .Values.metaserver.port }} \
                 --advertise-addr ${HOSTNAME}.{{ include "rust-hadoop.fullname" . }}-metaserver-headless:{{ .Values.metaserver.port }} \
+                --raft-url https://${HOSTNAME}.{{ include "rust-hadoop.fullname" . }}-metaserver-headless:{{ .Values.metaserver.httpPort }} \
                 --peers "${PEERS}" \
                 --storage-dir /data/raft \
                 --http-port {{ .Values.metaserver.httpPort }} \
