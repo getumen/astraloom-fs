@@ -12,7 +12,7 @@
 //! checks NoOrphans on the real state: without the marker, no file is
 //! under `/b/`.
 
-use crate::dfs::BlockChecksumInfo;
+use crate::dfs::BlockReport;
 use crate::master::MasterState;
 use crate::simple_raft::{apply_master_command, complete_outcome_key, MasterCommand};
 use std::collections::{HashSet, VecDeque};
@@ -56,9 +56,10 @@ fn complete(path: &str, writer_id: &str, block: &str, container: &str) -> Master
         size: 1,
         etag_md5: Some(writer_id.into()),
         created_at_ms: Some(1),
-        block_checksums: vec![BlockChecksumInfo {
+        blocks: vec![BlockReport {
             block_id: block.into(),
-            checksum_crc32c: 1,
+            blake3: vec![1; 32],
+            shard_blake3: vec![],
             actual_size: 1,
         }],
         writer_id: writer_id.into(),

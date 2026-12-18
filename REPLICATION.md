@@ -15,9 +15,9 @@ How the DFS stores copies of blocks, writes them, keeps them at the target count
 Client --WriteBlock(next=[CS2,CS3])--> CS1 --ReplicateBlock(next=[CS3])--> CS2 --ReplicateBlock(next=[])--> CS3
 ```
 
-1. The client sends the block, its CRC32 and the list of remaining servers to the first ChunkServer.
-2. Each ChunkServer checks the checksum, writes the block to disk, forwards it to the next server and waits for that server's reply.
-3. Each reply carries `replicas_written`: the copies written by this server and every server after it. The first server's reply covers the whole pipeline.
+1. The client sends the block, its BLAKE3 and the list of remaining servers to the first ChunkServer.
+2. Each ChunkServer computes the block's BLAKE3, refuses it if it differs, creates the block on disk (blocks are write-once), forwards it to the next server and waits for that server's reply.
+3. Each reply carries `replicas_written` and the BLAKE3 each server computed (`replica_blake3`), for this server and every server after it. The first server's reply covers the whole pipeline, and the client checks every hash against its own.
 
 A failure further down does not fail the write. The first server still returns success with a lower `replicas_written`, and the client logs `Block <id> written to N/3 replicas`. The healer adds the missing copies later.
 
@@ -25,11 +25,14 @@ EC blocks are not pipelined: the client encodes the block and writes each shard 
 
 ## Integrity
 
-- A ChunkServer rejects a block whose CRC32 does not match the one the client sent, before it writes anything.
-- Next to each block, a `<block_id>.meta` file holds a CRC32 for every 512-byte chunk.
-- A full-block read verifies every chunk. On a mismatch the ChunkServer fetches the block from another replica and serves it, or returns `DATA_LOSS` if that fails.
-- A partial read checks only the chunks it covers. On a mismatch it fails with `DATA_LOSS`, so the client reads another replica, and starts the recovery in the background.
+See [docs/block_integrity.md](docs/block_integrity.md).
+
+- Blocks are write-once: a ChunkServer refuses a write of a block id it holds. A Master's `REPLICATE` to a server that holds the block keeps a copy with the recorded BLAKE3 and replaces a corrupt one (see [docs/block_integrity.md](docs/block_integrity.md)).
+- The Master records the BLAKE3 of every block (of every shard, for EC) at CompleteFile, and refuses a CompleteFile without them.
+- Next to each block, a `<block_id>.b3` file holds its BLAKE3 and the chaining value of each 64 KiB group, so that a range can be verified against the block's hash.
+- Reads are verified by the ChunkServer and again by the client, against the Master's hash. On a mismatch the client reads another replica and reports the bad copy; the ChunkServer reports it in its heartbeat and repairs it from a replica with the recorded hash.
 - A scrubber on each ChunkServer checks every block every 60 seconds. It reports corrupt blocks to the Masters in the next heartbeat and fetches a good copy from another replica.
+- Copies made for the healer, moves and EC conversions verify the source copy against the recorded hash before sending it.
 
 ## Epoch fencing
 

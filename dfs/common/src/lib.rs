@@ -52,5 +52,8 @@ pub mod telemetry {
 
 pub mod auth;
 pub mod erasure;
+pub mod ids;
+pub mod integrity;
 pub mod security;
 pub mod sharding;
+pub mod shutdown;

@@ -15,7 +15,7 @@
 //! test explores every reachable state and checks `Listed` and
 //! `ReadsComplete` on the real states.
 
-use crate::dfs::{BlockChecksumInfo, ComposeFileRequest, ComposePart, FileMetadata};
+use crate::dfs::{BlockReport, ComposeFileRequest, ComposePart, FileMetadata};
 use crate::master::{ChunkServerStatus, MasterState, TransactionRecord, TxOpType, TxState};
 use crate::simple_raft::{apply_master_command, MasterCommand};
 use std::collections::{BTreeSet, HashSet, VecDeque};
@@ -135,9 +135,10 @@ impl World {
                 size: 1,
                 etag_md5: Some(b.into()),
                 created_at_ms: Some(1),
-                block_checksums: vec![BlockChecksumInfo {
+                blocks: vec![BlockReport {
                     block_id: b.into(),
-                    checksum_crc32c: 1,
+                    blake3: vec![1; 32],
+                    shard_blake3: vec![],
                     actual_size: 1,
                 }],
                 writer_id: b.into(),

@@ -24,7 +24,6 @@ clap = { version = "4.0", features = ["derive"] }
 bytes = "1.0"
 fs2 = "0.4"
 
-crc32fast = "1.5"
 reed-solomon-erasure = "6.0"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 # Removed tonic-prost

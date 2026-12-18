@@ -306,7 +306,7 @@ impl World {
                 size: 0,
                 etag_md5: Some("v2".into()),
                 created_at_ms: Some(1),
-                block_checksums: vec![],
+                blocks: vec![],
                 writer_id: "creator".into(),
                 precondition: Some(crate::dfs::WritePrecondition {
                     condition: Some(crate::dfs::write_precondition::Condition::MustNotExist(

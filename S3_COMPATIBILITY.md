@@ -39,7 +39,7 @@ PutObject and UploadPart bodies are streamed: the gateway writes each block as i
 | Conditional GET/HEAD | yes | yes | yes |
 | Multipart upload / compose | listed parts, atomic | compose, atomic | listed parts, atomic |
 | User metadata, Content-Type | yes | yes | yes |
-| SSE with per-object keys | SSE-S3, SSE-KMS, SSE-C | Google-managed, CMEK, CSEK | SSE-S3-style (gateway master key) |
+| SSE with per-object keys | SSE-S3, SSE-KMS, SSE-C | Google-managed, CMEK, CSEK | SSE-S3-style (gateway master key), on for every object as in S3 (a request needs no SSE header; responses carry `x-amz-server-side-encryption: AES256`); no way to turn it off. GetBucketEncryption is not implemented |
 | Atomic rename | no | folders in HNS buckets | files, through the DFS client (cross-shard 2PC); not through the S3 API |
 | Object versioning | yes | yes | no: only the generation number of the current version |
 | Object tagging | yes | (labels on buckets) | yes: changed in place, no new version |
@@ -87,7 +87,7 @@ SigV4 is described in [docs/auth_v4_spec.md](docs/auth_v4_spec.md).
 | `DFS_CA_CERT`, `DFS_TLS_CERT`, `DFS_TLS_KEY` | (required) | Cluster CA and the gateway's client certificate (role `client`) for its calls to the cluster; see [docs/internal_tls.md](docs/internal_tls.md). |
 | `TLS_CERT`, `TLS_KEY` | (empty) | Server certificate of the S3 port; without them it serves plain HTTP. |
 | `S3_BLOCK_SIZE_BYTES` | `67108864` | Largest block a PUT or part is split into. |
-| `SSE_MASTER_KEY` | (empty) | Hex key that enables SSE: every object is encrypted with its own data key. |
+| `SSE_MASTER_KEY` | (required) | 64 hex chars (32 bytes), e.g. `openssl rand -hex 32`. Every object is encrypted (SSE-S3) with a data key of its own, wrapped by this key. The gateway does not start without it; losing the key loses the data. |
 | `AUDIT_LOG_ENABLED` | `true` | Record authentication and authorization events. |
 | `AUDIT_LOG_DIR` | `/tmp/s3_audit_log` | RocksDB directory of the audit log. |
 | `AUDIT_LOG_RETENTION_DAYS` | `30` | Days the audit log is kept. |

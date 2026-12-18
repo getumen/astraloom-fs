@@ -65,6 +65,9 @@ struct Args {
 
     #[command(flatten)]
     tls: TlsArgs,
+
+    #[command(flatten)]
+    shutdown: dfs_common::shutdown::ShutdownArgs,
 }
 
 // Axum state for sharing the Raft channel
@@ -97,9 +100,8 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
-    if args.shard_id.is_empty() {
-        anyhow::bail!("--shard-id must not be empty");
-    }
+    // ChunkServers accept only shard ids of this format.
+    dfs_common::ids::check_shard_id(&args.shard_id).map_err(anyhow::Error::msg)?;
     let tls = ClusterTls::load(&args.tls)?;
     tls.require_server_role(PeerRole::Master)?;
     let addr = args.addr.parse()?;
@@ -269,12 +271,16 @@ async fn main() -> anyhow::Result<()> {
     });
 
     tls.spawn_reloader();
-    tls.grpc_server()
-        .add_service(
-            MasterServiceServer::new(master).max_decoding_message_size(MAX_GRPC_MESSAGE_SIZE),
-        )
-        .serve_with_incoming(tls.bind_grpc(addr).await?)
-        .await?;
+    let incoming = tls.bind_grpc(addr).await?;
+    let drain = args.shutdown.drain();
+    dfs_common::shutdown::run_until_shutdown(drain, |stop| {
+        tls.grpc_server()
+            .add_service(
+                MasterServiceServer::new(master).max_decoding_message_size(MAX_GRPC_MESSAGE_SIZE),
+            )
+            .serve_with_incoming_shutdown(incoming, stop)
+    })
+    .await?;
 
     Ok(())
 }

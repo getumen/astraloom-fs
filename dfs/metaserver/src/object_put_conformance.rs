@@ -34,7 +34,7 @@
 //! the same limit. generation_match identifies the version.
 
 use crate::dfs::write_precondition::Condition;
-use crate::dfs::{BlockChecksumInfo, WritePrecondition};
+use crate::dfs::{BlockReport, WritePrecondition};
 use crate::master::MasterState;
 use crate::simple_raft::{apply_master_command, complete_outcome_key, MasterCommand};
 
@@ -302,9 +302,10 @@ impl Run {
             size: 1,
             etag_md5: Some(format!("etag-{}", writer_id)),
             created_at_ms: Some(1),
-            block_checksums: vec![BlockChecksumInfo {
+            blocks: vec![BlockReport {
                 block_id: block(w),
-                checksum_crc32c: 1,
+                blake3: vec![1; 32],
+                shard_blake3: vec![],
                 actual_size: 1,
             }],
             writer_id: writer_id.clone(),

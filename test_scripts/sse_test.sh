@@ -108,6 +108,45 @@ if [ "$RESULT" != "$NEW_CONTENT" ]; then
 fi
 echo "✓ Overwrite with SSE works"
 
+echo "Testing default encryption (no SSE header)..."
+DEFAULT_CONTENT="default-sse-$(date +%s)-$$"
+echo "$DEFAULT_CONTENT" > "$TMPFILE"
+PUT_HEADERS=$(aws_cmd s3api put-object --bucket sse-test-bucket --key default-obj.txt --body "$TMPFILE")
+if ! echo "$PUT_HEADERS" | grep -q "AES256"; then
+    echo "FAIL: PutObject without SSE header did not report ServerSideEncryption AES256"
+    echo "$PUT_HEADERS"
+    exit 1
+fi
+aws_cmd s3 cp s3://sse-test-bucket/default-obj.txt "$OUTFILE"
+[ "$(cat "$OUTFILE")" = "$DEFAULT_CONTENT" ] || { echo "FAIL: default-SSE object content mismatch"; exit 1; }
+if ! aws_cmd s3api head-object --bucket sse-test-bucket --key default-obj.txt | grep -q "AES256"; then
+    echo "FAIL: HeadObject of a plain PUT lacks AES256"
+    exit 1
+fi
+sleep 1
+if found_on_disk "$DEFAULT_CONTENT"; then
+    echo "FAIL: a PUT without SSE header is stored in plaintext"
+    exit 1
+fi
+echo "✓ PutObject without an SSE header is encrypted"
+
+aws_cmd s3api copy-object --bucket sse-test-bucket --key default-copy.txt \
+    --copy-source sse-test-bucket/default-obj.txt | grep -q "ETag" || { echo "FAIL: CopyObject"; exit 1; }
+aws_cmd s3api head-object --bucket sse-test-bucket --key default-copy.txt | grep -q "AES256" \
+    || { echo "FAIL: copy is not encrypted"; exit 1; }
+echo "✓ CopyObject result is encrypted"
+
+MP_FILE=$(mktemp)
+# 6,750,000 random bytes are exactly 9,000,000 base64 bytes; no pipe stage closes early under pipefail.
+head -c 6750000 /dev/urandom | base64 -w0 > "$MP_FILE"
+aws_cmd s3 cp "$MP_FILE" s3://sse-test-bucket/default-mp.bin --cli-read-timeout 0 >/dev/null
+aws_cmd s3api head-object --bucket sse-test-bucket --key default-mp.bin | grep -q "AES256" \
+    || { echo "FAIL: multipart object is not encrypted"; exit 1; }
+aws_cmd s3 cp s3://sse-test-bucket/default-mp.bin "$OUTFILE" >/dev/null
+cmp -s "$MP_FILE" "$OUTFILE" || { echo "FAIL: multipart round trip mismatch"; exit 1; }
+rm -f "$MP_FILE"
+echo "✓ Multipart object is encrypted and reads back"
+
 # Cleanup
 aws_cmd s3 rm s3://sse-test-bucket/sse-obj.txt 2>/dev/null || true
 aws_cmd s3 rb s3://sse-test-bucket --force 2>/dev/null || true

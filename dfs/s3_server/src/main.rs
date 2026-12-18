@@ -52,10 +52,23 @@ impl IntoResponse for InternalError {
 }
 
 fn parse_sse_master_key(hex_str: &str) -> anyhow::Result<[u8; 32]> {
-    let bytes = hex::decode(hex_str)?;
+    let bytes = hex::decode(hex_str.trim())?;
     bytes
         .try_into()
         .map_err(|_| anyhow::anyhow!("SSE_MASTER_KEY must be 32 bytes (64 hex chars)"))
+}
+
+/// The gateway encrypts every object (SSE-S3), so it cannot run without its
+/// master key: there is no unencrypted mode.
+fn sse_manager(master_key: Option<&str>) -> anyhow::Result<Arc<SseManager>> {
+    let hex_str = master_key.filter(|k| !k.trim().is_empty()).ok_or_else(|| {
+        anyhow::anyhow!(
+            "SSE_MASTER_KEY is not set: the S3 gateway encrypts every object (SSE-S3) and \
+             cannot start without a master key. Set it to 64 hex characters (32 bytes), \
+             e.g. the output of `openssl rand -hex 32`."
+        )
+    })?;
+    Ok(Arc::new(SseManager::new(parse_sse_master_key(hex_str)?)))
 }
 
 #[tokio::main]
@@ -219,18 +232,8 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
-    let sse_manager = std::env::var("SSE_MASTER_KEY").ok().and_then(|hex_str| {
-        match parse_sse_master_key(&hex_str) {
-            Ok(kek) => {
-                tracing::info!("SSE-S3 enabled");
-                Some(Arc::new(SseManager::new(kek)))
-            }
-            Err(e) => {
-                tracing::error!("Invalid SSE_MASTER_KEY: {}", e);
-                None
-            }
-        }
-    });
+    let sse_manager = sse_manager(std::env::var("SSE_MASTER_KEY").ok().as_deref())?;
+    tracing::info!("SSE-S3 enabled for every object");
 
     let state = S3AppState {
         client,
@@ -274,17 +277,32 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!("S3 Server listening on {}", addr);
 
+    let drain = dfs_common::shutdown::drain_from_env();
     if let (Some(cert), Some(key)) = (tls_cert, tls_key) {
         let config = dfs_common::security::get_axum_tls_config(&cert, &key).await?;
-        axum_server::bind_rustls(addr, config)
-            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
-            .await?;
+        dfs_common::shutdown::run_until_shutdown(drain, |stop| async move {
+            let handle = axum_server::Handle::new();
+            let graceful = handle.clone();
+            tokio::spawn(async move {
+                stop.await;
+                graceful.graceful_shutdown(Some(drain));
+            });
+            axum_server::bind_rustls(addr, config)
+                .handle(handle)
+                .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                .await
+        })
+        .await?;
     } else {
         let listener = tokio::net::TcpListener::bind(&addr).await?;
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
+        dfs_common::shutdown::run_until_shutdown(drain, |stop| async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(stop)
+            .await
+        })
         .await?;
     }
 
@@ -354,6 +372,19 @@ mod tests {
         let hex = "0".repeat(64);
         let kek = parse_sse_master_key(&hex).unwrap();
         assert_eq!(kek, [0u8; 32]);
+    }
+
+    #[test]
+    fn test_startup_fails_without_a_master_key() {
+        for missing in [None, Some(""), Some("  ")] {
+            let err = sse_manager(missing)
+                .err()
+                .expect("must not start")
+                .to_string();
+            assert!(err.contains("SSE_MASTER_KEY is not set"), "{err}");
+        }
+        assert!(sse_manager(Some("deadbeef")).is_err());
+        assert!(sse_manager(Some(&"00".repeat(32))).is_ok());
     }
 
     #[test]

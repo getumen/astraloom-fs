@@ -43,7 +43,7 @@ async fn read(
         .map_err(|e| tonic::Status::unavailable(format!("connect: {:?}", e)))?;
     ChunkServerServiceClient::new(channel)
         .read_block(ReadBlockRequest {
-            block_id: "missing".into(),
+            block_id: "00000000-0000-4000-8000-0000000000ff".into(),
             offset: 0,
             length: 0,
         })
@@ -122,12 +122,13 @@ async fn grpc_checks_the_role_of_the_caller() {
             let channel = tls.connect(&addr, Role::ChunkServer).await.unwrap();
             ChunkServerServiceClient::new(channel)
                 .replicate_block(ReplicateBlockRequest {
-                    block_id: "b".into(),
+                    block_id: "00000000-0000-4000-8000-000000000001".into(),
                     data: b"data".to_vec(),
                     next_servers: vec![],
-                    expected_checksum_crc32c: 0,
+                    expected_blake3: vec![],
                     master_term: 0,
                     shard_id: "shard-1".into(),
+                    restore: false,
                 })
                 .await
                 .map(|_| ())

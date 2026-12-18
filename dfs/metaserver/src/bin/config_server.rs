@@ -41,6 +41,9 @@ struct Args {
     #[command(flatten)]
     tls: TlsArgs,
 
+    #[command(flatten)]
+    shutdown: dfs_common::shutdown::ShutdownArgs,
+
     /// Initial ranges, set once all their shards registered: range starts
     /// and owners, the first start empty, e.g. "=shard-1,/m=shard-2".
     /// Shards not listed are standbys that a split can move a range to.
@@ -162,10 +165,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Config Server listening on {}", addr);
 
     tls.spawn_reloader();
-    tls.grpc_server()
-        .add_service(ConfigServiceServer::new(config_server))
-        .serve_with_incoming(tls.bind_grpc(addr).await?)
-        .await?;
+    let incoming = tls.bind_grpc(addr).await?;
+    let drain = args.shutdown.drain();
+    dfs_common::shutdown::run_until_shutdown(drain, |stop| {
+        tls.grpc_server()
+            .add_service(ConfigServiceServer::new(config_server))
+            .serve_with_incoming_shutdown(incoming, stop)
+    })
+    .await?;
 
     Ok(())
 }

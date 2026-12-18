@@ -10,6 +10,10 @@ echo "===================================="
 # Certificates for mutual TLS inside the cluster
 bash "$(dirname "$0")/test_scripts/generate_certs.sh"
 
+# The S3 gateway encrypts every object and needs a master key; a new one is
+# generated unless SSE_MASTER_KEY is set. Keep it to read the data after a restart.
+source "$(dirname "$0")/test_scripts/lib/sse.sh"
+
 # Build the Docker image
 echo "📦 Building Docker image..."
 docker compose build

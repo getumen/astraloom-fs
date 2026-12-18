@@ -11,6 +11,7 @@ use crate::dfs::{
     GetFileInfoRequest, ListFilesRequest, ReadBlockRequest, RenameRequest, WriteBlockRequest,
 };
 use anyhow::{anyhow, bail};
+use dfs_common::integrity::{self, Hash};
 use dfs_common::security::{ClusterTls, Role};
 use dfs_common::sharding::ShardMap;
 use std::collections::HashMap;
@@ -228,6 +229,118 @@ where
     }
 }
 
+/// Checks that every server that wrote a block acknowledged the BLAKE3 the
+/// writer computed of it.
+fn check_acknowledged(
+    block_id: &str,
+    resp: &crate::dfs::WriteBlockResponse,
+    expected: &Hash,
+) -> anyhow::Result<()> {
+    if resp.replica_blake3.len() != resp.replicas_written as usize
+        || resp.replica_blake3.is_empty()
+        || resp.replica_blake3.iter().any(|h| h[..] != expected[..])
+    {
+        bail!(
+            "Block {}: the replicas acknowledged other bytes than were written",
+            block_id
+        );
+    }
+    Ok(())
+}
+
+/// Writes the shards of an EC block, shard i to `servers[i]`, each with its
+/// BLAKE3, and returns those (for CompleteFile).
+async fn write_ec_shards(
+    client: &Client,
+    block_id: &str,
+    shards: Vec<Vec<u8>>,
+    servers: &[String],
+    master_term: u64,
+    shard_id: &str,
+) -> anyhow::Result<Vec<Vec<u8>>> {
+    let hashes: Vec<Hash> = shards.iter().map(|s| integrity::hash(s)).collect();
+    let writes = shards
+        .into_iter()
+        .zip(servers)
+        .zip(&hashes)
+        .enumerate()
+        .map(|(shard_idx, ((data, cs_addr), hash))| async move {
+            let channel = client.connect_endpoint(cs_addr, Role::ChunkServer).await?;
+            let mut cs_client = ChunkServerServiceClient::with_interceptor(
+                channel,
+                dfs_common::telemetry::tracing_interceptor
+                    as fn(tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status>,
+            )
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_SIZE);
+            let req = WriteBlockRequest {
+                block_id: block_id.to_string(),
+                data,
+                next_servers: vec![],
+                expected_blake3: hash.to_vec(),
+                shard_index: shard_idx as i32,
+                master_term,
+                shard_id: shard_id.to_string(),
+            };
+            let resp = write_block_retrying(&mut cs_client, req).await?;
+            if !resp.success {
+                bail!("Shard {} write failed: {}", shard_idx, resp.error_message);
+            }
+            check_acknowledged(block_id, &resp, hash)
+        });
+    futures_util::future::try_join_all(writes).await?;
+    Ok(hashes.iter().map(|h| h.to_vec()).collect())
+}
+
+/// The expected BLAKE3 of a block's data, as the Master recorded it.
+fn block_hash(block: &crate::dfs::BlockInfo) -> anyhow::Result<Hash> {
+    integrity::parse(&block.blake3)
+        .ok_or_else(|| anyhow!("Block {} has no BLAKE3 recorded", block.block_id))
+}
+
+/// A copy that failed verification against the recorded BLAKE3.
+#[derive(Debug)]
+struct Corrupt(String);
+
+impl std::fmt::Display for Corrupt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for Corrupt {}
+
+/// The bytes `[offset, offset + length)` (to the end of the block if
+/// `length` is 0) of a ReadBlock response, after verifying the response
+/// against the block's BLAKE3.
+fn verified_range(
+    resp: &crate::dfs::ReadBlockResponse,
+    offset: u64,
+    length: u64,
+    expected: &Hash,
+) -> Result<Vec<u8>, String> {
+    integrity::verify(
+        expected,
+        resp.total_size,
+        resp.data_offset,
+        &resp.data,
+        &resp.outboard,
+    )?;
+    let end = if length == 0 {
+        resp.total_size
+    } else {
+        offset.saturating_add(length).min(resp.total_size)
+    };
+    let data_end = resp.data_offset + resp.data.len() as u64;
+    if offset < resp.data_offset || end > data_end || offset > end {
+        return Err(format!(
+            "the response [{}, {}) does not cover the range [{}, {})",
+            resp.data_offset, data_end, offset, end
+        ));
+    }
+    let from = (offset - resp.data_offset) as usize;
+    Ok(resp.data[from..from + (end - offset) as usize].to_vec())
+}
+
 pub const DEFAULT_BLOCK_SIZE: usize = 64 * 1024 * 1024;
 
 /// How a write is published (see CreateFileRequest and CompleteFileRequest).
@@ -276,7 +389,7 @@ pub struct BlockWriter {
     alloc_masters: Vec<String>,
     /// Data of the next block.
     pending: Vec<u8>,
-    blocks: Vec<crate::dfs::BlockChecksumInfo>,
+    blocks: Vec<crate::dfs::BlockReport>,
     size: u64,
     md5: md5::Context,
 }
@@ -363,7 +476,7 @@ impl BlockWriter {
                     size: self.size,
                     etag_md5: etag_md5.clone(),
                     created_at_ms: now,
-                    block_checksums: self.blocks.clone(),
+                    blocks: self.blocks.clone(),
                     precondition: opts.precondition.clone(),
                     attributes: opts.attributes.clone(),
                     stage_only: opts.stage_only,
@@ -707,7 +820,7 @@ impl Client {
         writer_id: &str,
         alloc_masters: &[String],
         buffer: Vec<u8>,
-    ) -> anyhow::Result<crate::dfs::BlockChecksumInfo> {
+    ) -> anyhow::Result<crate::dfs::BlockReport> {
         let writer_id = writer_id.to_string();
         let m = self.session.begin();
         let (alloc_resp, _) = self
@@ -772,72 +885,26 @@ impl Client {
                 );
             }
             let shards = dfs_common::erasure::encode(&buffer, data_shards, parity_shards)?;
-
-            // Compute CRC32C checksum for each shard before writing
-            let shard_checksums: Vec<u32> = shards
-                .iter()
-                .map(|s| {
-                    let mut h = crc32fast::Hasher::new();
-                    h.update(s);
-                    h.finalize()
-                })
-                .collect();
-
-            // Compute CRC32C of the original (pre-encoding) buffer for the block-level checksum
-            let mut full_hasher = crc32fast::Hasher::new();
-            full_hasher.update(&buffer);
-            let full_checksum = full_hasher.finalize();
-
-            // Write all shards in parallel (no pipeline, each goes to its own CS)
-            let mut write_futs = Vec::new();
-            for (shard_idx, (shard_data, cs_addr)) in
-                shards.into_iter().zip(chunk_servers.iter()).enumerate()
-            {
-                let block_id = block.block_id.clone();
-                let cs_url = cs_addr.clone();
-                let self_clone = self.clone();
-                let shard_idx_i32 = shard_idx as i32;
-                let checksum = shard_checksums[shard_idx];
-                let shard_id = shard_id.clone();
-                write_futs.push(async move {
-                    let channel = self_clone
-                        .connect_endpoint(&cs_url, Role::ChunkServer)
-                        .await?;
-                    let mut cs_client = crate::dfs::chunk_server_service_client::ChunkServerServiceClient::with_interceptor(
-                        channel,
-                        dfs_common::telemetry::tracing_interceptor
-                            as fn(tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status>,
-                    )
-                    .max_decoding_message_size(MAX_GRPC_MESSAGE_SIZE);
-                    let req = WriteBlockRequest {
-                        block_id: block_id.clone(),
-                        data: shard_data,
-                        next_servers: vec![],
-                        expected_checksum_crc32c: checksum,
-                        shard_index: shard_idx_i32,
-                        master_term,
-                        shard_id,
-                    };
-                    let resp = write_block_retrying(&mut cs_client, req).await?;
-                    if !resp.success {
-                        bail!("Shard {} write failed: {}", shard_idx_i32, resp.error_message);
-                    }
-                    Ok::<(), anyhow::Error>(())
-                });
-            }
-            futures_util::future::try_join_all(write_futs).await?;
+            let shard_blake3 = write_ec_shards(
+                self,
+                &block.block_id,
+                shards,
+                &chunk_servers,
+                master_term,
+                &shard_id,
+            )
+            .await?;
             // actual_size is the original, unpadded size.
-            return Ok(crate::dfs::BlockChecksumInfo {
+            return Ok(crate::dfs::BlockReport {
                 block_id: block.block_id,
-                checksum_crc32c: full_checksum,
+                blake3: integrity::hash(&buffer).to_vec(),
                 actual_size: buffer.len() as u64,
+                shard_blake3,
             });
         }
 
         // Replicated: write through the pipeline of chunk_servers.
-        let mut hasher_crc = crc32fast::Hasher::new();
-        hasher_crc.update(&buffer);
-        let checksum_crc32c = hasher_crc.finalize();
+        let blake3 = integrity::hash(&buffer);
         let actual_size = buffer.len() as u64;
         let channel = self
             .connect_endpoint(&chunk_servers[0], Role::ChunkServer)
@@ -855,7 +922,7 @@ impl Client {
                 block_id: block.block_id.clone(),
                 data: buffer,
                 next_servers: chunk_servers[1..].to_vec(),
-                expected_checksum_crc32c: checksum_crc32c,
+                expected_blake3: blake3.to_vec(),
                 shard_index: -1, // replicated
                 master_term,
                 shard_id,
@@ -865,6 +932,8 @@ impl Client {
         if !write_resp.success {
             bail!("Failed to write block: {}", write_resp.error_message);
         }
+        // Every replica computed the BLAKE3 of what it received.
+        check_acknowledged(&block.block_id, &write_resp, &blake3)?;
         if write_resp.replicas_written < chunk_servers.len() as i32 {
             tracing::warn!(
                 "Block {} written to {}/{} replicas",
@@ -873,10 +942,11 @@ impl Client {
                 chunk_servers.len()
             );
         }
-        Ok(crate::dfs::BlockChecksumInfo {
+        Ok(crate::dfs::BlockReport {
             block_id: block.block_id,
-            checksum_crc32c,
+            blake3: blake3.to_vec(),
             actual_size,
+            shard_blake3: vec![],
         })
     }
 
@@ -1033,72 +1103,33 @@ impl Client {
         }
 
         let shards = dfs_common::erasure::encode(&buffer, data_shards, parity_shards)?;
-        let shard_checksums: Vec<u32> = shards
-            .iter()
-            .map(|s| {
-                let mut h = crc32fast::Hasher::new();
-                h.update(s);
-                h.finalize()
-            })
-            .collect();
-        let mut full_hasher = crc32fast::Hasher::new();
-        full_hasher.update(&buffer);
-        let full_checksum = full_hasher.finalize();
-
-        let mut write_futs = Vec::new();
-        for (shard_idx, (shard_data, cs_addr)) in
-            shards.into_iter().zip(chunk_servers.iter()).enumerate()
-        {
-            let block_id = block.block_id.clone();
-            let cs_url = cs_addr.clone();
-            let self_clone = self.clone();
-            let shard_idx_i32 = shard_idx as i32;
-            let checksum = shard_checksums[shard_idx];
-            let shard_id = shard_id.clone();
-            write_futs.push(async move {
-                let channel = self_clone
-                        .connect_endpoint(&cs_url, Role::ChunkServer)
-                        .await?;
-                let mut cs_client = crate::dfs::chunk_server_service_client::ChunkServerServiceClient::with_interceptor(
-                    channel,
-                    dfs_common::telemetry::tracing_interceptor
-                        as fn(tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status>,
-                )
-                .max_decoding_message_size(MAX_GRPC_MESSAGE_SIZE);
-                let req = WriteBlockRequest {
-                    block_id: block_id.clone(),
-                    data: shard_data,
-                    next_servers: vec![],
-                    expected_checksum_crc32c: checksum,
-                    shard_index: shard_idx_i32,
-                    master_term,
-                    shard_id,
-                };
-                let resp = write_block_retrying(&mut cs_client, req).await?;
-                if !resp.success {
-                    bail!("Shard {} write failed: {}", shard_idx_i32, resp.error_message);
-                }
-                Ok::<(), anyhow::Error>(())
-            });
-        }
-        futures_util::future::try_join_all(write_futs).await?;
+        let shard_blake3 = write_ec_shards(
+            self,
+            &block.block_id,
+            shards,
+            &chunk_servers,
+            master_term,
+            &shard_id,
+        )
+        .await?;
 
         // Complete file
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
-        let ec_block_checksum = crate::dfs::BlockChecksumInfo {
+        let ec_block_report = crate::dfs::BlockReport {
             block_id: block.block_id.clone(),
-            checksum_crc32c: full_checksum,
+            blake3: integrity::hash(&buffer).to_vec(),
             actual_size: original_size,
+            shard_blake3,
         };
         let m = self.session.begin();
         let (complete_resp, _) = self
             .execute_rpc(Some(dest), |mut client| {
                 let m = m.clone();
                 let dest = dest.to_string();
-                let blocks = vec![ec_block_checksum.clone()];
+                let blocks = vec![ec_block_report.clone()];
                 let writer_id = writer_id.clone();
                 let precondition = opts.precondition.clone();
                 let attributes = opts.attributes.clone();
@@ -1110,7 +1141,7 @@ impl Client {
                         size: original_size,
                         etag_md5: opts.etag_md5.clone().unwrap_or_default(),
                         created_at_ms: now,
-                        block_checksums: blocks,
+                        blocks,
                         precondition,
                         attributes,
                         stage_only,
@@ -1166,7 +1197,7 @@ impl Client {
             let data = if block.ec_data_shards > 0 {
                 self.read_ec_block(&block).await?
             } else {
-                self.read_block_range(&block.locations, &block.block_id, 0, 0)
+                self.read_block_range(&block.locations, &block.block_id, 0, 0, block_hash(&block)?)
                     .await?
             };
             file.write_all(&data)?;
@@ -1288,6 +1319,7 @@ impl Client {
                     &block.block_id,
                     block_offset,
                     block_length,
+                    block_hash(&block)?,
                 )
                 .await?
             };
@@ -1385,18 +1417,21 @@ impl Client {
         Ok((metadata, result))
     }
 
-    /// Read a block range from a single ChunkServer location.
-    /// `length = 0` means read the entire block.
+    /// Read a block range from a single ChunkServer location, verified
+    /// against the block's BLAKE3 `expected` (see ReadBlockResponse).
+    /// `length = 0` means to the end of the block. A copy that fails
+    /// verification is reported to the Masters as a bad block.
     async fn read_block_from_location(
         &self,
         location: &str,
         block_id: &str,
         offset: u64,
         length: u64,
+        expected: Hash,
     ) -> anyhow::Result<Vec<u8>> {
         // Bounded as a whole (connect, handshake and transfer), so an
         // unresponsive ChunkServer makes the caller try the next replica.
-        tokio::time::timeout(CHUNK_READ_TIMEOUT, async {
+        let resp = tokio::time::timeout(CHUNK_READ_TIMEOUT, async {
             let channel = self.connect_endpoint(location, Role::ChunkServer).await?;
             let mut client = ChunkServerServiceClient::with_interceptor(
                 channel,
@@ -1410,11 +1445,41 @@ impl Client {
                 offset,
                 length,
             });
-            let data = client.read_block(request).await?.into_inner().data;
-            Ok(data)
+            anyhow::Ok(client.read_block(request).await?.into_inner())
         })
         .await
-        .map_err(|_| anyhow::anyhow!("Reading block {} from {} timed out", block_id, location))?
+        .map_err(|_| anyhow::anyhow!("Reading block {} from {} timed out", block_id, location))??;
+        match verified_range(&resp, offset, length, &expected) {
+            Ok(data) => Ok(data),
+            Err(e) => {
+                tracing::error!("Block {} on {} is corrupt: {}", block_id, location, e);
+                let client = self.clone();
+                let (id, loc) = (block_id.to_string(), location.to_string());
+                tokio::spawn(async move { client.report_bad_block(&id, &loc).await });
+                Err(Corrupt(format!("block {} on {}: {}", block_id, location, e)).into())
+            }
+        }
+    }
+
+    /// Tells every Master that the copy of `block_id` on `location` failed
+    /// verification (best effort: the leader of the block's shard keeps it
+    /// and asks the server to verify the copy; the other Masters refuse).
+    async fn report_bad_block(&self, block_id: &str, location: &str) {
+        for master in self.shard_peer_lists().await.into_iter().flatten() {
+            let Ok(channel) = self.connect_endpoint(&master, Role::Master).await else {
+                continue;
+            };
+            let request = crate::dfs::ReportBadBlockRequest {
+                block_id: block_id.to_string(),
+                location: location.to_string(),
+            };
+            if let Err(e) = MasterServiceClient::new(channel)
+                .report_bad_block(request)
+                .await
+            {
+                tracing::debug!("Reporting bad block {} to {}: {}", block_id, master, e);
+            }
+        }
     }
 
     /// Read a block range from the given locations, applying hedging if configured.
@@ -1425,6 +1490,7 @@ impl Client {
         block_id: &str,
         offset: u64,
         length: u64,
+        expected: Hash,
     ) -> anyhow::Result<Vec<u8>> {
         if locations.is_empty() {
             bail!("Block {} has no locations", block_id);
@@ -1435,7 +1501,7 @@ impl Client {
             _ => {
                 for location in locations {
                     match self
-                        .read_block_from_location(location, block_id, offset, length)
+                        .read_block_from_location(location, block_id, offset, length, expected)
                         .await
                     {
                         Ok(data) => return Ok(data),
@@ -1458,7 +1524,7 @@ impl Client {
         let loc0 = locations[0].clone();
         let mut primary = tokio::spawn(async move {
             self1
-                .read_block_from_location(&loc0, &bid, offset, length)
+                .read_block_from_location(&loc0, &bid, offset, length, expected)
                 .await
         });
 
@@ -1487,7 +1553,7 @@ impl Client {
         let loc1 = locations[1].clone();
         let mut hedge = tokio::spawn(async move {
             self2
-                .read_block_from_location(&loc1, &bid2, offset, length)
+                .read_block_from_location(&loc1, &bid2, offset, length, expected)
                 .await
         });
 
@@ -1567,7 +1633,7 @@ impl Client {
         );
         for location in locations.iter().skip(2) {
             match self
-                .read_block_from_location(location, block_id, offset, length)
+                .read_block_from_location(location, block_id, offset, length, expected)
                 .await
             {
                 Ok(data) => return Ok(data),
@@ -1587,16 +1653,30 @@ impl Client {
         let original_size = block.original_size as usize;
         let total = data_shards + parity_shards;
 
-        // Fetch all shards concurrently
+        if block.shard_blake3.len() != total {
+            bail!(
+                "EC block {} has no BLAKE3 recorded for each shard",
+                block.block_id
+            );
+        }
+        let expected = block_hash(block)?;
+        // Fetch all shards concurrently; each is verified against its BLAKE3,
+        // and one that fails is not used (it counts as missing).
         let mut fetch_futs = Vec::new();
         for (i, loc) in block.locations.iter().enumerate() {
             let block_id = block.block_id.clone();
             let loc = loc.clone();
             let self_clone = self.clone();
+            let expected = block.shard_blake3.get(i).and_then(|h| integrity::parse(h));
             fetch_futs.push(async move {
-                let result = self_clone
-                    .read_block_from_location(&loc, &block_id, 0, 0)
-                    .await;
+                let result = match expected {
+                    Some(expected) => {
+                        self_clone
+                            .read_block_from_location(&loc, &block_id, 0, 0, expected)
+                            .await
+                    }
+                    None => Err(anyhow!("shard {} has no BLAKE3", i)),
+                };
                 (i, result)
             });
         }
@@ -1625,17 +1705,30 @@ impl Client {
 
         // Fast path: all data shards present — just concatenate
         let all_data_ok = opt_shards[..data_shards].iter().all(|s| s.is_some());
-        if all_data_ok {
+        let data = if all_data_ok {
             let mut result = Vec::new();
             for s in &opt_shards[..data_shards] {
                 result.extend_from_slice(s.as_ref().unwrap());
             }
             result.truncate(original_size);
-            return Ok(result);
+            result
+        } else {
+            // Degraded read: RS decode
+            dfs_common::erasure::decode(&mut opt_shards, data_shards, parity_shards, original_size)?
+        };
+        // Shards that match their own hashes may still be shards of other
+        // data (a faulty encoder): the decoded data must be the block's.
+        let actual = integrity::hash(&data);
+        if actual != expected {
+            return Err(Corrupt(format!(
+                "EC block {} decodes to data with BLAKE3 {}, expected {}",
+                block.block_id,
+                integrity::hex(&actual),
+                integrity::hex(&expected)
+            ))
+            .into());
         }
-
-        // Degraded read: RS decode
-        dfs_common::erasure::decode(&mut opt_shards, data_shards, parity_shards, original_size)
+        Ok(data)
     }
 
     /// Helper function to fetch a single block from any available location.
@@ -1647,7 +1740,7 @@ impl Client {
         if block.ec_data_shards > 0 {
             self.read_ec_block(block).await
         } else {
-            self.read_block_range(&block.locations, &block.block_id, 0, 0)
+            self.read_block_range(&block.locations, &block.block_id, 0, 0, block_hash(block)?)
                 .await
         }
     }
@@ -2210,6 +2303,7 @@ mod tests {
                 success: true,
                 error_message: String::new(),
                 replicas_written: 1,
+                replica_blake3: vec![integrity::hash(b"data").to_vec()],
             }))
         }
 
@@ -2262,6 +2356,163 @@ mod tests {
         .await
         .map(|_| ());
         (result, writes.load(Ordering::SeqCst))
+    }
+
+    /// A ChunkServer serving `data` for any block id, with the outboard of
+    /// `data` (a replica whose own checks pass, whatever the bytes).
+    struct StaticChunkServer {
+        data: Vec<u8>,
+    }
+
+    #[tonic::async_trait]
+    impl ChunkServerService for StaticChunkServer {
+        async fn write_block(
+            &self,
+            _: tonic::Request<WriteBlockRequest>,
+        ) -> Result<tonic::Response<WriteBlockResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("test"))
+        }
+
+        async fn read_block(
+            &self,
+            request: tonic::Request<ReadBlockRequest>,
+        ) -> Result<tonic::Response<ReadBlockResponse>, tonic::Status> {
+            let req = request.into_inner();
+            let total = self.data.len() as u64;
+            let length = if req.length == 0 {
+                total - req.offset
+            } else {
+                req.length
+            };
+            let (start, end) = integrity::widen(total, req.offset, length);
+            Ok(tonic::Response::new(ReadBlockResponse {
+                data: self.data[start as usize..end as usize].to_vec(),
+                data_offset: start,
+                total_size: total,
+                outboard: integrity::outboard(&self.data).1,
+            }))
+        }
+
+        async fn replicate_block(
+            &self,
+            _: tonic::Request<ReplicateBlockRequest>,
+        ) -> Result<tonic::Response<ReplicateBlockResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("test"))
+        }
+    }
+
+    async fn serve_static(
+        pki: &dfs_common::security::test_certs::TestPki,
+        data: Vec<u8>,
+    ) -> String {
+        let tls = pki.tls(&[Role::ChunkServer]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let incoming = tls.grpc_incoming(listener).unwrap();
+        tokio::spawn(
+            tls.grpc_server()
+                .add_service(ChunkServerServiceServer::new(StaticChunkServer { data }))
+                .serve_with_incoming(incoming),
+        );
+        addr
+    }
+
+    /// A replica whose bytes differ from the recorded BLAKE3 is detected on
+    /// read, also for a range, and the read fails over to the next replica.
+    #[tokio::test]
+    async fn a_corrupt_replica_is_detected_on_read_and_failed_over() {
+        const G: usize = integrity::GROUP_LEN as usize;
+        let pki = dfs_common::security::test_certs::TestPki::new();
+        let good: Vec<u8> = (0..3 * G + 7).map(|i| (i % 251) as u8).collect();
+        let root = integrity::hash(&good);
+        let mut bad = good.clone();
+        bad[G + 5] ^= 1;
+        let bad_addr = serve_static(&pki, bad).await;
+        let good_addr = serve_static(&pki, good.clone()).await;
+        let client = Client::new(vec![], vec![], pki.tls(&[Role::Client]));
+        let both = [bad_addr.clone(), good_addr];
+
+        for (offset, length) in [(G as u64, 100), (0, 0), (G as u64 + 5, 1)] {
+            let end = if length == 0 {
+                good.len()
+            } else {
+                (offset + length) as usize
+            };
+            assert_eq!(
+                client
+                    .read_block_range(&both, "b", offset, length, root)
+                    .await
+                    .unwrap(),
+                good[offset as usize..end],
+                "range {}+{}",
+                offset,
+                length
+            );
+        }
+        let err = client
+            .read_block_range(std::slice::from_ref(&bad_addr), "b", G as u64 + 1, 10, root)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("from any location"), "{}", err);
+        let err = client
+            .read_block_from_location(&bad_addr, "b", G as u64 + 1, 10, root)
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<Corrupt>().is_some(), "{}", err);
+        // Its outboard holds the corrupt group's chaining value, so even a
+        // range of its intact groups does not verify: nothing of it is used.
+        assert!(client
+            .read_block_range(&[bad_addr], "b", 2 * G as u64, 10, root)
+            .await
+            .is_err());
+    }
+
+    /// An EC read checks each shard against its BLAKE3 and the decoded data
+    /// against the block's, also when it decodes around a bad shard: shards
+    /// that match their own hashes but encode other data (a faulty encoder)
+    /// are refused.
+    #[tokio::test]
+    async fn an_ec_read_verifies_the_decoded_data() {
+        let pki = dfs_common::security::test_certs::TestPki::new();
+        let data: Vec<u8> = (0..100_001).map(|i| (i % 253) as u8).collect();
+        let shards = dfs_common::erasure::encode(&data, 2, 1).unwrap();
+        let mut locations = Vec::new();
+        for shard in &shards {
+            locations.push(serve_static(&pki, shard.clone()).await);
+        }
+        let client = Client::new(vec![], vec![], pki.tls(&[Role::Client]));
+        let block = crate::dfs::BlockInfo {
+            block_id: "00000000-0000-4000-8000-000000000001".into(),
+            locations: locations.clone(),
+            blake3: integrity::hash(&data).to_vec(),
+            shard_blake3: shards.iter().map(|s| integrity::hash(s).to_vec()).collect(),
+            ec_data_shards: 2,
+            ec_parity_shards: 1,
+            original_size: data.len() as u64,
+            ..Default::default()
+        };
+        assert_eq!(client.read_ec_block(&block).await.unwrap(), data);
+        // Data shard 0 is bad: decoded from shard 1 and the parity.
+        let degraded = crate::dfs::BlockInfo {
+            locations: vec![
+                locations[1].clone(),
+                locations[1].clone(),
+                locations[2].clone(),
+            ],
+            ..block.clone()
+        };
+        assert_eq!(client.read_ec_block(&degraded).await.unwrap(), data);
+
+        let mut other = data.clone();
+        other[0] ^= 1;
+        for block in [block, degraded] {
+            let substituted = crate::dfs::BlockInfo {
+                blake3: integrity::hash(&other).to_vec(),
+                ..block
+            };
+            let err = client.read_ec_block(&substituted).await.unwrap_err();
+            assert!(err.downcast_ref::<Corrupt>().is_some(), "{}", err);
+        }
     }
 
     // Right after a failover a ChunkServer may not know the new leader's
@@ -2357,7 +2608,7 @@ mod tests {
     async fn test_read_block_from_location_unreachable_returns_error() {
         let client = make_client();
         let result = client
-            .read_block_from_location("localhost:19999", "block-x", 0, 0)
+            .read_block_from_location("localhost:19999", "block-x", 0, 0, [0; 32])
             .await;
         assert!(result.is_err(), "Expected error for unreachable server");
     }
@@ -2369,7 +2620,8 @@ mod tests {
             block_id: "b1".to_string(),
             size: 0,
             locations: vec![],
-            checksum_crc32c: 0,
+            blake3: vec![1; 32],
+            shard_blake3: vec![],
             ec_data_shards: 0,
             ec_parity_shards: 0,
             original_size: 0,
@@ -2400,7 +2652,8 @@ mod tests {
             block_id: "b1".to_string(),
             size: 0,
             locations: vec!["localhost:19999".to_string()], // unreachable
-            checksum_crc32c: 0,
+            blake3: vec![1; 32],
+            shard_blake3: vec![],
             ec_data_shards: 0,
             ec_parity_shards: 0,
             original_size: 0,
@@ -2418,7 +2671,8 @@ mod tests {
             block_id: "b2".to_string(),
             size: 0,
             locations: vec!["localhost:19997".to_string(), "localhost:19998".to_string()],
-            checksum_crc32c: 0,
+            blake3: vec![1; 32],
+            shard_blake3: vec![],
             ec_data_shards: 0,
             ec_parity_shards: 0,
             original_size: 0,

@@ -117,6 +117,8 @@ pub fn grpc_allowed_roles(path: &str) -> &'static [Role] {
             | "ComposeFile" | "Rename" | "GetSafeModeStatus" | "GetClusterInfo",
         ) => USERS,
         ("dfs.MasterService", "GetBlockLocations") => &[Client, Admin, ChunkServer],
+        // A reader that found a copy failing verification.
+        ("dfs.MasterService", "ReportBadBlock") => &[Client, Admin],
         (
             "dfs.MasterService",
             "SetSafeMode" | "MoveBlock" | "AddRaftServer" | "RemoveRaftServer" | "SplitRange"

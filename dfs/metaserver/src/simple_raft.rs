@@ -406,7 +406,7 @@ pub enum MasterCommand {
         size: u64,
         etag_md5: Option<String>,
         created_at_ms: Option<u64>,
-        block_checksums: Vec<crate::dfs::BlockChecksumInfo>,
+        blocks: Vec<crate::dfs::BlockReport>,
         writer_id: String,
         precondition: Option<crate::dfs::WritePrecondition>,
         attributes: std::collections::HashMap<String, String>,
@@ -3069,12 +3069,10 @@ pub(crate) fn apply_master_command(master_state: &mut MasterState, cmd: &MasterC
                 let (ec_data, ec_parity) = (write.ec_data_shards, write.ec_parity_shards);
                 write.blocks.push(crate::dfs::BlockInfo {
                     block_id: block_id.clone(),
-                    size: 0,
                     locations: locations.clone(),
-                    checksum_crc32c: 0,
                     ec_data_shards: ec_data,
                     ec_parity_shards: ec_parity,
-                    original_size: 0,
+                    ..Default::default()
                 });
                 tracing::info!("Allocated block {} for {}", block_id, path);
             } else {
@@ -3436,7 +3434,7 @@ pub(crate) fn apply_master_command(master_state: &mut MasterState, cmd: &MasterC
             size,
             etag_md5,
             created_at_ms,
-            block_checksums,
+            blocks,
             writer_id,
             precondition,
             attributes,
@@ -3454,7 +3452,7 @@ pub(crate) fn apply_master_command(master_state: &mut MasterState, cmd: &MasterC
                 size: *size,
                 etag_md5: etag_md5.clone(),
                 created_at_ms: *created_at_ms,
-                block_checksums,
+                blocks,
                 precondition: precondition.as_ref(),
                 attributes,
                 container,
@@ -6181,9 +6179,10 @@ mod tests {
             block_id: id.into(),
             ..Default::default()
         };
-        let report = |id: &str| crate::dfs::BlockChecksumInfo {
+        let report = |id: &str| crate::dfs::BlockReport {
             block_id: id.into(),
-            checksum_crc32c: 1,
+            blake3: vec![1; 32],
+            shard_blake3: vec![],
             actual_size: 1,
         };
         let file = crate::dfs::FileMetadata {
@@ -6206,6 +6205,56 @@ mod tests {
         );
         let empty = crate::dfs::FileMetadata::default();
         assert!(reports_every_block(&empty, &[]), "empty file");
+
+        // Every block must come with its BLAKE3.
+        let unhashed = |id: &str| crate::dfs::BlockReport {
+            blake3: vec![],
+            ..report(id)
+        };
+        assert!(
+            !reports_every_block(&file, &[report("a"), unhashed("b")]),
+            "a block without its BLAKE3"
+        );
+        let short = crate::dfs::BlockReport {
+            blake3: vec![1; 31],
+            ..report("b")
+        };
+        assert!(!reports_every_block(&file, &[report("a"), short]));
+        // An EC block needs the BLAKE3 of its data and of each of its shards.
+        let ec_file = crate::dfs::FileMetadata {
+            blocks: vec![crate::dfs::BlockInfo {
+                block_id: "e".into(),
+                ec_data_shards: 2,
+                ec_parity_shards: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let ec_report = |shards: usize| crate::dfs::BlockReport {
+            block_id: "e".into(),
+            actual_size: 1,
+            blake3: vec![2; 32],
+            shard_blake3: vec![vec![1; 32]; shards],
+        };
+        assert!(reports_every_block(&ec_file, &[ec_report(3)]));
+        assert!(
+            !reports_every_block(
+                &ec_file,
+                &[crate::dfs::BlockReport {
+                    blake3: vec![],
+                    ..ec_report(3)
+                }]
+            ),
+            "the shards' hashes only"
+        );
+        assert!(
+            !reports_every_block(&ec_file, &[ec_report(2)]),
+            "a shard unhashed"
+        );
+        assert!(
+            !reports_every_block(&ec_file, &[report("e")]),
+            "the block's hash only"
+        );
     }
 
     #[test]
@@ -6439,6 +6488,8 @@ mod tests {
             safe_mode_threshold: 0.0,
             safe_mode_manual: false,
             bad_block_locations: std::collections::HashMap::new(),
+            suspect_copies: Default::default(),
+            heal_wanted: false,
             shard_id: "shard-1".to_string(),
             ranges: Box::new(crate::split::RangeState {
                 owned: Some(vec![dfs_common::sharding::KeyRange {
@@ -6488,9 +6539,10 @@ mod tests {
                 size: 10,
                 etag_md5: Some("etag".into()),
                 created_at_ms: Some(1),
-                block_checksums: vec![crate::dfs::BlockChecksumInfo {
+                blocks: vec![crate::dfs::BlockReport {
                     block_id: block_id.into(),
-                    checksum_crc32c: 1,
+                    blake3: vec![1; 32],
+                    shard_blake3: vec![],
                     actual_size: 10,
                 }],
                 writer_id,
@@ -6636,7 +6688,7 @@ mod tests {
                 size: 0,
                 etag_md5: None,
                 created_at_ms: None,
-                block_checksums: vec![],
+                blocks: vec![],
                 writer_id: writer_id.into(),
                 precondition: None,
                 attributes: Default::default(),

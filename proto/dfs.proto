@@ -35,6 +35,7 @@ service MasterService {
 
   // Block recovery
   rpc GetBlockLocations (GetBlockLocationsRequest) returns (GetBlockLocationsResponse);
+  rpc ReportBadBlock (ReportBadBlockRequest) returns (ReportBadBlockResponse);
 
   // Liveness check
   rpc Heartbeat (HeartbeatRequest) returns (HeartbeatResponse);
@@ -85,6 +86,9 @@ message EcEncodeReport {
   string command_id = 1;
   string block_id = 2;
   string ec_block_id = 3;
+  // BLAKE3 of each shard (32 bytes each, in shard order), as every target
+  // computed it on receipt.
+  repeated bytes shard_blake3 = 4;
 }
 
 // A block copy now held by `location`. If `replaces_location` is set, the new
@@ -115,6 +119,10 @@ message ChunkServerCommand {
     // Encode the local copy of block_id into ec_data_shards + ec_parity_shards
     // shards and write shard i, as block ec_block_id, to ec_shard_targets[i].
     ENCODE_EC = 5;
+    // Verify the local copy of block_id against blake3 (the Master's record
+    // for it, or for this server's EC shard) and report it as a bad block
+    // if it fails. Sent for a copy a reader reported.
+    VERIFY = 6;
   }
   CommandType type = 1;
   string block_id = 2;
@@ -136,6 +144,14 @@ message ChunkServerCommand {
   // For ENCODE_EC: the id of the new EC block and the server of each shard.
   string ec_block_id = 12;
   repeated string ec_shard_targets = 13;
+  // For REPLICATE, ENCODE_EC and VERIFY: the BLAKE3 the Master recorded for
+  // block_id (for VERIFY of an EC shard, the shard's). The local copy is
+  // verified against it before it is sent. For RECONSTRUCT_EC_SHARD: the
+  // BLAKE3 of the EC block's data, which the decoded shards must match.
+  bytes blake3 = 14;
+  // For RECONSTRUCT_EC_SHARD: the BLAKE3 the Master recorded for each shard
+  // (k+m entries). Every source shard and the reconstructed one are checked.
+  repeated bytes ec_shard_blake3 = 15;
 }
 
 service ChunkServerService {
@@ -220,14 +236,15 @@ message AllocateBlockResponse {
   string shard_id = 7; // Shard that allocated this block (scopes master_term)
 }
 
-// CompleteFile must report every block of the write (block_checksums), each
-// once; otherwise nothing is published and success is false.
+// CompleteFile must report every block of the write (blocks), each once with
+// its BLAKE3 (see BlockReport); otherwise nothing is published and success is
+// false.
 message CompleteFileRequest {
   string path = 1;
   uint64 size = 2;
   string etag_md5 = 3;
   uint64 created_at_ms = 4;
-  repeated BlockChecksumInfo block_checksums = 5;
+  repeated BlockReport blocks = 5;
   string writer_id = 6; // see CreateFileRequest.writer_id
   WritePrecondition precondition = 7;
   // Stored with the version, e.g. user metadata, content type, SSE key.
@@ -284,10 +301,18 @@ message ComposeFileResponse {
   FileMetadata metadata = 3;
 }
 
-message BlockChecksumInfo {
+// What a writer reports of one block at CompleteFile.
+message BlockReport {
   string block_id = 1;
-  uint32 checksum_crc32c = 2;
+  // The BLAKE3 of the block's data (32 bytes): for a replicated block,
+  // every replica computed and acknowledged it; for an EC block, the writer
+  // computed it from the data it encoded.
+  bytes blake3 = 2;
+  // Unpadded size of the block's data.
   uint64 actual_size = 3;
+  // EC block: the BLAKE3 of each shard (k+m entries of 32 bytes), in shard
+  // order. Empty for a replicated block.
+  repeated bytes shard_blake3 = 4;
 }
 
 message CompleteFileResponse {
@@ -399,11 +424,16 @@ message RegisterChunkServerResponse {
   bool success = 1;
 }
 
+// Creates the block block_id (or one EC shard of it) on this server and, through
+// next_servers, on the rest of the pipeline. Blocks are write-once: a block
+// id that a server already holds is refused there (BLOCK_EXISTS), never
+// rewritten or appended to. Each server computes the BLAKE3 of the data it
+// received and refuses the write if it differs from expected_blake3.
 message WriteBlockRequest {
   string block_id = 1;
   bytes data = 2;
   repeated string next_servers = 3; // For replication pipeline
-  uint32 expected_checksum_crc32c = 4;
+  bytes expected_blake3 = 4; // 32 bytes; required
   int32 shard_index = 5;  // -1 = replicated, 0..k+m-1 = EC shard index
   uint64 master_term = 6; // Epoch-based fencing: Raft term of the master that allocated this block
   string shard_id = 7;    // Shard whose Raft term master_term belongs to
@@ -413,6 +443,9 @@ message WriteBlockResponse {
   bool success = 1;
   string error_message = 2;
   int32 replicas_written = 3;
+  // The BLAKE3 each server that wrote the block computed of the bytes it
+  // received, in pipeline order (replicas_written entries).
+  repeated bytes replica_blake3 = 4;
 }
 
 message ReadBlockRequest {
@@ -421,10 +454,18 @@ message ReadBlockRequest {
   uint64 length = 3;      // Number of bytes to read (0 = read entire block)
 }
 
+// The requested range widened to whole hash groups (dfs_common::integrity,
+// 64 KiB), so that the reader can verify it against the block's BLAKE3
+// alone: data is the bytes [data_offset, data_offset + len(data)) of the
+// block, and outboard is the BLAKE3 chaining value of every group of the
+// block (32 bytes each; empty if the block is one group). The reader takes
+// the chaining values of the groups it received from the data, the others
+// from outboard, and checks that they merge to the block's BLAKE3.
 message ReadBlockResponse {
   bytes data = 1;
-  uint64 bytes_read = 2;  // Actual number of bytes returned
+  uint64 data_offset = 2;
   uint64 total_size = 3;  // Total size of the block
+  bytes outboard = 4;
 }
 
 message FileMetadata {
@@ -454,26 +495,39 @@ message BlockInfo {
   string block_id = 1;
   uint64 size = 2;
   repeated string locations = 3;  // For EC: locations[i] = CS holding shard i
-  uint32 checksum_crc32c = 4;
+  // The BLAKE3 of the block's data (32 bytes), set at CompleteFile and
+  // kept when the block is converted to EC. Every read is verified against
+  // it: a replicated block's bytes, an EC block's decoded data.
+  bytes blake3 = 4;
   // Erasure coding info (both 0 = replicated)
   int32 ec_data_shards = 5;
   int32 ec_parity_shards = 6;
   uint64 original_size = 7;       // Unpadded data length for EC decode
+  // EC block: the BLAKE3 of each shard (k+m entries), in shard order.
+  repeated bytes shard_blake3 = 8;
 }
 
+// Like WriteBlockRequest (write-once, verified against expected_blake3), from
+// another ChunkServer: the rest of a write's pipeline, or a REPLICATE copy.
 message ReplicateBlockRequest {
   string block_id = 1;
   bytes data = 2;
   repeated string next_servers = 3; // Remaining servers in the pipeline
-  uint32 expected_checksum_crc32c = 4;
+  bytes expected_blake3 = 4; // 32 bytes; required
   uint64 master_term = 5; // Epoch-based fencing: Raft term of the master that issued this replication
   string shard_id = 6;    // Shard whose Raft term master_term belongs to
+  // A REPLICATE copy (expected_blake3 is the Master's record), not the rest
+  // of a client's pipeline: a copy the target already holds is kept if it
+  // has expected_blake3 and replaced if it does not (it is corrupt). A
+  // pipeline write to a block the target holds is refused (write-once).
+  bool restore = 7;
 }
 
 message ReplicateBlockResponse {
   bool success = 1;
   string error_message = 2;
   int32 replicas_written = 3;
+  repeated bytes replica_blake3 = 4; // see WriteBlockResponse
 }
 
 message GetBlockLocationsRequest {
@@ -483,7 +537,18 @@ message GetBlockLocationsRequest {
 message GetBlockLocationsResponse {
   repeated string locations = 1;
   bool found = 2;
+  bytes blake3 = 3;               // see BlockInfo
+  repeated bytes shard_blake3 = 4; // see BlockInfo
 }
+
+// A reader found that the copy of block_id on location fails verification
+// against the block's BLAKE3: the Master treats it as a corrupt copy.
+message ReportBadBlockRequest {
+  string block_id = 1;
+  string location = 2;
+}
+
+message ReportBadBlockResponse {}
 
 service ConfigService {
   rpc FetchShardMap (FetchShardMapRequest) returns (FetchShardMapResponse);

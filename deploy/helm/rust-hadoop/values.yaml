@@ -151,6 +151,15 @@ s3server:
     limits:
       cpu: "500m"      # 0.5 CPU core for high request load
       memory: "512Mi"  # 512 MB max memory
+  # Server-side encryption (SSE-S3) of every object. The gateway does not start
+  # without a master key, so set one of these (the chart refuses to render
+  # otherwise). Losing the key loses the data.
+  sse:
+    # 64 hex chars (32 bytes): helm install ... --set s3server.sse.masterKey=$(openssl rand -hex 32)
+    # Keep it for upgrades; a new value makes existing objects unreadable.
+    masterKey: ""
+    # Or the name of a Secret you manage, with the key under `master-key`.
+    existingSecret: ""
   auth:
     enabled: false
     requireTls: false

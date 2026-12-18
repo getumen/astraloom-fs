@@ -21,7 +21,7 @@ use crate::simple_raft::{
     Role,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -512,6 +512,18 @@ pub struct MasterState {
     #[serde(skip)]
     pub bad_block_locations: HashMap<String, HashSet<String>>,
 
+    /// Copies a reader reported failing verification, as (block id,
+    /// server), waiting for verify_suspects to ask their server to check
+    /// them. A reader is not trusted to mark a copy bad (local, not
+    /// persisted; at most MAX_SUSPECT_COPIES).
+    #[serde(skip)]
+    pub suspect_copies: BTreeSet<(String, String)>,
+
+    /// A ChunkServer reported a bad copy since the last heal: the liveness
+    /// checker runs the healer (local, not persisted).
+    #[serde(skip)]
+    pub heal_wanted: bool,
+
     /// Outcomes of applied commands that carry an op_id (local, not persisted).
     #[serde(skip)]
     pub op_outcomes: Box<OpOutcomes>,
@@ -672,12 +684,10 @@ fn allocated(
     Ok(Response::new(AllocateBlockResponse {
         block: Some(BlockInfo {
             block_id: block.block_id,
-            size: 0,
             locations: block.locations.clone(),
-            checksum_crc32c: 0,
             ec_data_shards: block.ec_data_shards,
             ec_parity_shards: block.ec_parity_shards,
-            original_size: 0,
+            ..Default::default()
         }),
         chunk_server_addresses: block.locations,
         leader_hint: String::new(),
@@ -721,20 +731,36 @@ pub fn check_precondition(
     }
 }
 
-/// Whether block reports name exactly the blocks of `write`, each once.
-pub fn reports_every_block(
-    write: &FileMetadata,
-    reports: &[crate::dfs::BlockChecksumInfo],
-) -> bool {
-    let reported: std::collections::BTreeSet<&str> =
-        reports.iter().map(|r| r.block_id.as_str()).collect();
+/// Whether block reports name exactly the blocks of `write`, each once,
+/// each with its BLAKE3: of the block's bytes for a replicated block, of
+/// each of its k+m shards for an EC block.
+pub fn reports_every_block(write: &FileMetadata, reports: &[crate::dfs::BlockReport]) -> bool {
+    let is_hash = |h: &Vec<u8>| h.len() == dfs_common::integrity::HASH_LEN;
+    let reported: HashMap<&str, &crate::dfs::BlockReport> =
+        reports.iter().map(|r| (r.block_id.as_str(), r)).collect();
     reported.len() == reports.len()
         && reported.len() == write.blocks.len()
-        && write
-            .blocks
-            .iter()
-            .all(|b| reported.contains(b.block_id.as_str()))
+        && write.blocks.iter().all(|b| {
+            reported.get(b.block_id.as_str()).is_some_and(|r| {
+                if b.ec_data_shards > 0 {
+                    is_hash(&r.blake3)
+                        && r.shard_blake3.len() == (b.ec_data_shards + b.ec_parity_shards) as usize
+                        && r.shard_blake3.iter().all(is_hash)
+                } else {
+                    is_hash(&r.blake3) && r.shard_blake3.is_empty()
+                }
+            })
+        })
 }
+
+/// The most copies a Master keeps as suspects of readers' reports between
+/// two passes of verify_suspects; reports past it are dropped.
+pub const MAX_SUSPECT_COPIES: usize = 10_000;
+
+/// The refusal of a CompleteFile whose reports do not pass
+/// `reports_every_block`.
+pub const BAD_BLOCK_REPORTS: &str =
+    "CompleteFile must report every block of the write once, with its BLAKE3";
 
 /// Prefix of the error for a ComposeFile part that is not a sealed write.
 pub const INVALID_PART: &str = "INVALID_PART";
@@ -747,15 +773,16 @@ pub const NO_SUCH_CONTAINER: &str = "NO_SUCH_CONTAINER";
 /// holds other files.
 pub const NOT_EMPTY: &str = "NOT_EMPTY";
 
-/// Sets the checksum and size of each reported block.
-fn fill_reports(write: &mut FileMetadata, reports: &[crate::dfs::BlockChecksumInfo]) {
+/// Sets the BLAKE3 and size of each reported block.
+fn fill_reports(write: &mut FileMetadata, reports: &[crate::dfs::BlockReport]) {
     for info in reports {
         if let Some(block) = write
             .blocks
             .iter_mut()
             .find(|b| b.block_id == info.block_id)
         {
-            block.checksum_crc32c = info.checksum_crc32c;
+            block.blake3 = info.blake3.clone();
+            block.shard_blake3 = info.shard_blake3.clone();
             block.size = info.actual_size;
             block.original_size = info.actual_size;
         }
@@ -767,7 +794,7 @@ pub struct Published<'a> {
     pub size: u64,
     pub etag_md5: Option<String>,
     pub created_at_ms: Option<u64>,
-    pub block_checksums: &'a [crate::dfs::BlockChecksumInfo],
+    pub blocks: &'a [crate::dfs::BlockReport],
     pub precondition: Option<&'a crate::dfs::WritePrecondition>,
     pub attributes: &'a HashMap<String, String>,
     /// A path that must exist when the version is published ("": none).
@@ -798,11 +825,11 @@ impl MasterState {
         let Some(write) = self.writes.get(writer_id).filter(|w| w.path == path) else {
             return self.already_published(path, writer_id);
         };
-        if !reports_every_block(write, p.block_checksums) {
-            return Err("CompleteFile must report every block of the write once".into());
+        if !reports_every_block(write, p.blocks) {
+            return Err(BAD_BLOCK_REPORTS.into());
         }
         let mut version = write.clone();
-        fill_reports(&mut version, p.block_checksums);
+        fill_reports(&mut version, p.blocks);
         version.size = p.size;
         self.install(path, writer_id, version, &p, &[writer_id.to_string()])
     }
@@ -815,10 +842,10 @@ impl MasterState {
             .get_mut(writer_id)
             .filter(|w| w.path == path)
             .ok_or_else(|| format!("No write {} of {}", writer_id, path))?;
-        if !reports_every_block(write, p.block_checksums) {
-            return Err("CompleteFile must report every block of the write once".into());
+        if !reports_every_block(write, p.blocks) {
+            return Err(BAD_BLOCK_REPORTS.into());
         }
-        fill_reports(write, p.block_checksums);
+        fill_reports(write, p.blocks);
         write.size = p.size;
         write.etag_md5 = p.etag_md5.unwrap_or_default();
         write.attributes = p.attributes.clone();
@@ -950,7 +977,7 @@ impl MasterState {
                 size: 0,
                 etag_md5: Some(req.etag_md5.clone()),
                 created_at_ms: Some(req.created_at_ms),
-                block_checksums: &[],
+                blocks: &[],
                 precondition: req.precondition.as_ref(),
                 attributes: &attributes,
                 container: &req.container,
@@ -1408,18 +1435,22 @@ impl MasterState {
             ));
         }
         targets.truncate(total);
+        // It keeps the block's BLAKE3, which readers check the decoded data
+        // against; its shards' BLAKE3 come with the encode report.
         let ec_block = BlockInfo {
-            block_id: Uuid::new_v4().to_string(),
+            block_id: dfs_common::ids::new_block_id(),
+            blake3: block.blake3.clone(),
             size: block.size,
             locations: targets.clone(),
-            checksum_crc32c: block.checksum_crc32c,
             ec_data_shards: data,
             ec_parity_shards: parity,
             original_size: block.size,
+            ..Default::default()
         };
         let cmd = ChunkServerCommand {
             r#type: 5, // ENCODE_EC
             block_id: block_id.to_string(),
+            blake3: block.blake3.clone(),
             ec_data_shards: data,
             ec_parity_shards: parity,
             command_id: Uuid::new_v4().to_string(),
@@ -1442,16 +1473,27 @@ impl MasterState {
     }
 
     /// Accepts an encode report if it matches a pending encode, which it
-    /// consumes. Unknown, repeated or expired reports are rejected.
+    /// consumes, and gives the EC block its shards' BLAKE3 from the report.
+    /// Unknown, repeated or expired reports, and reports without the BLAKE3
+    /// of every shard, are rejected.
     pub fn take_pending_encode(
         &mut self,
         report: &crate::dfs::EcEncodeReport,
     ) -> Option<PendingEncode> {
         match self.copy_tracker.encodes.get(&report.command_id) {
             Some(e)
-                if e.block_id == report.block_id && e.ec_block.block_id == report.ec_block_id =>
+                if e.block_id == report.block_id
+                    && e.ec_block.block_id == report.ec_block_id
+                    && report.shard_blake3.len()
+                        == (e.ec_block.ec_data_shards + e.ec_block.ec_parity_shards) as usize
+                    && report
+                        .shard_blake3
+                        .iter()
+                        .all(|h| h.len() == dfs_common::integrity::HASH_LEN) =>
             {
-                self.copy_tracker.encodes.remove(&report.command_id)
+                let mut encode = self.copy_tracker.encodes.remove(&report.command_id)?;
+                encode.ec_block.shard_blake3 = report.shard_blake3.clone();
+                Some(encode)
             }
             _ => None,
         }
@@ -1562,6 +1604,7 @@ impl MasterState {
                 target, block_id
             ));
         }
+        let blake3 = block.blake3.clone();
         self.schedule_copy(
             source,
             ChunkServerCommand {
@@ -1569,6 +1612,7 @@ impl MasterState {
                 block_id: block_id.to_string(),
                 target_chunk_server_address: target.to_string(),
                 replaces_location: source.to_string(),
+                blake3,
                 ..Default::default()
             },
         );
@@ -1594,6 +1638,75 @@ impl MasterState {
                 report.location,
                 report.replaces_location
             );
+        }
+    }
+
+    /// A reader reports that the copy of `block_id` on `location` failed
+    /// verification. Any client may say so, so the report only makes the
+    /// copy a suspect, once, while there are fewer than MAX_SUSPECT_COPIES:
+    /// verify_suspects asks the server to check it. Costs no scan of the
+    /// files. Returns whether the report was kept.
+    pub fn suspect_copy(&mut self, block_id: &str, location: &str) -> bool {
+        if !dfs_common::ids::is_block_id(block_id)
+            || !self.chunk_servers.contains_key(location)
+            || self.suspect_copies.len() >= MAX_SUSPECT_COPIES
+            || self
+                .bad_block_locations
+                .get(block_id)
+                .is_some_and(|bad| bad.contains(location))
+        {
+            return false;
+        }
+        self.suspect_copies
+            .insert((block_id.to_string(), location.to_string()))
+    }
+
+    /// Sends a VERIFY, with the recorded BLAKE3, to the server of every
+    /// suspect copy that is a listed copy of a published block, and forgets
+    /// the suspects. The server checks its copy and reports it as a bad
+    /// block if it fails, so only a server marks its own copy bad. One scan
+    /// of the files for all suspects.
+    pub fn verify_suspects(&mut self) {
+        if self.suspect_copies.is_empty() {
+            return;
+        }
+        let suspects = std::mem::take(&mut self.suspect_copies);
+        let mut by_block: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (block_id, location) in &suspects {
+            by_block.entry(block_id).or_default().push(location);
+        }
+        let mut commands = Vec::new();
+        for file in self.files.values() {
+            for block in &file.blocks {
+                let Some(locations) = by_block.get(block.block_id.as_str()) else {
+                    continue;
+                };
+                for location in locations {
+                    let Some(index) = block.locations.iter().position(|l| l == location) else {
+                        continue;
+                    };
+                    let expected = if block.ec_data_shards > 0 {
+                        block.shard_blake3.get(index).cloned().unwrap_or_default()
+                    } else {
+                        block.blake3.clone()
+                    };
+                    commands.push((
+                        location.to_string(),
+                        ChunkServerCommand {
+                            r#type: 6, // VERIFY
+                            block_id: block.block_id.clone(),
+                            blake3: expected,
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+        }
+        for (location, command) in commands {
+            self.pending_commands
+                .entry(location)
+                .or_default()
+                .push(command);
         }
     }
 
@@ -1958,6 +2071,14 @@ fn heal_under_replicated_blocks(state: &mut MasterState) {
                     continue;
                 }
                 let k = block.ec_data_shards as usize;
+                // A shard on a dead server, or one that failed verification.
+                let bad_on = state
+                    .bad_block_locations
+                    .get(&block.block_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let usable =
+                    |loc: &String| state.chunk_servers.contains_key(loc) && !bad_on.contains(loc);
 
                 let total = (block.ec_data_shards + block.ec_parity_shards) as usize;
                 if block.locations.len() != total {
@@ -1972,16 +2093,12 @@ fn heal_under_replicated_blocks(state: &mut MasterState) {
                     continue; // skip this block
                 }
 
-                // Count live shards
-                let live_count = block
-                    .locations
-                    .iter()
-                    .filter(|loc| state.chunk_servers.contains_key(*loc))
-                    .count();
+                // Count usable shards
+                let live_count = block.locations.iter().filter(|loc| usable(loc)).count();
 
-                // For each shard position, check if its host is dead
+                // For each shard position, check if its shard is usable
                 for (shard_idx, loc) in block.locations.iter().enumerate() {
-                    if state.chunk_servers.contains_key(loc) {
+                    if usable(loc) {
                         // Shard is on a live server — nothing to do for this shard
                         continue;
                     }
@@ -2019,17 +2136,11 @@ fn heal_under_replicated_blocks(state: &mut MasterState) {
                         }
                     };
 
-                    // Build sources list: live address or empty string if dead
+                    // Build sources list: usable address or empty string
                     let sources: Vec<String> = block
                         .locations
                         .iter()
-                        .map(|l| {
-                            if state.chunk_servers.contains_key(l) {
-                                l.clone()
-                            } else {
-                                String::new()
-                            }
-                        })
+                        .map(|l| if usable(l) { l.clone() } else { String::new() })
                         .collect();
 
                     copies.push((
@@ -2042,6 +2153,8 @@ fn heal_under_replicated_blocks(state: &mut MasterState) {
                             ec_data_shards: block.ec_data_shards,
                             ec_parity_shards: block.ec_parity_shards,
                             ec_shard_sources: sources,
+                            blake3: block.blake3.clone(),
+                            ec_shard_blake3: block.shard_blake3.clone(),
                             original_block_size: block.original_size,
                             master_term: 0, // Term set by heartbeat response
                             // The reconstructed shard takes the dead host's position.
@@ -2115,6 +2228,7 @@ fn heal_under_replicated_blocks(state: &mut MasterState) {
                             original_block_size: 0,
                             master_term: 0, // Term set by heartbeat response
                             replaces_location: lost_locs.next().cloned().unwrap_or_default(),
+                            blake3: block.blake3.clone(),
                             command_id: String::new(), // set by schedule_copy
                             ..Default::default()
                         },
@@ -2297,8 +2411,9 @@ async fn run_liveness_checker(state: Arc<Mutex<AppState>>) {
             state.expire_pending_copies(now, PENDING_COPY_TTL_MS);
             state.expire_pending_encodes(now, PENDING_COPY_TTL_MS);
 
-            // Trigger healer to fix under-replicated blocks after dead server removal
-            if !dead_servers.is_empty() {
+            state.verify_suspects();
+            // Heal after a dead server is removed or a bad copy is reported.
+            if !dead_servers.is_empty() || std::mem::take(&mut state.heal_wanted) {
                 heal_under_replicated_blocks(state);
             }
         }
@@ -2361,19 +2476,20 @@ async fn run_block_balancer(state: Arc<Mutex<AppState>>) {
                             && !block.locations.contains(least_full_addr)
                             && !state.copy_target_blocked(&block.block_id, least_full_addr)
                         {
-                            block_to_move = Some(block.block_id.clone());
+                            block_to_move = Some((block.block_id.clone(), block.blake3.clone()));
                             break 'outer;
                         }
                     }
                 }
 
-                if let Some(block_id) = block_to_move {
+                if let Some((block_id, blake3)) = block_to_move {
                     // A move: the new copy replaces the source (see the shuffler).
                     let command = ChunkServerCommand {
                         r#type: 1, // REPLICATE
                         block_id: block_id.clone(),
                         target_chunk_server_address: least_full_addr.clone(),
                         replaces_location: most_full_addr.clone(),
+                        blake3,
                         ..Default::default()
                     };
 
@@ -2750,14 +2866,15 @@ async fn run_data_shuffler(state: Arc<Mutex<AppState>>, raft_tx: mpsc::Sender<Ev
                                     && !block.locations.contains(least_full_addr)
                                     && !state.copy_target_blocked(&block.block_id, least_full_addr)
                                 {
-                                    block_to_shuffle = Some(block.block_id.clone());
+                                    block_to_shuffle =
+                                        Some((block.block_id.clone(), block.blake3.clone()));
                                     break 'outer;
                                 }
                             }
                         }
                     }
 
-                    if let Some(block_id) = block_to_shuffle {
+                    if let Some((block_id, blake3)) = block_to_shuffle {
                         // A move: the new copy replaces the source, which deletes
                         // its copy once the Master has recorded the new location.
                         let command = ChunkServerCommand {
@@ -2765,6 +2882,7 @@ async fn run_data_shuffler(state: Arc<Mutex<AppState>>, raft_tx: mpsc::Sender<Ev
                             block_id: block_id.clone(),
                             target_chunk_server_address: least_full_addr.clone(),
                             replaces_location: most_full_addr.clone(),
+                            blake3,
                             ..Default::default()
                         };
 
@@ -3659,7 +3777,8 @@ impl MyMaster {
                             .or_default()
                             .insert(req.chunk_server_address.clone());
                     }
-                    heal_under_replicated_blocks(state);
+                    // The liveness checker heals, outside the heartbeat.
+                    state.heal_wanted = true;
                 }
 
                 // Retrieve pending commands
@@ -3964,7 +4083,7 @@ impl MasterService for MyMaster {
                     }
 
                     let selected = select_servers_rack_aware(&candidates, needed);
-                    (selected, Uuid::new_v4().to_string())
+                    (selected, dfs_common::ids::new_block_id())
                 } else {
                     return Err(Status::internal("Wrong state type"));
                 }
@@ -4018,7 +4137,7 @@ impl MasterService for MyMaster {
                         } else {
                             Some(req.created_at_ms)
                         },
-                        block_checksums: req.block_checksums,
+                        blocks: req.blocks,
                         writer_id: req.writer_id,
                         precondition: req.precondition,
                         attributes: req.attributes,
@@ -4189,6 +4308,8 @@ impl MasterService for MyMaster {
                             return Ok(Response::new(GetBlockLocationsResponse {
                                 locations: block.locations.clone(),
                                 found: true,
+                                blake3: block.blake3.clone(),
+                                shard_blake3: block.shard_blake3.clone(),
                             }));
                         }
                     }
@@ -4199,10 +4320,41 @@ impl MasterService for MyMaster {
             Ok(Response::new(GetBlockLocationsResponse {
                 locations: vec![],
                 found: false,
+                ..Default::default()
             }))
         }
         .instrument(span)
         .await
+    }
+
+    /// A reader found the copy of a block on a server failing verification.
+    /// Only the leader keeps the report, as a suspect its server is asked to
+    /// verify (see MasterState::suspect_copy): the call does no scan and no
+    /// healing, and a repeated report is dropped.
+    async fn report_bad_block(
+        &self,
+        request: Request<crate::dfs::ReportBadBlockRequest>,
+    ) -> Result<Response<crate::dfs::ReportBadBlockResponse>, Status> {
+        let req = request.into_inner();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.raft_tx
+            .send(Event::GetLeaderInfo { reply_tx: tx })
+            .await
+            .map_err(|_| Status::unavailable("Raft is not running"))?;
+        if !matches!(rx.await, Ok(Some(ref leader)) if *leader == self.config.master_address) {
+            return Err(Status::failed_precondition("Not Leader"));
+        }
+        let mut state_lock = self.state.lock().expect("Mutex poisoned");
+        if let AppState::Master(ref mut state) = *state_lock {
+            if state.suspect_copy(&req.block_id, &req.location) {
+                tracing::warn!(
+                    "A reader reported the copy of block {} on {} as bad; asking it to verify",
+                    req.block_id,
+                    req.location
+                );
+            }
+        }
+        Ok(Response::new(crate::dfs::ReportBadBlockResponse {}))
     }
 
     // =========================================================================
@@ -5364,7 +5516,8 @@ mod tests {
                 block_id: "block-1".to_string(),
                 size: 1024,
                 locations: vec!["chunk1:50052".to_string()],
-                checksum_crc32c: 0,
+                blake3: vec![],
+                shard_blake3: vec![],
                 ec_data_shards: 0,
                 ec_parity_shards: 0,
                 original_size: 0,
@@ -5494,7 +5647,8 @@ mod tests {
                     block_id: "block-1".to_string(),
                     size: 100,
                     locations: vec!["cs1:50055".to_string()],
-                    checksum_crc32c: 0,
+                    blake3: vec![],
+                    shard_blake3: vec![],
                     ec_data_shards: 0,
                     ec_parity_shards: 0,
                     original_size: 0,
@@ -5787,7 +5941,8 @@ mod tests {
                         "cs2:50056".to_string(),
                         "cs3:50057".to_string(),
                     ],
-                    checksum_crc32c: 0,
+                    blake3: vec![],
+                    shard_blake3: vec![],
                     ec_data_shards: 0,
                     ec_parity_shards: 0,
                     original_size: 0,
@@ -5838,7 +5993,8 @@ mod tests {
                         "cs2:50056".to_string(),
                         "cs3:50057".to_string(),
                     ],
-                    checksum_crc32c: 0,
+                    blake3: vec![],
+                    shard_blake3: vec![],
                     ec_data_shards: 0,
                     ec_parity_shards: 0,
                     original_size: 0,
@@ -5865,6 +6021,126 @@ mod tests {
         // but all 3 servers are already in block.locations so no unused target exists
         heal_under_replicated_blocks(&mut state);
         assert!(state.pending_commands.is_empty());
+    }
+
+    /// A reader's report of a copy failing verification only makes it a
+    /// suspect: the Master asks its server to VERIFY it against the recorded
+    /// BLAKE3 (an EC shard against its shard's), with no scan per report,
+    /// and drops repeats. Once the server reports the copy bad, the healer
+    /// copies the block from a good replica (REPLICATE with the recorded
+    /// BLAKE3), or reconstructs a bad EC shard from the others (with every
+    /// shard's recorded BLAKE3).
+    #[test]
+    fn a_reported_bad_copy_is_healed_with_the_recorded_hashes() {
+        const REP: &str = "00000000-0000-4000-8000-000000000001";
+        const EC: &str = "00000000-0000-4000-8000-000000000002";
+        const NOPE: &str = "00000000-0000-4000-8000-000000000003";
+        let mut state = MasterState::default();
+        let servers: Vec<String> = (1..=5).map(|i| format!("cs{}:5005{}", i, i)).collect();
+        for addr in &servers {
+            state.chunk_servers.insert(
+                addr.clone(),
+                ChunkServerStatus {
+                    last_heartbeat: 9_999_999_999_999,
+                    used_space: 0,
+                    available_space: 1_000_000,
+                    chunk_count: 1,
+                    rack_id: String::new(),
+                },
+            );
+        }
+        let shard_blake3: Vec<Vec<u8>> = (0..3u8).map(|i| vec![i; 32]).collect();
+        state.files.insert(
+            "/f".to_string(),
+            FileMetadata {
+                path: "/f".to_string(),
+                blocks: vec![
+                    BlockInfo {
+                        block_id: REP.to_string(),
+                        locations: servers[..3].to_vec(),
+                        blake3: vec![9; 32],
+                        ..Default::default()
+                    },
+                    BlockInfo {
+                        block_id: EC.to_string(),
+                        locations: servers[..3].to_vec(),
+                        ec_data_shards: 2,
+                        ec_parity_shards: 1,
+                        blake3: vec![8; 32],
+                        shard_blake3: shard_blake3.clone(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let verifies = |state: &mut MasterState| {
+            state.verify_suspects();
+            let mut verifies: Vec<(String, ChunkServerCommand)> = state
+                .pending_commands
+                .drain()
+                .flat_map(|(server, commands)| {
+                    commands.into_iter().map(move |c| (server.clone(), c))
+                })
+                .collect();
+            verifies.sort_by(|a, b| a.0.cmp(&b.0));
+            verifies
+        };
+        assert!(!state.suspect_copy("../x", &servers[0]), "not a block id");
+        assert!(!state.suspect_copy(REP, "cs9:1"), "not a ChunkServer");
+        assert!(state.suspect_copy(REP, &servers[4]));
+        assert!(state.suspect_copy(NOPE, &servers[0]));
+        assert!(state.suspect_copy(REP, &servers[1]));
+        assert!(!state.suspect_copy(REP, &servers[1]), "a repeat is dropped");
+        assert!(state.suspect_copy(EC, &servers[2]));
+        let sent = verifies(&mut state);
+        assert_eq!(sent.len(), 2, "only listed copies are verified: {:?}", sent);
+        assert_eq!(sent[0].0, servers[1]);
+        assert_eq!(sent[0].1.r#type, 6);
+        assert_eq!(sent[0].1.block_id, REP);
+        assert_eq!(sent[0].1.blake3, vec![9; 32]);
+        assert_eq!(sent[1].0, servers[2]);
+        assert_eq!((sent[1].1.r#type, sent[1].1.block_id.as_str()), (6, EC));
+        assert_eq!(sent[1].1.blake3, shard_blake3[2], "the shard's own hash");
+        assert!(state.suspect_copies.is_empty());
+        assert!(
+            state.bad_block_locations.is_empty(),
+            "a reader does not mark a copy bad"
+        );
+        assert!(verifies(&mut state).is_empty());
+        for i in 0..MAX_SUSPECT_COPIES {
+            state
+                .suspect_copies
+                .insert((format!("{:036}", i), String::new()));
+        }
+        assert!(!state.suspect_copy(REP, &servers[1]), "past the cap");
+        state.suspect_copies.clear();
+
+        // The servers verified and reported both copies bad (heartbeat).
+        for (block, server) in [(REP, &servers[1]), (EC, &servers[2])] {
+            state
+                .bad_block_locations
+                .entry(block.to_string())
+                .or_default()
+                .insert(server.clone());
+        }
+        heal_under_replicated_blocks(&mut state);
+        let commands: Vec<&ChunkServerCommand> =
+            state.pending_commands.values().flatten().collect();
+        let replicate = commands.iter().find(|c| c.block_id == REP).unwrap();
+        assert_eq!(replicate.r#type, 1);
+        assert_eq!(replicate.blake3, vec![9; 32]);
+        assert_eq!(replicate.replaces_location, servers[1]);
+        let reconstruct = commands.iter().find(|c| c.block_id == EC).unwrap();
+        assert_eq!(reconstruct.r#type, 3);
+        assert_eq!(reconstruct.shard_index, 2);
+        assert_eq!(reconstruct.ec_shard_blake3, shard_blake3);
+        assert_eq!(reconstruct.blake3, vec![8; 32], "the data's hash");
+        assert_eq!(
+            reconstruct.ec_shard_sources[2], "",
+            "the bad shard is not a source"
+        );
+        assert_eq!(reconstruct.replaces_location, servers[2]);
     }
 
     #[test]
@@ -6132,7 +6408,8 @@ mod tests {
                         "cs4:50052".to_string(),
                         "cs5:50052".to_string(),
                     ],
-                    checksum_crc32c: 0,
+                    blake3: vec![],
+                    shard_blake3: vec![],
                     ec_data_shards: 4,
                     ec_parity_shards: 2,
                     original_size: 100,
@@ -6391,6 +6668,8 @@ mod tests {
         };
         assert_eq!(blocks.len(), 1, "the retry added a block");
         assert_eq!(retry.block.unwrap().block_id, blocks[0].block_id);
+        // In the one format ChunkServers accept.
+        assert!(dfs_common::ids::is_block_id(&blocks[0].block_id));
     }
 
     /// Records, for request ("c1", 1), the start of transaction `tx`.
@@ -6519,11 +6798,7 @@ mod tests {
 
     /// Stage a one-block write of `path` by `writer` (as CreateFile and
     /// AllocateBlock do) and return the block report CompleteFile sends.
-    fn stage(
-        state: &mut MasterState,
-        path: &str,
-        writer: &str,
-    ) -> Vec<crate::dfs::BlockChecksumInfo> {
+    fn stage(state: &mut MasterState, path: &str, writer: &str) -> Vec<crate::dfs::BlockReport> {
         state.writes.insert(
             writer.to_string(),
             FileMetadata {
@@ -6536,9 +6811,10 @@ mod tests {
                 ..Default::default()
             },
         );
-        vec![crate::dfs::BlockChecksumInfo {
+        vec![crate::dfs::BlockReport {
             block_id: format!("{}-b", writer),
-            checksum_crc32c: 7,
+            blake3: vec![7; 32],
+            shard_blake3: vec![],
             actual_size: 3,
         }]
     }
@@ -6547,7 +6823,7 @@ mod tests {
         state: &mut MasterState,
         path: &str,
         writer: &str,
-        reports: &[crate::dfs::BlockChecksumInfo],
+        reports: &[crate::dfs::BlockReport],
         precondition: Option<crate::dfs::write_precondition::Condition>,
     ) -> Result<(), String> {
         let precondition =
@@ -6560,7 +6836,7 @@ mod tests {
                 size: 3,
                 etag_md5: Some(format!("md5-{}", writer)),
                 created_at_ms: Some(1),
-                block_checksums: reports,
+                blocks: reports,
                 precondition: precondition.as_ref(),
                 attributes: &attributes,
                 container: "",
@@ -6698,10 +6974,17 @@ mod tests {
         assert!(publish(&mut state, "/k", "w1", &reports, None).is_err());
         assert!(!state.files.contains_key("/k"));
         assert!(state.writes.contains_key("w1"), "the write stays staged");
-        reports.push(crate::dfs::BlockChecksumInfo {
+        // Reported without its BLAKE3: still refused.
+        reports.push(crate::dfs::BlockReport {
             block_id: "extra".into(),
             ..Default::default()
         });
+        assert_eq!(
+            publish(&mut state, "/k", "w1", &reports, None),
+            Err(BAD_BLOCK_REPORTS.to_string())
+        );
+        assert!(!state.files.contains_key("/k"));
+        reports.last_mut().unwrap().blake3 = vec![2; 32];
         publish(&mut state, "/k", "w1", &reports, None).unwrap();
         assert!(publish(&mut state, "/k", "nobody", &reports, None).is_err());
     }
@@ -6717,7 +7000,7 @@ mod tests {
                     size: 3,
                     etag_md5: Some(format!("md5-{}", writer)),
                     created_at_ms: None,
-                    block_checksums: &reports,
+                    blocks: &reports,
                     precondition: None,
                     attributes: &attributes,
                     container: "",
@@ -6955,6 +7238,7 @@ mod tests {
         assert_eq!(cmd.r#type, 5); // ENCODE_EC
         assert_eq!(cmd.block_id, "blk-ec-conv-001");
         assert_ne!(cmd.ec_block_id, cmd.block_id);
+        assert!(dfs_common::ids::is_block_id(&cmd.ec_block_id));
         assert_eq!((cmd.ec_data_shards, cmd.ec_parity_shards), (6, 3));
         assert_eq!(cmd.ec_shard_targets.len(), 9);
         let pending = &ms.copy_tracker.encodes[&cmd.command_id];
@@ -6988,6 +7272,7 @@ mod tests {
                         block_id: "b".to_string(),
                         size: 10,
                         locations: vec!["cs0".to_string(), "cs1".to_string()],
+                        blake3: vec![5; 32],
                         ..Default::default()
                     }],
                     ..Default::default()
@@ -6996,6 +7281,7 @@ mod tests {
             ms.schedule_ec_encode(path, "b", 6, 3).unwrap();
             let cmd = ms.pending_commands["cs0"][0].clone();
             crate::dfs::EcEncodeReport {
+                shard_blake3: vec![vec![1; 32]; cmd.ec_shard_targets.len()],
                 command_id: cmd.command_id,
                 block_id: cmd.block_id,
                 ec_block_id: cmd.ec_block_id,
@@ -7011,6 +7297,12 @@ mod tests {
         assert_eq!(block.ec_data_shards, 6);
         assert_eq!(block.locations.len(), 9);
         assert_eq!(block.original_size, 10);
+        assert_eq!(
+            block.blake3,
+            vec![5; 32],
+            "the EC block keeps the data's hash"
+        );
+        assert_eq!(block.shard_blake3, report.shard_blake3);
         for server in ["cs0", "cs1"] {
             assert!(
                 ms.pending_commands[server]

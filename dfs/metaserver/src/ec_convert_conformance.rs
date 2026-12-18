@@ -13,7 +13,7 @@
 //! model's invariants on the real state: the object reads as its current
 //! version (`Current`) and can be read (`Readable`).
 
-use crate::dfs::{BlockChecksumInfo, ChunkServerCommand, EcEncodeReport};
+use crate::dfs::{BlockReport, ChunkServerCommand, EcEncodeReport};
 use crate::master::{ChunkServerStatus, MasterState, PendingEncode};
 use crate::simple_raft::{apply_master_command, complete_outcome_key, MasterCommand};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
@@ -120,9 +120,10 @@ impl World {
                 size: 10,
                 etag_md5: Some(format!("v{}", self.gen)),
                 created_at_ms: Some(self.gen),
-                block_checksums: vec![BlockChecksumInfo {
+                blocks: vec![BlockReport {
                     block_id: block.clone(),
-                    checksum_crc32c: 1,
+                    blake3: vec![1; 32],
+                    shard_blake3: vec![],
                     actual_size: 10,
                 }],
                 writer_id: writer_id.clone(),
@@ -327,6 +328,7 @@ impl World {
         }
         let cmd = &self.encodes[i].cmd;
         let report = EcEncodeReport {
+            shard_blake3: vec![vec![1; 32]; cmd.ec_shard_targets.len()],
             command_id: cmd.command_id.clone(),
             block_id: cmd.block_id.clone(),
             ec_block_id: cmd.ec_block_id.clone(),

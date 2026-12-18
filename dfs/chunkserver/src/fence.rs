@@ -54,20 +54,32 @@ pub struct ExIoError(std::io::Error);
 #[allow(dead_code)]
 pub struct ExPathBuf(PathBuf);
 
+/// The creation of a block: its data, and its hash file (the BLAKE3 the
+/// ChunkServer computed of the data, and the outboard, see
+/// `dfs_common::integrity`). Blocks are write-once: the write creates the
+/// block or fails, it never replaces one, unless `replace` is set: the
+/// restore of a corrupt copy with the bytes the Master recorded (the caller
+/// checked that the existing copy fails `expected`, which `data` has).
 #[verifier::external_body]
 pub(crate) struct DiskWrite {
     path: PathBuf,
-    meta_path: PathBuf,
+    hash_path: PathBuf,
     data: Vec<u8>,
-    metadata: Vec<u8>,
-    expected_checksum: u32,
+    hashes: Vec<u8>,
+    /// The BLAKE3 the writer sent, and the one computed of `data`.
+    expected: [u8; 32],
+    actual: [u8; 32],
+    replace: bool,
     #[cfg(test)]
     queued: Option<Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>>,
 }
 
 pub(crate) enum WriteOutcome {
     Written,
-    ChecksumMismatch(u32),
+    /// The data's BLAKE3 is not the one the writer sent.
+    HashMismatch,
+    /// The block exists (sealed): blocks are never rewritten.
+    Exists,
     IoError(std::io::Error),
 }
 
@@ -76,12 +88,12 @@ impl DiskWrite {
     pub uninterp spec fn completed_under(&self, lease: &Lease, result: std::io::Result<()>) -> bool;
 
     #[verifier::external_body]
-    pub(crate) fn new(path: PathBuf, meta_path: PathBuf, data: Vec<u8>, metadata: Vec<u8>, expected_checksum: u32) -> Self {
-        Self { path, meta_path, data, metadata, expected_checksum, #[cfg(test)] queued: None }
+    pub(crate) fn new(path: PathBuf, hash_path: PathBuf, data: Vec<u8>, hashes: Vec<u8>, expected: [u8; 32], actual: [u8; 32], replace: bool) -> Self {
+        Self { path, hash_path, data, hashes, expected, actual, replace, #[cfg(test)] queued: None }
     }
 
     // A successful or failed attempt performs no disk mutation outside a
-    // valid lease. A checksum mismatch performs no disk mutation at all.
+    // valid lease. A hash mismatch performs no disk mutation at all.
     pub uninterp spec fn fenced_attempt(&self, fence: &Fence, term: u64, outcome: WriteOutcome) -> bool;
 
     #[cfg(test)]
@@ -99,21 +111,38 @@ impl DiskWrite {
         self.persist_unfenced()
     }
 
+    /// Creates the block: fails with `AlreadyExists`, changing nothing, if
+    /// it exists. Both files are written and synced under temporary names;
+    /// linking the data file to its name (which never replaces a file) is
+    /// the step that creates the block, so of concurrent writes of one id
+    /// exactly one succeeds, and only it then installs its hash file. A
+    /// crash leaves temporary files, or a block without its hash file; the
+    /// ChunkServer cleans up both at startup (`recover_storage`). With
+    /// `replace`, the data file is renamed over the existing one instead.
     #[verifier::external_body]
     pub(crate) fn persist_unfenced(&self) -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&self.path)?;
-        file.write_all(&self.data)?;
-        file.sync_all()?;
-        let mut meta_file = std::fs::File::create(&self.meta_path)?;
-        meta_file.write_all(&self.metadata)?;
-        meta_file.sync_all()?;
-        // A new file's name is in its directory: sync that too, or a power
-        // failure can lose a block the pipeline already acknowledged.
-        sync_parent(&self.path)?;
-        if self.meta_path.parent() != self.path.parent() {
-            sync_parent(&self.meta_path)?;
-        }
-        Ok(())
+        let tmp_data = temporary(&self.path);
+        let tmp_hashes = temporary(&self.hash_path);
+        let result = (|| {
+            write_synced(&tmp_data, &self.data)?;
+            write_synced(&tmp_hashes, &self.hashes)?;
+            if self.replace {
+                std::fs::rename(&tmp_data, &self.path)?;
+            } else {
+                std::fs::hard_link(&tmp_data, &self.path)?;
+            }
+            std::fs::rename(&tmp_hashes, &self.hash_path)?;
+            // A new file's name is in its directory: sync that too, or a power
+            // failure can lose a block the pipeline already acknowledged.
+            sync_parent(&self.path)?;
+            if self.hash_path.parent() != self.path.parent() {
+                sync_parent(&self.hash_path)?;
+            }
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&tmp_data);
+        let _ = std::fs::remove_file(&tmp_hashes);
+        result
     }
 }
 
@@ -219,20 +248,15 @@ impl Fence {
     }
 
     // Trusted runtime boundary: Tokio owns the lease inside the blocking task,
-    // including if the awaiting RPC is cancelled. I/O and checksum calculation
+    // including if the awaiting RPC is cancelled. The hash comparison and I/O
     // are performed by ordinary Rust code below.
     #[verifier::external_body]
     async fn submit(&self, _term: u64, lease: Lease, write: DiskWrite) -> (outcome: WriteOutcome)
         requires lease.holds(self), lease.held(), _term != 0, _term == lease.snapshot()
         ensures write.fenced_attempt(self, _term, outcome)
     {
-        if write.expected_checksum != 0 {
-            let mut hasher = crc32fast::Hasher::new();
-            hasher.update(&write.data);
-            let actual = hasher.finalize();
-            if actual != write.expected_checksum {
-                return WriteOutcome::ChecksumMismatch(actual);
-            }
+        if write.actual != write.expected {
+            return WriteOutcome::HashMismatch;
         }
         #[cfg(test)]
         let queued = write.queued.clone();
@@ -243,6 +267,7 @@ impl Fence {
         }
         match task.await {
             Ok(Ok(())) => WriteOutcome::Written,
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => WriteOutcome::Exists,
             Ok(Err(error)) => WriteOutcome::IoError(error),
             Err(error) => WriteOutcome::IoError(std::io::Error::other(error.to_string())),
         }
@@ -294,6 +319,22 @@ impl Fence {
 pub(crate) fn sync_parent(path: &Path) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::File::open(dir)?.sync_all()
+}
+
+/// A fresh temporary name beside `path` (unique in this process).
+pub(crate) fn temporary(path: &Path) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.{}.tmp", std::process::id(), n));
+    path.with_file_name(name)
+}
+
+/// Writes `data` to a new file at `path` and syncs it.
+pub(crate) fn write_synced(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(data)?;
+    file.sync_all()
 }
 
 /// Replaces the stored term durably: a temporary file, synced, renamed over

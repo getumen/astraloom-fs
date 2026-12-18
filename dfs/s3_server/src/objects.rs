@@ -20,8 +20,8 @@ use axum::{
 use bytes::Bytes;
 use dfs_client::dfs::write_precondition::Condition;
 use dfs_client::dfs::{ComposeFileRequest, ComposePart, FileMetadata, WritePrecondition};
-use dfs_client::{BlockWriter, WriteOptions};
-use dfs_common::auth::sse::{DataKey, NONCE_LEN, SEGMENT_OVERHEAD};
+use dfs_client::WriteOptions;
+use dfs_common::auth::sse::{DataKey, SseManager, NONCE_LEN, SEGMENT_OVERHEAD};
 use futures_util::StreamExt;
 use md5::{Digest, Md5};
 use percent_encoding::percent_decode_str;
@@ -33,6 +33,8 @@ use uuid::Uuid;
 /// `[ciphertext length, encrypted data key]`, one per encrypted piece (one
 /// per block written; a multipart upload concatenates its parts' lists).
 const SSE_SEGMENTS: &str = "s3:sse-segments";
+/// The response header that names the object's encryption.
+const SSE_HEADER: &str = "x-amz-server-side-encryption";
 /// Attribute holding the object's Content-Type.
 const CONTENT_TYPE_ATTR: &str = "s3:content-type";
 /// Request headers stored with the object and returned by GET and HEAD.
@@ -236,13 +238,11 @@ async fn write_object(
             Some(given.map_err(|_| bad_digest())?)
         }
     };
-    let mut sse = match &state.sse_manager {
-        None => None,
-        Some(mgr) => Some(Segments::new(
-            mgr.data_key().map_err(|e| sse_failed(&e))?,
-            state.client.block_size(),
-        )),
-    };
+    // Every object is encrypted (SSE-S3), whether or not the request asks.
+    let mut sse = Segments::new(
+        state.sse_manager.data_key().map_err(|e| sse_failed(&e))?,
+        state.client.block_size(),
+    );
     let mut write = state
         .client
         .begin_write(path, opts)
@@ -252,36 +252,33 @@ async fn write_object(
         let mut md5 = Md5::new();
         while let Some(piece) = body.next().await {
             let piece = piece.map_err(|e| e.response(path))?;
-            let written = sse.as_ref().map_or(write.size(), |s| s.plain_size);
-            if written + piece.len() as u64 > crate::handlers::MAX_OBJECT_BYTES {
+            if sse.plain_size + piece.len() as u64 > crate::handlers::MAX_OBJECT_BYTES {
                 return Err(crate::body::entity_too_large(path));
             }
-            match sse.as_mut() {
-                None => write.write(&piece).await,
-                Some(s) => {
-                    md5.update(&piece);
-                    s.write(&mut write, &piece).await
-                }
+            md5.update(&piece);
+            let sealed = sse.write(&piece).map_err(|e| failure(&e, path))?;
+            for segment in sealed {
+                write
+                    .write_vec(segment)
+                    .await
+                    .map_err(|e| failure(&e, path))?;
             }
-            .map_err(|e| failure(&e, path))?;
         }
-        let md5: [u8; 16] = match sse.as_mut() {
-            None => write.md5(),
-            Some(s) => {
-                s.finish(&mut write).await.map_err(|e| failure(&e, path))?;
-                md5.finalize().into()
-            }
-        };
+        for segment in sse.finish().map_err(|e| failure(&e, path))?.into_iter() {
+            write
+                .write_vec(segment)
+                .await
+                .map_err(|e| failure(&e, path))?;
+        }
+        let md5: [u8; 16] = md5.finalize().into();
         if content_md5.is_some_and(|given| given != md5) {
             return Err(bad_digest());
         }
         let etag = hex::encode(md5);
         let opts = write.options_mut();
         opts.etag_md5.get_or_insert_with(|| etag.clone());
-        if let Some(s) = &sse {
-            opts.attributes
-                .insert(SSE_SEGMENTS.to_string(), s.attribute());
-        }
+        opts.attributes
+            .insert(SSE_SEGMENTS.to_string(), sse.attribute());
         let meta = write.finish().await.map_err(|e| failure(&e, path))?;
         Ok((etag, meta))
     }
@@ -335,7 +332,9 @@ impl Segments {
         segment
     }
 
-    async fn write(&mut self, write: &mut BlockWriter, mut plain: &[u8]) -> anyhow::Result<()> {
+    /// Takes `plain`; the segments it completed, sealed, to be stored in order.
+    fn write(&mut self, mut plain: &[u8]) -> anyhow::Result<Vec<Vec<u8>>> {
+        let mut sealed = Vec::new();
         self.plain_size += plain.len() as u64;
         while !plain.is_empty() {
             let n = plain
@@ -344,28 +343,28 @@ impl Segments {
             self.current.extend_from_slice(&plain[..n]);
             plain = &plain[n..];
             if self.current.len() == self.plain_len + NONCE_LEN {
-                self.seal(write).await?;
+                sealed.push(self.seal()?);
             }
         }
-        Ok(())
+        Ok(sealed)
     }
 
-    async fn seal(&mut self, write: &mut BlockWriter) -> anyhow::Result<()> {
+    fn seal(&mut self) -> anyhow::Result<Vec<u8>> {
         let next = self.empty();
         let mut segment = std::mem::replace(&mut self.current, next);
         self.key
             .seal(&mut segment, self.lengths.len() as u64)
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         self.lengths.push(segment.len());
-        write.write_vec(segment).await
+        Ok(segment)
     }
 
     /// Seals the last segment; an empty object has one empty segment.
-    async fn finish(&mut self, write: &mut BlockWriter) -> anyhow::Result<()> {
+    fn finish(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
         if self.current.len() > NONCE_LEN || self.lengths.is_empty() {
-            self.seal(write).await?;
+            return self.seal().map(Some);
         }
-        Ok(())
+        Ok(None)
     }
 
     /// The SSE_SEGMENTS attribute.
@@ -380,14 +379,13 @@ impl Segments {
 }
 
 /// The plaintext of a version's stored bytes.
-fn decrypt(state: &S3AppState, meta: &FileMetadata, data: Vec<u8>) -> anyhow::Result<Vec<u8>> {
-    let Some(segments) = meta.attributes.get(SSE_SEGMENTS) else {
-        return Ok(data);
-    };
-    let mgr = state
-        .sse_manager
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("the object is encrypted but SSE is not configured"))?;
+fn decrypt(mgr: &SseManager, meta: &FileMetadata, data: Vec<u8>) -> anyhow::Result<Vec<u8>> {
+    // Every object the gateway wrote is encrypted; one without segments was
+    // not written by it, and is not served.
+    let segments = meta
+        .attributes
+        .get(SSE_SEGMENTS)
+        .ok_or_else(|| anyhow::anyhow!("the object is not encrypted"))?;
     let segments: Vec<(usize, String)> = serde_json::from_str(segments)?;
     let mut plain = Vec::with_capacity(data.len());
     let mut rest = &data[..];
@@ -458,9 +456,7 @@ fn object_headers(meta: &FileMetadata) -> HeaderMap {
             put(k, v);
         }
     }
-    if meta.attributes.contains_key(SSE_SEGMENTS) {
-        put("x-amz-server-side-encryption", "AES256");
-    }
+    put(SSE_HEADER, "AES256");
     put("x-amz-version-id", &meta.generation.to_string());
     let tags = crate::tagging::tags_of(meta).len();
     if tags > 0 {
@@ -571,16 +567,13 @@ pub async fn put_object(
     };
     let content_md5 = header(&headers, "content-md5");
     match write_object(&state, &path, opts, body, content_md5).await {
-        Ok((_, meta)) => {
-            let mut resp = Response::builder()
-                .status(StatusCode::OK)
-                .header(ETAG, format!("\"{}\"", meta.etag_md5))
-                .header("x-amz-version-id", meta.generation.to_string());
-            if meta.attributes.contains_key(SSE_SEGMENTS) {
-                resp = resp.header("x-amz-server-side-encryption", "AES256");
-            }
-            resp.body(Body::empty()).unwrap()
-        }
+        Ok((_, meta)) => Response::builder()
+            .status(StatusCode::OK)
+            .header(ETAG, format!("\"{}\"", meta.etag_md5))
+            .header("x-amz-version-id", meta.generation.to_string())
+            .header(SSE_HEADER, "AES256")
+            .body(Body::empty())
+            .unwrap(),
         Err(resp) => resp,
     }
 }
@@ -637,7 +630,6 @@ pub async fn get_object(
     if let Some(status) = read_precondition(&headers, &meta) {
         return empty(status);
     }
-    let encrypted = meta.attributes.contains_key(SSE_SEGMENTS);
     let size = plain_size(&meta);
     let range = parse_range(&headers, size);
     if let Some(Err(())) = range {
@@ -648,26 +640,18 @@ pub async fn get_object(
             .unwrap();
     }
     let range = range.map(|r| r.unwrap());
-    let data = if encrypted || meta.size == 0 {
-        // Encrypted data is decrypted whole, then sliced.
-        let stored = if meta.size == 0 {
-            Ok(vec![])
-        } else {
-            state.client.read_version_range(&meta, 0, meta.size).await
-        };
-        match stored.and_then(|d| decrypt(&state, &meta, d)) {
-            Ok(plain) => match range {
-                Some((s, e)) => plain[s as usize..=e as usize].to_vec(),
-                None => plain,
-            },
-            Err(e) => return failure(&e, &path),
-        }
+    // The data is decrypted whole, then sliced.
+    let stored = if meta.size == 0 {
+        Ok(vec![])
     } else {
-        let (s, e) = range.unwrap_or((0, size - 1));
-        match state.client.read_version_range(&meta, s, e - s + 1).await {
-            Ok(d) => d,
-            Err(e) => return failure(&e, &path),
-        }
+        state.client.read_version_range(&meta, 0, meta.size).await
+    };
+    let data = match stored.and_then(|d| decrypt(&state.sse_manager, &meta, d)) {
+        Ok(plain) => match range {
+            Some((s, e)) => plain[s as usize..=e as usize].to_vec(),
+            None => plain,
+        },
+        Err(e) => return failure(&e, &path),
     };
     let mut resp = Response::builder().status(if range.is_some() {
         StatusCode::PARTIAL_CONTENT
@@ -714,7 +698,7 @@ pub async fn copy_object(
     } else {
         src.attributes.clone()
     };
-    // The copy's own segments, if SSE is on.
+    // The copy's own segments.
     attributes.remove(SSE_SEGMENTS);
     // Tags follow x-amz-tagging-directive, apart from the metadata.
     attributes.retain(|k, _| !k.starts_with(crate::tagging::TAG_PREFIX));
@@ -751,6 +735,7 @@ pub async fn copy_object(
             Ok(xml) => Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "application/xml")
+                .header(SSE_HEADER, "AES256")
                 .body(Body::from(xml))
                 .unwrap(),
             Err(_) => empty(StatusCode::INTERNAL_SERVER_ERROR),
@@ -791,7 +776,7 @@ async fn read_copy_source(
     {
         return Err(refused());
     }
-    let plain = decrypt(state, &src, data).map_err(|e| failure(&e, &source_path))?;
+    let plain = decrypt(&state.sse_manager, &src, data).map_err(|e| failure(&e, &source_path))?;
     Ok((src, plain))
 }
 
@@ -883,6 +868,7 @@ pub async fn upload_part(
         Ok((etag, _)) => Response::builder()
             .status(StatusCode::OK)
             .header(ETAG, format!("\"{}\"", etag))
+            .header(SSE_HEADER, "AES256")
             .body(Body::empty())
             .unwrap(),
         Err(resp) => resp,
@@ -924,6 +910,7 @@ pub async fn upload_part_copy(
             Ok(xml) => Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "application/xml")
+                .header(SSE_HEADER, "AES256")
                 .body(Body::from(xml))
                 .unwrap(),
             Err(_) => empty(StatusCode::INTERNAL_SERVER_ERROR),
@@ -1037,7 +1024,6 @@ pub async fn complete_multipart_upload(
     };
     match state.client.compose_file(req).await {
         Ok(meta) => {
-            // An empty segment list means no part was encrypted.
             let result = CompleteMultipartUploadResult {
                 location: path.clone(),
                 bucket: bucket.into(),
@@ -1048,6 +1034,7 @@ pub async fn complete_multipart_upload(
                 Ok(xml) => Response::builder()
                     .status(StatusCode::OK)
                     .header(CONTENT_TYPE, "application/xml")
+                    .header(SSE_HEADER, "AES256")
                     .body(Body::from(xml))
                     .unwrap(),
                 Err(_) => empty(StatusCode::INTERNAL_SERVER_ERROR),
@@ -1077,6 +1064,57 @@ pub async fn abort_multipart_upload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a plain PUT (no SSE header) stores for `plain`: the bytes sent to
+    /// the ChunkServers, and the object's metadata.
+    fn stored_by_a_plain_put(mgr: &SseManager, plain: &[u8]) -> (Vec<u8>, FileMetadata) {
+        let mut sse = Segments::new(mgr.data_key().unwrap(), 64);
+        let mut stored = Vec::new();
+        for segment in sse.write(plain).unwrap() {
+            stored.extend(segment);
+        }
+        stored.extend(sse.finish().unwrap().into_iter().flatten());
+        let meta = FileMetadata {
+            size: stored.len() as u64,
+            etag_md5: "e".into(),
+            attributes: HashMap::from([(SSE_SEGMENTS.to_string(), sse.attribute())]),
+            ..Default::default()
+        };
+        (stored, meta)
+    }
+
+    #[test]
+    fn test_a_plain_put_is_stored_encrypted_and_reads_back() {
+        let mgr = SseManager::new([7u8; 32]);
+        let plain = b"the quick brown fox jumps over the lazy dog, again and again and again";
+        let (stored, meta) = stored_by_a_plain_put(&mgr, plain);
+        assert_ne!(stored, plain);
+        assert!(!stored.windows(8).any(|w| w == &plain[..8]));
+        assert_eq!(plain_size(&meta), plain.len() as u64);
+        assert_eq!(decrypt(&mgr, &meta, stored.clone()).unwrap(), plain);
+        // The wrong master key does not read it.
+        assert!(decrypt(&SseManager::new([8u8; 32]), &meta, stored).is_err());
+        // The headers of GET and HEAD name the encryption.
+        assert_eq!(
+            object_headers(&meta)["x-amz-server-side-encryption"],
+            "AES256"
+        );
+    }
+
+    #[test]
+    fn test_an_empty_put_is_encrypted_too() {
+        let mgr = SseManager::new([7u8; 32]);
+        let (stored, meta) = stored_by_a_plain_put(&mgr, b"");
+        assert_eq!(stored.len(), SEGMENT_OVERHEAD);
+        assert!(decrypt(&mgr, &meta, stored).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_an_object_without_segments_is_not_served() {
+        let mgr = SseManager::new([7u8; 32]);
+        let meta = FileMetadata::default();
+        assert!(decrypt(&mgr, &meta, b"plain".to_vec()).is_err());
+    }
 
     #[test]
     fn test_copy_range_selects_inclusive_bytes() {

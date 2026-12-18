@@ -65,6 +65,7 @@ Every connection inside the cluster uses mutual TLS with certificates of a clust
 | `<component>.storage.size` | `1Gi` (`chunkserver`: `2Gi`) | PVC size |
 | `<component>.storage.storageClassName` | `""` (cluster default) | e.g. `local-path` on Rancher Desktop |
 | `<component>.resources` | 100m CPU / 256Mi requested (S3 gateway: 128Mi) | limits 500m / 512Mi |
+| `s3server.sse.masterKey` or `s3server.sse.existingSecret` | none: required | the gateway encrypts every object (SSE-S3) and does not start without a key; see below |
 | `s3server.auth.*` | auth disabled | see below |
 | `tls.secrets.<role>` | `<fullname>-tls-<role>` | Secret of the role's certificate |
 | `tls.certManager.enabled` | `false` | have cert-manager issue the Secrets; `false`: create them yourself |
@@ -90,7 +91,15 @@ aws --endpoint-url http://localhost:9000 s3 cp ./README.md s3://my-bucket/
 aws --endpoint-url http://localhost:9000 s3 ls s3://my-bucket/
 ```
 
-With `s3server.auth.enabled=false` (the default) the gateway does not check signatures, but the AWS CLI still needs some credentials. `s3server.auth.enabled=true` makes the gateway verify SigV4 signatures. The chart passes `s3server.auth.requireTls`, `oidc.issuerUrl`, `oidc.clientId` and `sts.signingKey` to the gateway as `S3_REQUIRE_TLS`, `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID` and `STS_SIGNING_KEY`, and mounts `iamConfig` as the IAM config file. The default `sts.signingKey` is a placeholder: set your own. Other gateway settings (server-side encryption, the audit log) are not exposed by the chart. [S3_COMPATIBILITY.md](../S3_COMPATIBILITY.md) lists all gateway settings.
+With `s3server.auth.enabled=false` (the default) the gateway does not check signatures, but the AWS CLI still needs some credentials. `s3server.auth.enabled=true` makes the gateway verify SigV4 signatures. The chart passes `s3server.auth.requireTls`, `oidc.issuerUrl`, `oidc.clientId` and `sts.signingKey` to the gateway as `S3_REQUIRE_TLS`, `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID` and `STS_SIGNING_KEY`, and mounts `iamConfig` as the IAM config file. The default `sts.signingKey` is a placeholder: set your own. Other gateway settings (the audit log) are not exposed by the chart.
+
+**Server-side encryption.** The gateway encrypts every object (SSE-S3, `x-amz-server-side-encryption: AES256`) with a data key wrapped by a master key, and does not start without one, so `helm install` fails unless you give one. Generate it once and keep it (a lost or changed key makes the stored objects unreadable; it is not rotated by the chart):
+
+```bash
+helm install rust-hadoop deploy/helm/rust-hadoop --set s3server.sse.masterKey=$(openssl rand -hex 32)
+```
+
+The chart stores it in a Secret (`<release>-s3server-sse`, key `master-key`) and passes it as `SSE_MASTER_KEY`. To manage the Secret yourself (a secrets manager, sealed secrets), create one with a `master-key` entry and set `s3server.sse.existingSecret` to its name. Do not put the key in a values file you commit. [S3_COMPATIBILITY.md](../S3_COMPATIBILITY.md) lists all gateway settings.
 
 ## Operating
 

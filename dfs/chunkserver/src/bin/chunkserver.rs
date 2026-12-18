@@ -6,7 +6,7 @@ use axum::{
     Router,
 };
 use clap::Parser;
-use dfs_chunkserver::chunkserver::{Issuer, MyChunkServer, MAX_GRPC_MESSAGE_SIZE};
+use dfs_chunkserver::chunkserver::{EcRecord, Issuer, MyChunkServer, MAX_GRPC_MESSAGE_SIZE};
 use dfs_chunkserver::dfs::chunk_server_service_server::ChunkServerServiceServer;
 use dfs_chunkserver::dfs::master_service_client::MasterServiceClient;
 use dfs_chunkserver::dfs::HeartbeatRequest;
@@ -55,6 +55,9 @@ struct Args {
 
     #[command(flatten)]
     tls: TlsArgs,
+
+    #[command(flatten)]
+    shutdown: dfs_common::shutdown::ShutdownArgs,
 
     /// Rack identifier for rack-aware replica placement.
     /// Defaults to empty string (rack unknown).
@@ -257,6 +260,7 @@ async fn main() -> anyhow::Result<()> {
                                                 command.target_chunk_server_address.clone();
                                             let replaces = command.replaces_location.clone();
                                             let command_id = command.command_id.clone();
+                                            let expected = command.blake3.clone();
                                             let master = master_url.clone();
                                             let shard = shard_id.clone();
                                             // The term of the Master that sent this response.
@@ -271,6 +275,7 @@ async fn main() -> anyhow::Result<()> {
                                                         },
                                                         &block_id,
                                                         &target,
+                                                        &expected,
                                                     )
                                                     .await
                                                 {
@@ -331,6 +336,11 @@ async fn main() -> anyhow::Result<()> {
                                             let data_shards = command.ec_data_shards as usize;
                                             let parity_shards = command.ec_parity_shards as usize;
                                             let sources = command.ec_shard_sources.clone();
+                                            let record = EcRecord {
+                                                blake3: command.blake3.clone(),
+                                                shard_blake3: command.ec_shard_blake3.clone(),
+                                                original_size: command.original_block_size,
+                                            };
                                             let location =
                                                 command.target_chunk_server_address.clone();
                                             let replaces = command.replaces_location.clone();
@@ -345,6 +355,7 @@ async fn main() -> anyhow::Result<()> {
                                                         data_shards,
                                                         parity_shards,
                                                         sources,
+                                                        record,
                                                     )
                                                     .await
                                                 {
@@ -388,16 +399,18 @@ async fn main() -> anyhow::Result<()> {
                                                         c.ec_data_shards as usize,
                                                         c.ec_parity_shards as usize,
                                                         &c.ec_shard_targets,
+                                                        &c.blake3,
                                                     )
                                                     .await
                                                 {
-                                                    Ok(()) => chunk_server_clone
+                                                    Ok(shard_blake3) => chunk_server_clone
                                                         .queue_encode_report(
                                                             &master,
                                                             dfs_chunkserver::dfs::EcEncodeReport {
                                                                 command_id: c.command_id,
                                                                 block_id: c.block_id,
                                                                 ec_block_id: c.ec_block_id,
+                                                                shard_blake3,
                                                             },
                                                         ),
                                                     Err(e) => tracing::warn!(
@@ -425,6 +438,23 @@ async fn main() -> anyhow::Result<()> {
                                                         block_id,
                                                         e
                                                     ),
+                                                }
+                                            });
+                                        }
+                                        Ok(CommandType::Verify) => {
+                                            let server_clone = chunk_server_heartbeat.clone();
+                                            let block_id = command.block_id.clone();
+                                            let expected = command.blake3.clone();
+                                            tokio::spawn(async move {
+                                                if let Err(e) = server_clone
+                                                    .verify_copy(&block_id, &expected)
+                                                    .await
+                                                {
+                                                    tracing::warn!(
+                                                        "VERIFY of block {} failed: {}",
+                                                        block_id,
+                                                        e
+                                                    );
                                                 }
                                             });
                                         }
@@ -462,13 +492,17 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("ChunkServer gRPC server listening on {}", addr);
 
     tls.spawn_reloader();
-    tls.grpc_server()
-        .add_service(
-            ChunkServerServiceServer::new(chunk_server)
-                .max_decoding_message_size(MAX_GRPC_MESSAGE_SIZE),
-        )
-        .serve_with_incoming(tls.bind_grpc(addr).await?)
-        .await?;
+    let incoming = tls.bind_grpc(addr).await?;
+    let drain = args.shutdown.drain();
+    dfs_common::shutdown::run_until_shutdown(drain, |stop| {
+        tls.grpc_server()
+            .add_service(
+                ChunkServerServiceServer::new(chunk_server)
+                    .max_decoding_message_size(MAX_GRPC_MESSAGE_SIZE),
+            )
+            .serve_with_incoming_shutdown(incoming, stop)
+    })
+    .await?;
 
     Ok(())
 }

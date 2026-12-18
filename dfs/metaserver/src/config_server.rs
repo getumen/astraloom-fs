@@ -25,6 +25,7 @@ pub fn parse_layout(spec: &str) -> Result<BTreeMap<String, String>, String> {
             let (start, shard) = part
                 .split_once('=')
                 .ok_or_else(|| format!("'{}' is not start=shard", part))?;
+            dfs_common::ids::check_shard_id(shard)?;
             Ok((start.to_string(), shard.to_string()))
         })
         .collect()
@@ -289,5 +290,9 @@ mod tests {
         assert_eq!(layout.get("").unwrap(), "shard-1");
         assert_eq!(layout.get("/m").unwrap(), "shard-2");
         assert!(parse_layout("shard-1").is_err());
+        assert!(
+            parse_layout("=../x").is_err(),
+            "ChunkServers refuse such a shard id"
+        );
     }
 }

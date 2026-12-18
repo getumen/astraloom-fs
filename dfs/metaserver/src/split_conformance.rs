@@ -207,7 +207,7 @@ impl World {
                                 size: 0,
                                 etag_md5: Some(value.clone()),
                                 created_at_ms: Some(1),
-                                block_checksums: vec![],
+                                blocks: vec![],
                                 writer_id: writer_id.clone(),
                                 precondition: None,
                                 attributes: Default::default(),

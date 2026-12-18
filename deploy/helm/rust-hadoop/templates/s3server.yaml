@@ -70,6 +70,11 @@ spec:
               value: {{ .Values.s3server.auth.oidc.clientId | quote }}
             - name: STS_SIGNING_KEY
               value: {{ .Values.s3server.auth.sts.signingKey | quote }}
+            - name: SSE_MASTER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ if .Values.s3server.sse.existingSecret }}{{ .Values.s3server.sse.existingSecret }}{{ else }}{{ include "rust-hadoop.fullname" . }}-s3server-sse{{ end }}
+                  key: master-key
             - name: IAM_CONFIG_PATH
               value: "/etc/s3server/iam_config.json"
           ports:
