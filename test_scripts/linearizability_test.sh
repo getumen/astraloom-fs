@@ -98,8 +98,14 @@ cleanup_test_files() {
 }
 
 # Helper: run workload and check
+# Usage: run_scenario NAME PUT_FLOOR_SHARD1 PUT_FLOOR_SHARD2
+# Each floor is the minimum number of successful puts (put_ok) on that shard
+# (key prefix /a/ = shard1, /z/ = shard2), or the word "exempt" when the
+# scenario deliberately isolates that shard. A shard without an exemption
+# never passes with zero successful puts.
 run_scenario() {
     local name=$1
+    local -A put_floor=([shard1]=$2 [shard2]=$3)
     echo ""
     echo "=== Scenario: $name ==="
 
@@ -141,23 +147,56 @@ run_scenario() {
     docker exec dfs-chunkserver-extra /app/dfs_cli check-history /tmp/hist_${name}.jsonl
 
     # Guard against vacuous passes: a history where (almost) every op failed is
-    # trivially linearizable. Require at least 10% successful operations.
-    local total succeeded
-    total=$(docker exec dfs-chunkserver-extra cat /tmp/hist_${name}.jsonl | jq -s '[.[] | select(.type == "return")] | length')
-    succeeded=$(docker exec dfs-chunkserver-extra cat /tmp/hist_${name}.jsonl | jq -s '[.[] | select(.type == "return") | select(.result == "ok" or .result == "not_found" or (.result | startswith("put_ok:")) or (.result | startswith("get_ok:")))] | length')
+    # trivially linearizable. Require at least 10% successful operations, and
+    # per shard a floor of successful puts (a shard whose writes are all
+    # refused must fail the scenario even if the other shard keeps the total up).
+    local hist total succeeded
+    hist=$(docker exec dfs-chunkserver-extra cat /tmp/hist_${name}.jsonl)
+    total=$(jq -s '[.[] | select(.type == "return")] | length' <<< "$hist")
+    succeeded=$(jq -s '[.[] | select(.type == "return") | select(.result == "ok" or .result == "not_found" or (.result | startswith("put_ok:")) or (.result | startswith("get_ok:")))] | length' <<< "$hist")
     echo "Successful operations: $succeeded / $total returned"
     if [ "$succeeded" -lt 25 ]; then
         echo "Error: too few successful operations; the scenario did not exercise the cluster"
         exit 1
     fi
 
+    # Successes per operation type and shard. A rename counts for its source's
+    # shard. get_ok is a read that found data; not_found is not counted.
+    local shard ok_put ok_get ok_ren all_put all_get all_ren failed=0
+    for shard in shard1 shard2; do
+        local prefix="/a/"
+        [ "$shard" = shard2 ] && prefix="/z/"
+        read -r ok_put all_put ok_get all_get ok_ren all_ren < <(jq -rs --arg p "$prefix" '
+            [.[] | select(.type == "return") | select((.path // "") + (.src // "") | startswith($p))] as $r
+            | [ ($r | map(select(.op == "put" and (.result | startswith("put_ok:")))) | length),
+                ($r | map(select(.op == "put")) | length),
+                ($r | map(select(.op == "get" and (.result | startswith("get_ok:")))) | length),
+                ($r | map(select(.op == "get")) | length),
+                ($r | map(select(.op == "rename" and .result == "ok")) | length),
+                ($r | map(select(.op == "rename")) | length) ] | @tsv' <<< "$hist")
+        echo "  $shard: put $ok_put/$all_put  get $ok_get/$all_get  rename $ok_ren/$all_ren  (put floor: ${put_floor[$shard]})"
+        if [ "${put_floor[$shard]}" = "exempt" ]; then
+            continue
+        fi
+        if [ "$ok_put" -lt 1 ] || [ "$ok_put" -lt "${put_floor[$shard]}" ]; then
+            echo "Error: $shard had only $ok_put successful puts (floor ${put_floor[$shard]}, never below 1)"
+            failed=1
+        fi
+    done
+    [ "$failed" -eq 0 ] || exit 1
+
     echo "=== $name: PASSED ==="
 }
 
 # ===== Scenario definitions =====
+# Put floors (shard1 shard2): observed on main over one run, successful puts per
+# shard were 7-16 of 19-35 attempted (many puts are rejected by create-if-absent
+# on the 4-key space, so the ceiling is low). The floor of 3 is well below the
+# lowest observation and well above zero. No scenario exempts a shard: each
+# fault is transient and the other shard stays writable throughout.
 
 # 1. Baseline (no fault)
-run_scenario "baseline"
+run_scenario "baseline" 3 3
 
 # 2. Coordinator kill
 inject_coordinator_kill() {
@@ -170,7 +209,7 @@ heal_coordinator_kill() {
     docker compose -f $COMPOSE_FILE start master1-shard1
     sleep 15
 }
-run_scenario "coordinator_kill"
+run_scenario "coordinator_kill" 3 3
 
 # 3. Participant kill
 inject_participant_kill() {
@@ -183,7 +222,7 @@ heal_participant_kill() {
     docker compose -f $COMPOSE_FILE start master1-shard2
     sleep 15
 }
-run_scenario "participant_kill"
+run_scenario "participant_kill" 3 3
 
 # 4. Network partition (cross-shard)
 inject_network_partition() {
@@ -196,7 +235,7 @@ heal_network_partition() {
     toxic_remove master1-shard1 timeout_downstream
     sleep 5
 }
-run_scenario "network_partition"
+run_scenario "network_partition" 3 3
 
 # 5. ChunkServer kill
 inject_chunkserver_kill() {
@@ -209,7 +248,7 @@ heal_chunkserver_kill() {
     docker compose -f $COMPOSE_FILE start chunkserver1-shard1
     sleep 10
 }
-run_scenario "chunkserver_kill"
+run_scenario "chunkserver_kill" 3 3
 
 # 6. Leader failover (graceful stop)
 inject_leader_failover() {
@@ -222,7 +261,7 @@ heal_leader_failover() {
     docker compose -f $COMPOSE_FILE start master1-shard1
     sleep 15
 }
-run_scenario "leader_failover"
+run_scenario "leader_failover" 3 3
 
 # 7. Delayed commit RPC
 inject_delayed_commit() {
@@ -239,7 +278,7 @@ heal_delayed_commit() {
     docker compose -f $COMPOSE_FILE start master1-shard1
     sleep 20
 }
-run_scenario "delayed_commit"
+run_scenario "delayed_commit" 3 3
 
 echo ""
 echo "=== All linearizability tests PASSED ==="
