@@ -9,7 +9,8 @@
 //! part as a sealed write of the object's path and publishes the parts
 //! listed in CompleteMultipartUpload in one compose.
 
-use crate::body::BodyStream;
+use crate::body::{BodyStream, Trailers};
+use crate::checksum::{self, Algorithm, ChecksumType, Declared, Stored};
 use crate::{s3_types::*, state::AppState as S3AppState};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED, RANGE};
 use axum::{
@@ -208,20 +209,56 @@ fn request_attributes(headers: &HeaderMap) -> HashMap<String, String> {
     attributes
 }
 
+/// The checksums of a body being written.
+pub(crate) struct BodyChecksums {
+    /// The checksum the request declares, verified before publishing.
+    pub declared: Option<Declared>,
+    /// Where a declared trailer arrives.
+    pub trailers: Option<Trailers>,
+    /// The algorithm of the checksum stored with the write.
+    pub store: Algorithm,
+    /// The part number, for a part of a multipart upload.
+    pub part: Option<i32>,
+}
+
+impl BodyChecksums {
+    /// A body without a declared checksum.
+    fn computed(store: Algorithm, part: Option<i32>) -> Self {
+        BodyChecksums {
+            declared: None,
+            trailers: None,
+            store,
+            part,
+        }
+    }
+}
+
+/// What write_object wrote.
+pub(crate) struct Written {
+    /// The MD5 (hex) of the plaintext.
+    pub md5: String,
+    pub meta: FileMetadata,
+    /// The checksum stored (an object's) or reported (a part's).
+    pub checksum: Stored,
+}
+
 /// Writes `body` to `path` as one staged write with `opts`, block by block
 /// as it arrives, so a request holds about one block. With SSE, each block
 /// is one segment, encrypted with a data key of the write's own. The write
 /// is published (or, with `stage_only`, sealed) only if the body ended
-/// without an error, is at most MAX_OBJECT_BYTES and matches `content_md5`;
-/// otherwise it is aborted. Returns the MD5 (hex) of the plaintext, the
-/// ETag unless `opts` names one, and the version `finish` returned.
+/// without an error, is at most MAX_OBJECT_BYTES and matches `content_md5`
+/// and the declared checksum; otherwise it is aborted. The MD5 is the ETag
+/// unless `opts` names one. An object stores its checksum of
+/// `checksums.store`; a part stores every checksum computed, and its entry
+/// of the object's list of parts.
 async fn write_object(
     state: &S3AppState,
     path: &str,
     opts: WriteOptions,
     mut body: BodyStream,
     content_md5: Option<&str>,
-) -> Result<(String, FileMetadata), Response> {
+    checksums: BodyChecksums,
+) -> Result<Written, Response> {
     let bad_digest = || {
         error(
             StatusCode::BAD_REQUEST,
@@ -248,14 +285,18 @@ async fn write_object(
         .begin_write(path, opts)
         .await
         .map_err(|e| failure(&e, path))?;
+    let mut algorithms = vec![checksums.store];
+    algorithms.extend(checksums.declared.as_ref().map(|d| d.algorithm));
     let result = async {
         let mut md5 = Md5::new();
+        let mut computing = checksum::Computing::new(&algorithms);
         while let Some(piece) = body.next().await {
             let piece = piece.map_err(|e| e.response(path))?;
             if sse.plain_size + piece.len() as u64 > crate::handlers::MAX_OBJECT_BYTES {
                 return Err(crate::body::entity_too_large(path));
             }
             md5.update(&piece);
+            computing.update(&piece);
             let sealed = sse.write(&piece).map_err(|e| failure(&e, path))?;
             for segment in sealed {
                 write
@@ -274,13 +315,58 @@ async fn write_object(
         if content_md5.is_some_and(|given| given != md5) {
             return Err(bad_digest());
         }
+        let computed = computing.finish();
+        if let Some(declared) = &checksums.declared {
+            let trailers = checksums.trailers.as_ref().and_then(Trailers::get);
+            checksum::verify(declared, &computed, trailers.as_ref(), path)?;
+        }
+        let value = |a: Algorithm| checksum::encode(&computed[&a]);
         let etag = hex::encode(md5);
         let opts = write.options_mut();
         opts.etag_md5.get_or_insert_with(|| etag.clone());
         opts.attributes
             .insert(SSE_SEGMENTS.to_string(), sse.attribute());
+        let reported = match checksums.part {
+            None => {
+                let stored = Stored {
+                    algorithm: checksums.store,
+                    kind: ChecksumType::FullObject,
+                    value: Some(value(checksums.store)),
+                };
+                opts.attributes
+                    .insert(checksum::ATTR.to_string(), stored.to_attribute());
+                stored
+            }
+            Some(number) => {
+                let all: std::collections::BTreeMap<&str, String> =
+                    computed.keys().map(|&a| (a.name(), value(a))).collect();
+                opts.attributes.insert(
+                    checksum::PART_ATTR.to_string(),
+                    serde_json::to_string(&all).unwrap_or_default(),
+                );
+                let entry = [(number, sse.plain_size, value(checksums.store))];
+                opts.attributes.insert(
+                    checksum::PARTS_ATTR.to_string(),
+                    serde_json::to_string(&entry).unwrap_or_default(),
+                );
+                // A part reports the checksum its request declared.
+                let algorithm = checksums
+                    .declared
+                    .as_ref()
+                    .map_or(checksums.store, |d| d.algorithm);
+                Stored {
+                    algorithm,
+                    kind: ChecksumType::FullObject,
+                    value: Some(value(algorithm)),
+                }
+            }
+        };
         let meta = write.finish().await.map_err(|e| failure(&e, path))?;
-        Ok((etag, meta))
+        Ok(Written {
+            md5: etag,
+            meta,
+            checksum: reported,
+        })
     }
     .await;
     if result.is_err() {
@@ -465,6 +551,33 @@ fn object_headers(meta: &FileMetadata) -> HeaderMap {
     h
 }
 
+/// With `x-amz-checksum-mode: ENABLED`, a GET or HEAD of the whole object
+/// reports its checksum (S3 reports none for a range).
+fn add_checksum_headers(
+    out: &mut HeaderMap,
+    request: &HeaderMap,
+    meta: &FileMetadata,
+    range: bool,
+) {
+    let enabled = header(request, "x-amz-checksum-mode")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("ENABLED"));
+    if !enabled || range {
+        return;
+    }
+    if let Some(stored) = Stored::of(&meta.attributes) {
+        add_headers(out, &stored);
+    }
+}
+
+/// Adds the headers that report `stored`.
+fn add_headers(out: &mut HeaderMap, stored: &Stored) {
+    for (name, value) in stored.headers() {
+        if let Ok(v) = value.parse() {
+            out.insert(name, v);
+        }
+    }
+}
+
 /// Evaluates GET/HEAD conditional headers against a version: GCS's
 /// x-goog-if-generation-match, then RFC 9110's order (If-Match,
 /// If-Unmodified-Since, If-None-Match, If-Modified-Since).
@@ -547,12 +660,26 @@ pub async fn put_object(
     bucket: &str,
     key: &str,
     body: BodyStream,
+    trailers: Trailers,
     headers: HeaderMap,
 ) -> Response {
     let path = object_path(bucket, key);
     let precondition = match write_precondition(&headers) {
         Ok(p) => p,
         Err(resp) => return resp,
+    };
+    let declared = match checksum::declared(&headers, &path) {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    // Without a checksum from the client, CRC64NVME (as S3 since 2025).
+    let checksums = BodyChecksums {
+        store: declared
+            .as_ref()
+            .map_or(Algorithm::Crc64nvme, |d| d.algorithm),
+        declared,
+        trailers: Some(trailers),
+        part: None,
     };
     let mut attributes = request_attributes(&headers);
     match crate::tagging::header_tags(&headers) {
@@ -566,14 +693,18 @@ pub async fn put_object(
         ..Default::default()
     };
     let content_md5 = header(&headers, "content-md5");
-    match write_object(&state, &path, opts, body, content_md5).await {
-        Ok((_, meta)) => Response::builder()
-            .status(StatusCode::OK)
-            .header(ETAG, format!("\"{}\"", meta.etag_md5))
-            .header("x-amz-version-id", meta.generation.to_string())
-            .header(SSE_HEADER, "AES256")
-            .body(Body::empty())
-            .unwrap(),
+    match write_object(&state, &path, opts, body, content_md5, checksums).await {
+        Ok(written) => {
+            let mut resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(ETAG, format!("\"{}\"", written.meta.etag_md5))
+                .header("x-amz-version-id", written.meta.generation.to_string())
+                .header(SSE_HEADER, "AES256")
+                .body(Body::empty())
+                .unwrap();
+            add_headers(resp.headers_mut(), &written.checksum);
+            resp
+        }
         Err(resp) => resp,
     }
 }
@@ -594,7 +725,10 @@ pub async fn head_object(
         return empty(status);
     }
     let mut resp = Response::builder().status(StatusCode::OK);
-    *resp.headers_mut().unwrap() = object_headers(&meta);
+    let h = resp.headers_mut().unwrap();
+    *h = object_headers(&meta);
+    let range = header(&headers, RANGE.as_str()).is_some();
+    add_checksum_headers(h, &headers, &meta, range);
     resp.header(CONTENT_LENGTH, plain_size(&meta))
         .body(Body::empty())
         .unwrap()
@@ -658,7 +792,9 @@ pub async fn get_object(
     } else {
         StatusCode::OK
     });
-    *resp.headers_mut().unwrap() = object_headers(&meta);
+    let h = resp.headers_mut().unwrap();
+    *h = object_headers(&meta);
+    add_checksum_headers(h, &headers, &meta, range.is_some());
     if let Some((s, e)) = range {
         resp = resp.header(CONTENT_RANGE, format!("bytes {}-{}/{}", s, e, size));
     }
@@ -689,17 +825,32 @@ pub async fn copy_object(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    let requested = match header(&headers, "x-amz-checksum-algorithm") {
+        None => None,
+        Some(v) => match Algorithm::parse(v) {
+            Some(a) => Some(a),
+            None => return unsupported_algorithm(&dest),
+        },
+    };
     let (src, plain) = match read_copy_source(&state, source, &headers).await {
         Ok(x) => x,
         Err(resp) => return resp,
     };
+    // The copy is one write: its checksum is computed again, of the
+    // source's algorithm (the same value for a FULL_OBJECT checksum) or the
+    // one requested.
+    let algorithm = requested.unwrap_or_else(|| {
+        Stored::of(&src.attributes).map_or(Algorithm::Crc64nvme, |s| s.algorithm)
+    });
     let mut attributes = if header(&headers, "x-amz-metadata-directive") == Some("REPLACE") {
         request_attributes(&headers)
     } else {
         src.attributes.clone()
     };
-    // The copy's own segments.
+    // The copy's own segments and checksum; it has no parts.
     attributes.remove(SSE_SEGMENTS);
+    attributes.remove(checksum::ATTR);
+    attributes.remove(checksum::PARTS_ATTR);
     // Tags follow x-amz-tagging-directive, apart from the metadata.
     attributes.retain(|k, _| !k.starts_with(crate::tagging::TAG_PREFIX));
     if header(&headers, "x-amz-tagging-directive") == Some("REPLACE") {
@@ -725,13 +876,18 @@ pub async fn copy_object(
         ..Default::default()
     };
     let body = crate::body::whole(Bytes::from(plain));
-    match write_object(&state, &dest, opts, body, None).await {
-        Ok((_, meta)) => match to_string(&CopyObjectResult {
-            last_modified: chrono::DateTime::from_timestamp_millis(meta.created_at_ms as i64)
-                .unwrap_or_default()
-                .to_rfc3339(),
-            etag: format!("\"{}\"", meta.etag_md5),
-        }) {
+    let checksums = BodyChecksums::computed(algorithm, None);
+    match write_object(&state, &dest, opts, body, None, checksums).await {
+        Ok(Written { meta, checksum, .. }) => match to_string(
+            &CopyObjectResult {
+                last_modified: chrono::DateTime::from_timestamp_millis(meta.created_at_ms as i64)
+                    .unwrap_or_default()
+                    .to_rfc3339(),
+                etag: format!("\"{}\"", meta.etag_md5),
+                ..Default::default()
+            }
+            .with_checksums(checksum.fields()),
+        ) {
             Ok(xml) => Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "application/xml")
@@ -742,6 +898,13 @@ pub async fn copy_object(
         },
         Err(resp) => resp,
     }
+}
+
+fn unsupported_algorithm(resource: &str) -> Response {
+    checksum::invalid_request(
+        "Checksum algorithm provided is unsupported. Please try again with any of the valid types: [CRC32, CRC32C, CRC64NVME, SHA1, SHA256]",
+        resource,
+    )
 }
 
 /// The metadata and plaintext of one version of the object named by
@@ -815,6 +978,59 @@ pub(crate) fn upload_record(upload_id: &str) -> String {
     format!("{}init", upload_prefix(upload_id))
 }
 
+/// The checksum CreateMultipartUpload asks for (`x-amz-checksum-algorithm`,
+/// `x-amz-checksum-type`); None for the default, CRC64NVME FULL_OBJECT.
+fn upload_checksum_request(
+    headers: &HeaderMap,
+    resource: &str,
+) -> Result<Option<Stored>, Response> {
+    let algorithm = match header(headers, "x-amz-checksum-algorithm") {
+        None => None,
+        Some(v) => Some(Algorithm::parse(v).ok_or_else(|| unsupported_algorithm(resource))?),
+    };
+    let kind = match header(headers, "x-amz-checksum-type") {
+        None => None,
+        Some(v) => Some(ChecksumType::parse(v).ok_or_else(|| {
+            checksum::invalid_request("Value for x-amz-checksum-type header is invalid.", resource)
+        })?),
+    };
+    match (algorithm, kind) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(checksum::invalid_request(
+            "The x-amz-checksum-type header can only be used with the x-amz-checksum-algorithm header.",
+            resource,
+        )),
+        (Some(algorithm), kind) => {
+            let kind = kind.unwrap_or(algorithm.default_type());
+            if !algorithm.supports(kind) {
+                return Err(checksum::invalid_request(
+                    &format!(
+                        "The {} checksum type cannot be used with the {} checksum algorithm.",
+                        kind.name(),
+                        algorithm.name().to_lowercase()
+                    ),
+                    resource,
+                ));
+            }
+            Ok(Some(Stored {
+                algorithm,
+                kind,
+                value: None,
+            }))
+        }
+    }
+}
+
+/// The checksum of an upload's object, without its value: the one given
+/// at CreateMultipartUpload, or the default.
+fn upload_checksum(record: Option<&Stored>) -> Stored {
+    record.cloned().unwrap_or(Stored {
+        algorithm: Algorithm::Crc64nvme,
+        kind: ChecksumType::FullObject,
+        value: None,
+    })
+}
+
 pub async fn initiate_multipart_upload(
     state: S3AppState,
     bucket: &str,
@@ -823,11 +1039,18 @@ pub async fn initiate_multipart_upload(
 ) -> Response {
     let path = object_path(bucket, key);
     let upload_id = Uuid::new_v4().to_string();
+    let requested = match upload_checksum_request(&headers, &path) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     // An empty sealed write records the upload and the object's metadata.
     let mut attributes = request_attributes(&headers);
     match crate::tagging::header_tags(&headers) {
         Ok(tags) => attributes.extend(tags),
         Err(message) => return crate::tagging::invalid_tag(&message, &path),
+    }
+    if let Some(c) = &requested {
+        attributes.insert(checksum::ATTR.to_string(), c.to_attribute());
     }
     let opts = WriteOptions {
         attributes,
@@ -843,16 +1066,69 @@ pub async fn initiate_multipart_upload(
         key: key.into(),
         upload_id,
     };
+    let c = upload_checksum(requested.as_ref());
     match to_string(&result) {
         Ok(xml) => Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/xml")
+            .header("x-amz-checksum-algorithm", c.algorithm.name())
+            .header("x-amz-checksum-type", c.kind.name())
             .body(Body::from(xml))
             .unwrap(),
         Err(_) => empty(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
 
+/// The staged writes of an upload in progress (its record and parts), and
+/// the checksum its record asks for; None without its record (the upload
+/// is unknown, aborted or completed).
+#[allow(clippy::type_complexity)]
+async fn upload_writes(
+    state: &S3AppState,
+    path: &str,
+    upload_id: &str,
+) -> Result<Option<(Vec<dfs_client::dfs::StagedWrite>, Option<Stored>)>, Response> {
+    let writes = state
+        .client
+        .list_staged_writes(path, &upload_prefix(upload_id))
+        .await
+        .map_err(|e| failure(&e, path))?;
+    let writes: Vec<_> = writes
+        .into_iter()
+        .filter(|w| w.metadata.as_ref().is_some_and(|m| m.path == path))
+        .collect();
+    let Some(record) = writes
+        .iter()
+        .find(|w| w.writer_id == upload_record(upload_id))
+        .and_then(|w| w.metadata.as_ref())
+    else {
+        return Ok(None);
+    };
+    let requested = Stored::of(&record.attributes);
+    Ok(Some((writes, requested)))
+}
+
+/// The record of an upload in progress: the checksum it asks for.
+async fn upload_record_checksum(
+    state: &S3AppState,
+    path: &str,
+    upload_id: &str,
+) -> Result<Option<Stored>, Response> {
+    let writes = state
+        .client
+        .list_staged_writes(path, &upload_record(upload_id))
+        .await
+        .map_err(|e| failure(&e, path))?;
+    let record = writes
+        .iter()
+        .find(|w| w.writer_id == upload_record(upload_id))
+        .and_then(|w| w.metadata.as_ref())
+        .filter(|m| m.path == path)
+        .ok_or_else(|| failure(&anyhow::anyhow!("NO_SUCH_UPLOAD"), path))?;
+    Ok(Stored::of(&record.attributes))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn upload_part(
     state: S3AppState,
     bucket: &str,
@@ -860,17 +1136,37 @@ pub async fn upload_part(
     upload_id: &str,
     part_number: i32,
     body: BodyStream,
+    trailers: Trailers,
     headers: HeaderMap,
 ) -> Response {
     let path = object_path(bucket, key);
     let content_md5 = header(&headers, "content-md5");
-    match stage_part(&state, &path, upload_id, part_number, body, content_md5).await {
-        Ok((etag, _)) => Response::builder()
-            .status(StatusCode::OK)
-            .header(ETAG, format!("\"{}\"", etag))
-            .header(SSE_HEADER, "AES256")
-            .body(Body::empty())
-            .unwrap(),
+    let declared = match checksum::declared(&headers, &path) {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    let part = PartBody {
+        body,
+        content_md5,
+        declared,
+        trailers: Some(trailers),
+    };
+    match stage_part(&state, &path, upload_id, part_number, part).await {
+        Ok(written) => {
+            let mut resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(ETAG, format!("\"{}\"", written.md5))
+                .header(SSE_HEADER, "AES256")
+                .body(Body::empty())
+                .unwrap();
+            if let Some(v) = &written.checksum.value {
+                if let Ok(v) = v.parse() {
+                    resp.headers_mut()
+                        .insert(written.checksum.algorithm.header(), v);
+                }
+            }
+            resp
+        }
         Err(resp) => resp,
     }
 }
@@ -899,14 +1195,30 @@ pub async fn upload_part_copy(
             &path,
         );
     };
-    let body = crate::body::whole(Bytes::from(plain).slice(range));
-    match stage_part(&state, &path, upload_id, part_number, body, None).await {
-        Ok((etag, meta)) => match to_string(&CopyPartResult {
-            last_modified: chrono::DateTime::from_timestamp_millis(meta.created_at_ms as i64)
-                .unwrap_or_default()
-                .to_rfc3339(),
-            etag: format!("\"{}\"", etag),
-        }) {
+    let part = PartBody {
+        body: crate::body::whole(Bytes::from(plain).slice(range)),
+        content_md5: None,
+        declared: None,
+        trailers: None,
+    };
+    match stage_part(&state, &path, upload_id, part_number, part).await {
+        Ok(Written {
+            md5,
+            meta,
+            checksum,
+        }) => match to_string(
+            &CopyPartResult {
+                last_modified: chrono::DateTime::from_timestamp_millis(meta.created_at_ms as i64)
+                    .unwrap_or_default()
+                    .to_rfc3339(),
+                etag: format!("\"{}\"", md5),
+                ..Default::default()
+            }
+            .with_checksums(checksum::ChecksumFields {
+                checksum_type: None,
+                ..checksum.fields()
+            }),
+        ) {
             Ok(xml) => Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "application/xml")
@@ -919,15 +1231,25 @@ pub async fn upload_part_copy(
     }
 }
 
-/// Stages one part of an upload in progress; its ETag and metadata.
+/// The body of a part and what it declares.
+struct PartBody<'a> {
+    body: BodyStream,
+    content_md5: Option<&'a str>,
+    declared: Option<Declared>,
+    trailers: Option<Trailers>,
+}
+
+/// Stages one part of an upload in progress. The part stores its checksum
+/// of the upload's algorithm, and the one its request declares: an upload
+/// that named an algorithm takes parts of that algorithm only; one that
+/// named none (CRC64NVME by default) takes any.
 async fn stage_part(
     state: &S3AppState,
     path: &str,
     upload_id: &str,
     part_number: i32,
-    body: BodyStream,
-    content_md5: Option<&str>,
-) -> Result<(String, FileMetadata), Response> {
+    part: PartBody<'_>,
+) -> Result<Written, Response> {
     if !(1..=10000).contains(&part_number) {
         return Err(error(
             StatusCode::BAD_REQUEST,
@@ -935,6 +1257,20 @@ async fn stage_part(
             "Part number must be between 1 and 10000",
             path,
         ));
+    }
+    let requested = upload_record_checksum(state, path, upload_id).await?;
+    let store = upload_checksum(requested.as_ref()).algorithm;
+    if let (Some(r), Some(d)) = (&requested, &part.declared) {
+        if r.algorithm != d.algorithm {
+            return Err(checksum::invalid_request(
+                &format!(
+                    "Checksum Type mismatch occurred, expected checksum Type: {}, actual checksum Type: {}",
+                    r.algorithm.name().to_lowercase(),
+                    d.algorithm.name().to_lowercase()
+                ),
+                path,
+            ));
+        }
     }
     let opts = WriteOptions {
         // A part uploaded again gets a new id; complete picks it by ETag.
@@ -948,7 +1284,114 @@ async fn stage_part(
         part_of: Some(upload_record(upload_id)),
         ..Default::default()
     };
-    write_object(state, path, opts, body, content_md5).await
+    let checksums = BodyChecksums {
+        declared: part.declared,
+        trailers: part.trailers,
+        store,
+        part: Some(part_number),
+    };
+    write_object(state, path, opts, part.body, part.content_md5, checksums).await
+}
+
+/// The checksums a part stored (by algorithm name), and its plaintext size.
+fn part_checksums(meta: &FileMetadata) -> std::collections::BTreeMap<String, String> {
+    meta.attributes
+        .get(checksum::PART_ATTR)
+        .and_then(|v| serde_json::from_str(v).ok())
+        .unwrap_or_default()
+}
+
+/// The checksum of the object CompleteMultipartUpload makes of `listed`
+/// (the parts of the request, each with its staged write). The checksums a
+/// part lists must be the part's (InvalidPart); a COMPOSITE upload that
+/// named its algorithm needs each part's checksum listed, as S3 does.
+fn completed_checksum(
+    upload: &Stored,
+    named: bool,
+    listed: &[(&Part, &FileMetadata)],
+    resource: &str,
+) -> Result<Stored, Response> {
+    let algorithm = upload.algorithm;
+    let mut digests = Vec::new();
+    for (part, meta) in listed {
+        let stored = part_checksums(meta);
+        let given = part.checksums().given();
+        for (a, v) in &given {
+            if stored.get(a.name()).map(String::as_str) != Some(v.trim()) {
+                return Err(failure(&anyhow::anyhow!("INVALID_PART"), resource));
+            }
+        }
+        if named
+            && upload.kind == ChecksumType::Composite
+            && !given.iter().any(|(a, _)| *a == algorithm)
+        {
+            return Err(checksum::invalid_request(
+                &format!(
+                    "The upload was created using a {} checksum. The complete request must include the checksum for each part. It was missing for part {} in the request.",
+                    algorithm.name().to_lowercase(),
+                    part.part_number
+                ),
+                resource,
+            ));
+        }
+        let digest = stored
+            .get(algorithm.name())
+            .and_then(|v| checksum::decode(algorithm, v))
+            .ok_or_else(|| failure(&anyhow::anyhow!("INVALID_PART"), resource))?;
+        digests.push((digest, plain_size(meta)));
+    }
+    let value = match upload.kind {
+        ChecksumType::Composite => {
+            let parts: Vec<Vec<u8>> = digests.into_iter().map(|(d, _)| d).collect();
+            checksum::composite(algorithm, &parts)
+        }
+        ChecksumType::FullObject => checksum::full_object(algorithm, &digests)
+            .ok_or_else(|| failure(&anyhow::anyhow!("INVALID_PART"), resource))?,
+    };
+    Ok(Stored {
+        algorithm,
+        kind: upload.kind,
+        value: Some(value),
+    })
+}
+
+/// Checks the object checksum a CompleteMultipartUpload declares in its
+/// headers (`x-amz-checksum-type`, `x-amz-checksum-<algorithm>`) against
+/// the one computed.
+fn check_declared_object_checksum(
+    headers: &HeaderMap,
+    computed: &Stored,
+    resource: &str,
+) -> Result<(), Response> {
+    if let Some(v) = header(headers, "x-amz-checksum-type") {
+        if ChecksumType::parse(v) != Some(computed.kind) {
+            return Err(checksum::invalid_request(
+                &format!(
+                    "The upload was created using the {} checksum mode. The complete request must use the same checksum mode.",
+                    computed.kind.name()
+                ),
+                resource,
+            ));
+        }
+    }
+    for a in Algorithm::ALL {
+        let Some(v) = header(headers, a.header()) else {
+            continue;
+        };
+        if a != computed.algorithm {
+            return Err(checksum::invalid_request(
+                &format!(
+                    "The upload was created using a {} checksum. The complete request must use the same checksum algorithm.",
+                    computed.algorithm.name().to_lowercase()
+                ),
+                resource,
+            ));
+        }
+        if computed.value.as_deref() != Some(v.trim()) {
+            return Err(checksum::bad_digest(a, resource));
+        }
+    }
+    Ok(())
 }
 
 pub async fn complete_multipart_upload(
@@ -991,6 +1434,41 @@ pub async fn complete_multipart_upload(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    // The parts' checksums give the object's. Without the upload's record,
+    // the compose below reports the version a completion of the upload
+    // made (a retry), or that the upload does not exist.
+    let upload = match upload_writes(&state, &path, upload_id).await {
+        Ok(x) => x,
+        Err(resp) => return resp,
+    };
+    let mut attributes = HashMap::new();
+    if let Some((writes, requested)) = upload {
+        let mut listed = Vec::new();
+        for part in &request.parts {
+            let prefix = part_prefix(upload_id, part.part_number);
+            let found = writes.iter().find_map(|w| {
+                w.metadata.as_ref().filter(|m| {
+                    w.writer_id.starts_with(&prefix)
+                        && m.sealed
+                        && m.etag_md5 == unquote(&part.etag)
+                })
+            });
+            match found {
+                Some(meta) => listed.push((part, meta)),
+                None => return failure(&anyhow::anyhow!("INVALID_PART"), &path),
+            }
+        }
+        let upload = upload_checksum(requested.as_ref());
+        let object_checksum = match completed_checksum(&upload, requested.is_some(), &listed, &path)
+        {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        };
+        if let Err(resp) = check_declared_object_checksum(&headers, &object_checksum, &path) {
+            return resp;
+        }
+        attributes.insert(checksum::ATTR.to_string(), object_checksum.to_attribute());
+    }
     // S3 multipart ETag: MD5 of the concatenated binary part MD5s, "-<parts>".
     let mut md5s = Vec::new();
     for part in &request.parts {
@@ -1013,23 +1491,27 @@ pub async fn complete_multipart_upload(
             })
             .collect(),
         precondition,
-        attributes: HashMap::new(),
+        attributes,
         etag_md5: etag,
         created_at_ms: now_ms(),
         discard_prefix: upload_prefix(upload_id),
-        concat_attributes: vec![SSE_SEGMENTS.to_string()],
+        concat_attributes: vec![SSE_SEGMENTS.to_string(), checksum::PARTS_ATTR.to_string()],
         attributes_from: upload_record(upload_id),
         // Client::compose_file sets it.
         session: None,
     };
     match state.client.compose_file(req).await {
         Ok(meta) => {
+            // A retried compose reports the version the first one made.
+            let checksum = Stored::of(&meta.attributes);
             let result = CompleteMultipartUploadResult {
                 location: path.clone(),
                 bucket: bucket.into(),
                 key: key.into(),
                 etag: format!("\"{}\"", meta.etag_md5),
-            };
+                ..Default::default()
+            }
+            .with_checksums(checksum.map(|c| c.fields()).unwrap_or_default());
             match to_string(&result) {
                 Ok(xml) => Response::builder()
                     .status(StatusCode::OK)

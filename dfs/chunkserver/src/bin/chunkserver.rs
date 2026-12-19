@@ -226,6 +226,8 @@ async fn main() -> anyhow::Result<()> {
                             new_replicas: chunk_server_heartbeat.take_replica_reports(&master_url),
                             deleted_blocks: chunk_server_heartbeat.take_deleted_blocks(&master_url),
                             encoded_blocks: chunk_server_heartbeat.take_encode_reports(&master_url),
+                            verified_encodes: chunk_server_heartbeat
+                                .take_verify_reports(&master_url),
                         });
 
                         match client.heartbeat(request).await {
@@ -417,6 +419,43 @@ async fn main() -> anyhow::Result<()> {
                                                         ),
                                                     Err(e) => tracing::warn!(
                                                         "EC encode of block {} failed: {}",
+                                                        c.block_id,
+                                                        e
+                                                    ),
+                                                }
+                                            });
+                                        }
+                                        Ok(CommandType::VerifyEc) => {
+                                            let chunk_server_clone = chunk_server_heartbeat.clone();
+                                            let master = master_url.clone();
+                                            tokio::spawn(async move {
+                                                let c = command;
+                                                let record = EcRecord {
+                                                    blake3: c.blake3,
+                                                    shard_blake3: c.ec_shard_blake3,
+                                                    original_size: c.original_block_size,
+                                                };
+                                                match chunk_server_clone
+                                                    .verify_ec_encode(
+                                                        &c.block_id,
+                                                        c.ec_data_shards as usize,
+                                                        c.ec_parity_shards as usize,
+                                                        &c.ec_shard_sources,
+                                                        &record,
+                                                    )
+                                                    .await
+                                                {
+                                                    Ok(verified) => chunk_server_clone
+                                                        .queue_verify_report(
+                                                            &master,
+                                                            dfs_chunkserver::dfs::EcVerifyReport {
+                                                                command_id: c.command_id,
+                                                                ec_block_id: c.block_id,
+                                                                verified,
+                                                            },
+                                                        ),
+                                                    Err(e) => tracing::warn!(
+                                                        "VERIFY_EC of block {} not done: {}",
                                                         c.block_id,
                                                         e
                                                     ),

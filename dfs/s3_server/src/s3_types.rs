@@ -1,3 +1,4 @@
+use crate::checksum::{xml_with_checksums, ChecksumFields};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -31,13 +32,15 @@ pub struct Bucket {
     pub creation_date: String,
 }
 
-#[derive(Debug, Serialize)]
+xml_with_checksums! {
+#[derive(Debug, Default, Serialize)]
 #[serde(rename = "CopyPartResult")]
 pub struct CopyPartResult {
     #[serde(rename = "LastModified")]
     pub last_modified: String,
     #[serde(rename = "ETag")]
     pub etag: String,
+}
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -75,6 +78,10 @@ pub struct Object {
     pub storage_class: String,
     #[serde(rename = "Owner")]
     pub owner: Owner,
+    #[serde(rename = "ChecksumAlgorithm", skip_serializing_if = "Option::is_none")]
+    pub checksum_algorithm: Option<String>,
+    #[serde(rename = "ChecksumType", skip_serializing_if = "Option::is_none")]
+    pub checksum_type: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -115,16 +122,19 @@ pub struct CompleteMultipartUpload {
     pub parts: Vec<Part>,
 }
 
+xml_with_checksums! {
 /// S3 Part reference in CompleteMultipartUpload request.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct Part {
     #[serde(rename = "PartNumber")]
     pub part_number: i32,
     #[serde(rename = "ETag")]
     pub etag: String,
 }
+}
 
-#[derive(Debug, Serialize)]
+xml_with_checksums! {
+#[derive(Debug, Default, Serialize)]
 #[serde(rename = "CompleteMultipartUploadResult")]
 pub struct CompleteMultipartUploadResult {
     #[serde(rename = "Location")]
@@ -136,14 +146,17 @@ pub struct CompleteMultipartUploadResult {
     #[serde(rename = "ETag")]
     pub etag: String,
 }
+}
 
-#[derive(Debug, Serialize)]
+xml_with_checksums! {
+#[derive(Debug, Default, Serialize)]
 #[serde(rename = "CopyObjectResult")]
 pub struct CopyObjectResult {
     #[serde(rename = "LastModified")]
     pub last_modified: String,
     #[serde(rename = "ETag")]
     pub etag: String,
+}
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -239,11 +252,16 @@ pub struct ListPartsResult {
     pub max_parts: usize,
     #[serde(rename = "IsTruncated")]
     pub is_truncated: bool,
+    #[serde(rename = "ChecksumAlgorithm")]
+    pub checksum_algorithm: String,
+    #[serde(rename = "ChecksumType")]
+    pub checksum_type: String,
     #[serde(rename = "Part")]
     pub parts: Vec<PartEntry>,
 }
 
-#[derive(Debug, Serialize)]
+xml_with_checksums! {
+#[derive(Debug, Default, Serialize)]
 pub struct PartEntry {
     #[serde(rename = "PartNumber")]
     pub part_number: i32,
@@ -253,6 +271,50 @@ pub struct PartEntry {
     pub etag: String,
     #[serde(rename = "Size")]
     pub size: u64,
+}
+}
+
+/// GetObjectAttributes: the attributes asked for.
+#[derive(Debug, Serialize)]
+#[serde(rename = "GetObjectAttributesResponse")]
+pub struct GetObjectAttributesResponse {
+    #[serde(rename = "ETag", skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(rename = "Checksum", skip_serializing_if = "Option::is_none")]
+    pub checksum: Option<ChecksumFields>,
+    #[serde(rename = "ObjectParts", skip_serializing_if = "Option::is_none")]
+    pub object_parts: Option<ObjectParts>,
+    #[serde(rename = "StorageClass", skip_serializing_if = "Option::is_none")]
+    pub storage_class: Option<String>,
+    #[serde(rename = "ObjectSize", skip_serializing_if = "Option::is_none")]
+    pub object_size: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ObjectParts {
+    // The SDKs call it TotalPartsCount.
+    #[serde(rename = "PartsCount")]
+    pub total_parts_count: usize,
+    #[serde(rename = "PartNumberMarker")]
+    pub part_number_marker: i32,
+    #[serde(rename = "NextPartNumberMarker")]
+    pub next_part_number_marker: i32,
+    #[serde(rename = "MaxParts")]
+    pub max_parts: usize,
+    #[serde(rename = "IsTruncated")]
+    pub is_truncated: bool,
+    #[serde(rename = "Part")]
+    pub parts: Vec<ObjectPart>,
+}
+
+xml_with_checksums! {
+#[derive(Debug, Default, Serialize)]
+pub struct ObjectPart {
+    #[serde(rename = "PartNumber")]
+    pub part_number: i32,
+    #[serde(rename = "Size")]
+    pub size: u64,
+}
 }
 
 #[derive(Debug, Serialize)]

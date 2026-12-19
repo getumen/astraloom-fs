@@ -80,6 +80,19 @@ message HeartbeatRequest {
   // ENCODE_EC commands of the Master it heartbeats to that this ChunkServer
   // completed (every shard written) since its last heartbeat.
   repeated EcEncodeReport encoded_blocks = 9;
+  // VERIFY_EC commands of the Master it heartbeats to that this ChunkServer
+  // completed since its last heartbeat.
+  repeated EcVerifyReport verified_encodes = 10;
+}
+
+// The outcome of a VERIFY_EC command: whether every shard of ec_block_id had
+// its reported BLAKE3, the data shards decoded to the source block's BLAKE3,
+// and re-encoding that data gave every reported shard BLAKE3. Sent only when
+// the verifier read every shard: a shard it could not read gives no report.
+message EcVerifyReport {
+  string command_id = 1;
+  string ec_block_id = 2;
+  bool verified = 3;
 }
 
 message EcEncodeReport {
@@ -126,6 +139,14 @@ message ChunkServerCommand {
     // for it, or for this server's EC shard) and report it as a bad block
     // if it fails. Sent for a copy a reader reported.
     VERIFY = 6;
+    // Check the shards an ENCODE_EC wrote, before the Master records the EC
+    // block and deletes the source replicas. Sent to a server other than the
+    // encoder. Read shard i of block_id (the EC block) from
+    // ec_shard_sources[i], check it against ec_shard_blake3[i], check that
+    // the data shards decode (original_block_size bytes) to blake3, and that
+    // encoding that data gives every ec_shard_blake3. Report the outcome
+    // (EcVerifyReport).
+    VERIFY_EC = 7;
   }
   CommandType type = 1;
   string block_id = 2;
@@ -141,19 +162,21 @@ message ChunkServerCommand {
   // (a dead or corrupt replica, or the source of a move). Echoed back in the
   // ReplicaReport; empty = add a replica.
   string replaces_location = 10;
-  // Set on REPLICATE, RECONSTRUCT_EC_SHARD and ENCODE_EC; echoed in the
-  // ReplicaReport or EcEncodeReport.
+  // Set on REPLICATE, RECONSTRUCT_EC_SHARD, ENCODE_EC and VERIFY_EC; echoed
+  // in the ReplicaReport, EcEncodeReport or EcVerifyReport.
   string command_id = 11;
   // For ENCODE_EC: the id of the new EC block and the server of each shard.
   string ec_block_id = 12;
   repeated string ec_shard_targets = 13;
   // For REPLICATE, ENCODE_EC and VERIFY: the BLAKE3 the Master recorded for
   // block_id (for VERIFY of an EC shard, the shard's). The local copy is
-  // verified against it before it is sent. For RECONSTRUCT_EC_SHARD: the
-  // BLAKE3 of the EC block's data, which the decoded shards must match.
+  // verified against it before it is sent. For RECONSTRUCT_EC_SHARD and
+  // VERIFY_EC: the BLAKE3 of the EC block's data, which the decoded shards
+  // must match.
   bytes blake3 = 14;
-  // For RECONSTRUCT_EC_SHARD: the BLAKE3 the Master recorded for each shard
-  // (k+m entries). Every source shard and the reconstructed one are checked.
+  // For RECONSTRUCT_EC_SHARD and VERIFY_EC: the BLAKE3 of each shard (k+m
+  // entries), as the Master recorded it (or, for VERIFY_EC, as the encoder
+  // reported it). Every shard read is checked against it.
   repeated bytes ec_shard_blake3 = 15;
 }
 

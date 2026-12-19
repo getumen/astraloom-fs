@@ -1,7 +1,9 @@
 mod acl;
+mod attributes;
 mod audit;
 mod auth_middleware;
 mod body;
+mod checksum;
 mod cors;
 #[cfg(test)]
 mod handler_tests;

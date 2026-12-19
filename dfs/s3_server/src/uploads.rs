@@ -4,6 +4,7 @@
 //! Master lists them after a linearizable read, so a listing shows every
 //! part whose upload returned and no aborted or completed upload.
 
+use crate::checksum::{Algorithm, ChecksumFields, ChecksumType, Stored, PART_ATTR};
 use crate::objects::{self, failure, object_path, plain_size, upload_prefix, upload_record};
 use crate::s3_types::{ListMultipartUploadsResult, ListPartsResult, PartEntry, UploadEntry};
 use crate::state::AppState as S3AppState;
@@ -39,10 +40,30 @@ fn xml<T: serde::Serialize>(result: &T) -> Response {
     }
 }
 
+/// The checksum an upload gives its object (its record's, or the default),
+/// from its staged writes.
+fn upload_checksum(upload_id: &str, writes: &[StagedWrite]) -> Stored {
+    let requested = writes
+        .iter()
+        .find(|w| w.writer_id == upload_record(upload_id))
+        .and_then(|w| w.metadata.as_ref())
+        .and_then(|m| Stored::of(&m.attributes));
+    requested.unwrap_or(Stored {
+        algorithm: Algorithm::Crc64nvme,
+        kind: ChecksumType::FullObject,
+        value: None,
+    })
+}
+
 /// The current part of each number among the staged writes of an upload:
 /// the one sealed last (by seal time, then writer id), as CompleteMultipart
-/// Upload with that part's ETag would pick it. Sorted by number.
-pub(crate) fn current_parts(upload_id: &str, writes: &[StagedWrite]) -> Vec<PartEntry> {
+/// Upload with that part's ETag would pick it, with its checksum of
+/// `algorithm`. Sorted by number.
+pub(crate) fn current_parts(
+    upload_id: &str,
+    writes: &[StagedWrite],
+    algorithm: Algorithm,
+) -> Vec<PartEntry> {
     let prefix = upload_prefix(upload_id);
     let mut latest: BTreeMap<i32, (u64, &str, &StagedWrite)> = BTreeMap::new();
     for w in writes {
@@ -70,12 +91,23 @@ pub(crate) fn current_parts(upload_id: &str, writes: &[StagedWrite]) -> Vec<Part
         .into_iter()
         .map(|(number, (_, _, w))| {
             let meta = w.metadata.as_ref().expect("filtered above");
+            let mut checksum = ChecksumFields::default();
+            let stored: BTreeMap<String, String> = meta
+                .attributes
+                .get(PART_ATTR)
+                .and_then(|v| serde_json::from_str(v).ok())
+                .unwrap_or_default();
+            if let Some(v) = stored.get(algorithm.name()) {
+                checksum.set(algorithm, v.clone());
+            }
             PartEntry {
                 part_number: number,
                 last_modified: iso8601(meta.created_at_ms),
                 etag: format!("\"{}\"", meta.etag_md5),
                 size: plain_size(meta),
+                ..Default::default()
             }
+            .with_checksums(checksum)
         })
         .collect()
 }
@@ -114,7 +146,8 @@ pub async fn list_parts(
     }
     let marker = part_number_marker.unwrap_or(0);
     let max = max_parts.unwrap_or(DEFAULT_MAX).min(DEFAULT_MAX);
-    let mut parts: Vec<PartEntry> = current_parts(upload_id, &writes)
+    let checksum = upload_checksum(upload_id, &writes);
+    let mut parts: Vec<PartEntry> = current_parts(upload_id, &writes, checksum.algorithm)
         .into_iter()
         .filter(|p| p.part_number > marker)
         .collect();
@@ -129,6 +162,8 @@ pub async fn list_parts(
         next_part_number_marker: parts.last().map_or(marker, |p| p.part_number),
         max_parts: max,
         is_truncated,
+        checksum_algorithm: checksum.algorithm.name().into(),
+        checksum_type: checksum.kind.name().into(),
         parts,
     })
 }
@@ -312,7 +347,7 @@ mod tests {
             write("mpu:u:00003:x", "/b/k", false, 4, "unsealed"),
             write("mpu:other:00001:y", "/b/k", true, 4, "other upload"),
         ];
-        let parts = current_parts("u", &writes);
+        let parts = current_parts("u", &writes, Algorithm::Crc32);
         let got: Vec<(i32, &str)> = parts
             .iter()
             .map(|p| (p.part_number, p.etag.as_str()))

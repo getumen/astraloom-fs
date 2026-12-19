@@ -49,11 +49,43 @@ fn test_serialize_copy_object_result() {
     let result = CopyObjectResult {
         last_modified: "2025-01-01T00:00:00Z".into(),
         etag: "\"abc\"".into(),
-    };
+        ..Default::default()
+    }
+    .with_checksums(
+        crate::checksum::Stored {
+            algorithm: crate::checksum::Algorithm::Crc32c,
+            kind: crate::checksum::ChecksumType::FullObject,
+            value: Some("crUfeA==".into()),
+        }
+        .fields(),
+    );
 
     let xml = to_string(&result).expect("Should serialize");
     println!("Serialized XML: {}", xml);
     assert!(xml.contains("<CopyObjectResult>"));
     assert!(xml.contains("<LastModified>2025-01-01T00:00:00Z</LastModified>"));
     assert!(xml.contains("<ETag>\"abc\"</ETag>"));
+    assert!(
+        xml.contains(
+            "<ChecksumCRC32C>crUfeA==</ChecksumCRC32C><ChecksumType>FULL_OBJECT</ChecksumType>"
+        ),
+        "{xml}"
+    );
+    assert!(!xml.contains("ChecksumSHA1"), "{xml}");
+}
+
+#[test]
+fn test_complete_request_parts_carry_their_checksums() {
+    let body = r#"<CompleteMultipartUpload xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+        <Part><ETag>"e1"</ETag><ChecksumCRC32>i9aeUg==</ChecksumCRC32><PartNumber>1</PartNumber></Part>
+        <Part><PartNumber>2</PartNumber><ETag>"e2"</ETag></Part>
+    </CompleteMultipartUpload>"#;
+    let req: CompleteMultipartUpload = quick_xml::de::from_str(body).unwrap();
+    assert_eq!(req.parts.len(), 2);
+    assert_eq!(req.parts[0].part_number, 1);
+    assert_eq!(
+        req.parts[0].checksums().given(),
+        [(crate::checksum::Algorithm::Crc32, "i9aeUg==".to_string())]
+    );
+    assert!(req.parts[1].checksums().given().is_empty());
 }

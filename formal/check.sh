@@ -139,7 +139,7 @@ done
 
 java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/ec-convert" \
     -config "$root/formal/tla/EcConvert.cfg" "$root/formal/tla/EcConvert.tla"
-for variant in Unguarded:Current EarlyReport:Readable KeepTracked:Readable; do
+for variant in Unguarded:Current KeepTracked:Readable NoVerify:Intact; do
     mode=${variant%%:*}
     invariant=${variant#*:}
     set +e
@@ -246,6 +246,26 @@ for variant in Raft-NoPersistVote:ElectionSafety Raft-NoLogCheck:LeaderCompleten
     cat "$tmp/$cfg.log"
     if [[ $status -ne 12 ]] || ! grep -Fq "Invariant $invariant is violated" "$tmp/$cfg.log"; then
         echo "Expected the Raft variant $cfg to violate $invariant (TLC exit 12)." >&2
+        exit 1
+    fi
+done
+
+# Raft liveness: temporal properties under fairness. TLC exits 13 when one
+# is violated; each variant checks the one property it must violate.
+for cfg in RaftLiveness RaftLiveness-Snapshot RaftLiveness-Unreachable RaftLiveness-Unheard; do
+    java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -workers auto -metadir "$tmp/$cfg" \
+        -config "$root/formal/tla/$cfg.cfg" "$root/formal/tla/RaftLiveness.tla"
+done
+for cfg in RaftLiveness-IgnoreHint RaftLiveness-MatchAtSnapshot RaftLiveness-WrongAddress \
+    RaftLiveness-NoCheckQuorum; do
+    set +e
+    java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -workers auto -metadir "$tmp/$cfg" \
+        -config "$root/formal/tla/$cfg.cfg" "$root/formal/tla/RaftLiveness.tla" > "$tmp/$cfg.log" 2>&1
+    status=$?
+    set -e
+    cat "$tmp/$cfg.log"
+    if [[ $status -ne 13 ]] || ! grep -Fq 'Temporal properties were violated' "$tmp/$cfg.log"; then
+        echo "Expected the Raft liveness variant $cfg to violate its property (TLC exit 13)." >&2
         exit 1
     fi
 done

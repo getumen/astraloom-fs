@@ -69,6 +69,8 @@ pub enum AuthError {
     ChunkSignatureDoesNotMatch,
     #[error("The aws-chunked body is malformed or incomplete")]
     MalformedChunkedBody,
+    #[error("The trailers of the aws-chunked body are malformed")]
+    MalformedTrailer,
     #[error("Unsupported x-amz-content-sha256: {0}")]
     UnsupportedPayload(String),
 }
@@ -125,6 +127,10 @@ impl AuthError {
             AuthError::MalformedChunkedBody => (
                 "IncompleteBody".to_string(),
                 "The aws-chunked request body is malformed or incomplete.".to_string(),
+            ),
+            AuthError::MalformedTrailer => (
+                "MalformedTrailerError".to_string(),
+                "The request contained trailing data that was not well-formed or did not conform to our published schema.".to_string(),
             ),
             AuthError::UnsupportedPayload(_) => (
                 "NotImplemented".to_string(),

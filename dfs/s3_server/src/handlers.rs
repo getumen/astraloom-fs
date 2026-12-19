@@ -37,6 +37,7 @@ pub struct S3Query {
     pub policy: Option<String>,
     pub cors: Option<String>,
     pub acl: Option<String>,
+    pub attributes: Option<String>,
     #[serde(rename = "max-parts")]
     pub max_parts: Option<usize>,
     #[serde(rename = "part-number-marker")]
@@ -242,11 +243,16 @@ pub async fn handle_request(
             if let Err(r) = crate::acl::check_headers(&headers, &format!("/{}", path)) {
                 return r;
             }
-            let body = crate::body::stream(body);
+            let (body, trailers) = crate::body::with_trailers(body);
             return match upload {
-                Upload::Object => objects::put_object(state, bucket, key, body, headers).await,
+                Upload::Object => {
+                    objects::put_object(state, bucket, key, body, trailers, headers).await
+                }
                 Upload::Part(upload_id, part) => {
-                    objects::upload_part(state, bucket, key, &upload_id, part, body, headers).await
+                    objects::upload_part(
+                        state, bucket, key, &upload_id, part, body, trailers, headers,
+                    )
+                    .await
                 }
             };
         }
@@ -364,6 +370,10 @@ pub async fn handle_request(
             }
             if params.uploads.is_some() && method == Method::POST {
                 return objects::initiate_multipart_upload(state, bucket, key, headers).await;
+            }
+            if params.attributes.is_some() && method == Method::GET {
+                return crate::attributes::get_object_attributes(state, bucket, key, &headers)
+                    .await;
             }
             if params.tagging.is_some() {
                 return match method {
@@ -741,6 +751,10 @@ async fn list_objects(state: S3AppState, bucket: &str, params: S3Query, v2: bool
                 id: "dfs".into(),
                 display_name: "dfs".into(),
             },
+            checksum_algorithm: crate::checksum::Stored::of(&info.attributes)
+                .map(|c| c.algorithm.name().to_string()),
+            checksum_type: crate::checksum::Stored::of(&info.attributes)
+                .map(|c| c.kind.name().to_string()),
         })
         .collect();
     let common_prefixes: Vec<CommonPrefix> = page

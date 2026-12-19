@@ -569,15 +569,27 @@ pub struct CopyTracker {
     pub write_seen: HashMap<String, u64>,
 }
 
-/// An ENCODE_EC command awaiting its report: converting `block_id` of
-/// version `generation` of `path` into the EC block `ec_block`.
+/// An ENCODE_EC command awaiting its report, then the report of its
+/// VERIFY_EC: converting `block_id` of version `generation` of `path` into
+/// the EC block `ec_block`, encoded by `encoder`.
 #[derive(Debug, Clone)]
 pub struct PendingEncode {
     pub path: String,
     pub generation: u64,
     pub block_id: String,
     pub ec_block: BlockInfo,
+    pub encoder: String,
+    /// Set when the encode is reported: the VERIFY_EC sent to a server other
+    /// than the encoder.
+    pub verify: Option<PendingVerify>,
     pub scheduled_at_ms: u64,
+}
+
+/// The VERIFY_EC of an encode: its command id and the server it was sent to.
+#[derive(Debug, Clone)]
+pub struct PendingVerify {
+    pub command_id: String,
+    pub verifier: String,
 }
 
 /// A block copy (REPLICATE or RECONSTRUCT_EC_SHARD) awaiting its report.
@@ -1487,6 +1499,8 @@ impl MasterState {
                 generation: file.generation,
                 block_id: block_id.to_string(),
                 ec_block,
+                encoder: source.clone(),
+                verify: None,
                 scheduled_at_ms: now_ms(),
             },
         );
@@ -1494,17 +1508,25 @@ impl MasterState {
         Ok(())
     }
 
-    /// Accepts an encode report if it matches a pending encode, which it
-    /// consumes, and gives the EC block its shards' BLAKE3 from the report.
-    /// Unknown, repeated or expired reports, and reports without the BLAKE3
-    /// of every shard, are rejected.
-    pub fn take_pending_encode(
+    /// Takes the report of an encode's shards from its encoder: if it
+    /// matches a pending encode not reported yet, gives the EC block its
+    /// shards' BLAKE3 from the report and sends a VERIFY_EC of the shards to
+    /// a live server other than the encoder (a shard holder if one is live).
+    /// The encode stays pending until the verifier reports
+    /// (`take_verified_encode`): the encoder is the party being checked, so
+    /// nothing it reports is trusted to delete the source replicas. Unknown,
+    /// repeated or expired reports, reports from another server, and reports
+    /// without the BLAKE3 of every shard, are refused.
+    pub fn encode_reported(
         &mut self,
         report: &crate::dfs::EcEncodeReport,
-    ) -> Option<PendingEncode> {
-        match self.copy_tracker.encodes.get(&report.command_id) {
+        reporter: &str,
+    ) -> Result<(), String> {
+        let encode = match self.copy_tracker.encodes.get(&report.command_id) {
             Some(e)
-                if e.block_id == report.block_id
+                if e.verify.is_none()
+                    && e.encoder == reporter
+                    && e.block_id == report.block_id
                     && e.ec_block.block_id == report.ec_block_id
                     && report.shard_blake3.len()
                         == (e.ec_block.ec_data_shards + e.ec_block.ec_parity_shards) as usize
@@ -1513,12 +1535,99 @@ impl MasterState {
                         .iter()
                         .all(|h| h.len() == dfs_common::integrity::HASH_LEN) =>
             {
-                let mut encode = self.copy_tracker.encodes.remove(&report.command_id)?;
-                encode.ec_block.shard_blake3 = report.shard_blake3.clone();
-                Some(encode)
+                e
             }
-            _ => None,
+            _ => return Err("not a pending encode of this server".to_string()),
+        };
+        let mut others: Vec<&String> = self
+            .chunk_servers
+            .keys()
+            .filter(|s| **s != encode.encoder)
+            .collect();
+        others.sort();
+        let verifier = encode
+            .ec_block
+            .locations
+            .iter()
+            .find(|l| **l != encode.encoder && self.chunk_servers.contains_key(*l))
+            .or(others.first().copied())
+            .cloned();
+        let Some(verifier) = verifier else {
+            // No other server can check the shards: discard them.
+            let encode = self
+                .copy_tracker
+                .encodes
+                .remove(&report.command_id)
+                .expect("the pending encode");
+            self.ec_converted(&encode, false, &[]);
+            return Err("no live server other than the encoder to verify the shards".into());
+        };
+        let encode = self
+            .copy_tracker
+            .encodes
+            .get_mut(&report.command_id)
+            .expect("the pending encode");
+        encode.ec_block.shard_blake3 = report.shard_blake3.clone();
+        let cmd = ChunkServerCommand {
+            r#type: 7, // VERIFY_EC
+            block_id: encode.ec_block.block_id.clone(),
+            blake3: encode.ec_block.blake3.clone(),
+            ec_data_shards: encode.ec_block.ec_data_shards,
+            ec_parity_shards: encode.ec_block.ec_parity_shards,
+            ec_shard_sources: encode.ec_block.locations.clone(),
+            ec_shard_blake3: report.shard_blake3.clone(),
+            original_block_size: encode.ec_block.original_size,
+            command_id: Uuid::new_v4().to_string(),
+            ..Default::default()
+        };
+        encode.verify = Some(PendingVerify {
+            command_id: cmd.command_id.clone(),
+            verifier: verifier.clone(),
+        });
+        self.pending_commands.entry(verifier).or_default().push(cmd);
+        Ok(())
+    }
+
+    /// Takes the report of an encode's VERIFY_EC from its verifier, and
+    /// consumes the encode. Returns it, to be recorded (ConvertBlockToEc),
+    /// only if the shards were verified; otherwise logs an error, deletes
+    /// the shards and keeps the replicated block, which the EC scanner
+    /// encodes again later, and returns None. Unknown, repeated or expired
+    /// reports, and reports from another server, are refused.
+    pub fn take_verified_encode(
+        &mut self,
+        report: &crate::dfs::EcVerifyReport,
+        reporter: &str,
+    ) -> Result<Option<PendingEncode>, String> {
+        let command_id =
+            self.copy_tracker
+                .encodes
+                .iter()
+                .find(|(_, e)| {
+                    e.verify.as_ref().is_some_and(|v| {
+                        v.command_id == report.command_id && v.verifier == reporter
+                    }) && e.ec_block.block_id == report.ec_block_id
+                })
+                .map(|(id, _)| id.clone())
+                .ok_or_else(|| "not a pending verification of this server".to_string())?;
+        let encode = self
+            .copy_tracker
+            .encodes
+            .remove(&command_id)
+            .expect("the pending encode");
+        if report.verified {
+            return Ok(Some(encode));
         }
+        tracing::error!(
+            "{} found that the shards of EC block {} do not decode to block {} of {} (encoded by {}): the shards are deleted and the replicas kept",
+            reporter,
+            encode.ec_block.block_id,
+            encode.block_id,
+            encode.path,
+            encode.encoder
+        );
+        self.ec_converted(&encode, false, &[]);
+        Ok(None)
     }
 
     /// The ConvertBlockToEc of `encode` was committed, and `converted` says
@@ -3699,31 +3808,57 @@ impl MyMaster {
         }
     }
 
-    /// Commits the EC blocks whose shards `reporter` wrote (ENCODE_EC), each
-    /// if the version it encoded is still there, and deletes the copies
+    /// Sends the encodes `reporter` reports (ENCODE_EC) to be verified.
+    fn record_ec_encodes(&self, reporter: &str, reports: Vec<crate::dfs::EcEncodeReport>) {
+        let mut state_lock = self.state.lock().expect("Mutex poisoned");
+        let AppState::Master(ref mut state) = *state_lock else {
+            return;
+        };
+        for report in reports {
+            if let Err(e) = state.encode_reported(&report, reporter) {
+                tracing::warn!(
+                    "Ignoring encode report from {} of block {} (command {:?}): {}",
+                    reporter,
+                    report.block_id,
+                    report.command_id,
+                    e
+                );
+            }
+        }
+    }
+
+    /// Commits the EC blocks whose shards `reporter` verified (VERIFY_EC),
+    /// each if the version it encoded is still there, and deletes the copies
     /// nothing lists any more.
-    async fn record_ec_encodes(&self, reporter: &str, reports: Vec<crate::dfs::EcEncodeReport>) {
+    async fn record_ec_verifies(&self, reporter: &str, reports: Vec<crate::dfs::EcVerifyReport>) {
         for report in reports {
             let accepted = {
                 let mut state_lock = self.state.lock().expect("Mutex poisoned");
                 match *state_lock {
                     AppState::Master(ref mut state) => {
-                        state.take_pending_encode(&report).map(|e| {
-                            let old = state.block_locations(&e.path, &e.block_id);
-                            (e, old)
+                        state.take_verified_encode(&report, reporter).map(|e| {
+                            e.map(|e| {
+                                let old = state.block_locations(&e.path, &e.block_id);
+                                (e, old)
+                            })
                         })
                     }
-                    _ => None,
+                    _ => Ok(None),
                 }
             };
-            let Some((encode, old_locations)) = accepted else {
-                tracing::warn!(
-                    "Ignoring encode report from {} of block {}: not a pending encode (command {:?})",
-                    reporter,
-                    report.block_id,
-                    report.command_id
-                );
-                continue;
+            let (encode, old_locations) = match accepted {
+                Ok(Some(accepted)) => accepted,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(
+                        "Ignoring verify report from {} of EC block {} (command {:?}): {}",
+                        reporter,
+                        report.ec_block_id,
+                        report.command_id,
+                        e
+                    );
+                    continue;
+                }
             };
             let op_id = Uuid::new_v4().to_string();
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -4331,6 +4466,7 @@ impl MasterService for MyMaster {
             let reports = std::mem::take(&mut req.new_replicas);
             let deleted_blocks = std::mem::take(&mut req.deleted_blocks);
             let encodes = std::mem::take(&mut req.encoded_blocks);
+            let verifies = std::mem::take(&mut req.verified_encodes);
             let reporter = req.chunk_server_address.clone();
             let response = self.handle_heartbeat(req)?;
             if !reports.is_empty() || !deleted_blocks.is_empty() {
@@ -4338,7 +4474,10 @@ impl MasterService for MyMaster {
                     .await;
             }
             if !encodes.is_empty() {
-                self.record_ec_encodes(&reporter, encodes).await;
+                self.record_ec_encodes(&reporter, encodes);
+            }
+            if !verifies.is_empty() {
+                self.record_ec_verifies(&reporter, verifies).await;
             }
             Ok(response)
         }
@@ -7387,10 +7526,13 @@ mod tests {
         assert_eq!(pending.ec_block.locations, cmd.ec_shard_targets);
     }
 
-    #[tokio::test]
-    async fn test_ec_encode_report_converts_the_block_and_deletes_the_replicas() {
-        let (master, _dir) = make_test_master().await;
-        let path = "/cold";
+    /// A Master with nine ChunkServers (cs0..cs8) and the replicated block
+    /// "b" of `path` on cs0 and cs1, scheduled to be encoded to EC(6,3) by
+    /// cs0. Returns the encoder's report.
+    async fn scheduled_encode(
+        path: &str,
+    ) -> (MyMaster, Arc<Mutex<AppState>>, crate::dfs::EcEncodeReport) {
+        let (master, dir) = make_test_master().await;
         let report = {
             let mut state = master.state.lock().unwrap();
             let AppState::Master(ref mut ms) = *state else {
@@ -7421,7 +7563,7 @@ mod tests {
                 },
             );
             ms.schedule_ec_encode(path, "b", 6, 3).unwrap();
-            let cmd = ms.pending_commands["cs0"][0].clone();
+            let cmd = ms.pending_commands.remove("cs0").unwrap().remove(0);
             crate::dfs::EcEncodeReport {
                 shard_blake3: vec![vec![1; 32]; cmd.ec_shard_targets.len()],
                 command_id: cmd.command_id,
@@ -7429,7 +7571,64 @@ mod tests {
                 ec_block_id: cmd.ec_block_id,
             }
         };
-        master.record_ec_encodes("cs0", vec![report.clone()]).await;
+        (master, dir, report)
+    }
+
+    /// The encoder reports its shards: the block is not converted, and a
+    /// server other than the encoder is told to verify them. Returns that
+    /// server's report, saying `verified`.
+    async fn verify_assigned(
+        master: &MyMaster,
+        path: &str,
+        report: &crate::dfs::EcEncodeReport,
+        verified: bool,
+    ) -> (String, crate::dfs::EcVerifyReport) {
+        master.record_ec_encodes("cs0", vec![report.clone()]);
+        let mut state = master.state.lock().unwrap();
+        let AppState::Master(ref mut ms) = *state else {
+            panic!("Expected Master state");
+        };
+        assert_eq!(
+            ms.files[path].blocks[0].block_id, "b",
+            "the encoder's own report converts nothing"
+        );
+        assert!(!ms.pending_commands.contains_key("cs0"));
+        let [cmd] = &ms.pending_commands["cs1"][..] else {
+            panic!("one command for cs1: {:?}", ms.pending_commands);
+        };
+        assert_eq!(cmd.r#type, 7); // VERIFY_EC
+        assert_eq!(cmd.block_id, report.ec_block_id);
+        assert_eq!(cmd.blake3, vec![5; 32], "the source block's hash");
+        assert_eq!(cmd.ec_shard_blake3, report.shard_blake3);
+        assert_eq!(cmd.ec_shard_sources.len(), 9);
+        assert_eq!((cmd.ec_data_shards, cmd.ec_parity_shards), (6, 3));
+        assert_eq!(cmd.original_block_size, 10);
+        let verify = crate::dfs::EcVerifyReport {
+            command_id: cmd.command_id.clone(),
+            ec_block_id: cmd.block_id.clone(),
+            verified,
+        };
+        ms.pending_commands.clear();
+        ("cs1".to_string(), verify)
+    }
+
+    #[tokio::test]
+    async fn test_ec_encode_verified_converts_the_block_and_deletes_the_replicas() {
+        let path = "/cold";
+        let (master, _dir, report) = scheduled_encode(path).await;
+        let (verifier, verify) = verify_assigned(&master, path, &report, true).await;
+        // Only the assigned verifier's report counts, the encoder's is
+        // ignored.
+        master.record_ec_verifies("cs0", vec![verify.clone()]).await;
+        {
+            let state = master.state.lock().unwrap();
+            let AppState::Master(ref ms) = *state else {
+                panic!("Expected Master state");
+            };
+            assert_eq!(ms.files[path].blocks[0].block_id, "b");
+            assert!(ms.pending_commands.is_empty());
+        }
+        master.record_ec_verifies(&verifier, vec![verify]).await;
         let state = master.state.lock().unwrap();
         let AppState::Master(ref ms) = *state else {
             panic!("Expected Master state");
@@ -7455,6 +7654,40 @@ mod tests {
             );
         }
         assert!(ms.copy_tracker.encodes.is_empty());
+    }
+
+    /// The encoder wrote shards that do not decode to the block: the
+    /// verifier says so, the replicas stay and the shards are deleted.
+    #[tokio::test]
+    async fn test_ec_encode_of_wrong_shards_keeps_the_replicas() {
+        let path = "/cold";
+        let (master, _dir, report) = scheduled_encode(path).await;
+        let (verifier, verify) = verify_assigned(&master, path, &report, false).await;
+        master.record_ec_verifies(&verifier, vec![verify]).await;
+        let state = master.state.lock().unwrap();
+        let AppState::Master(ref ms) = *state else {
+            panic!("Expected Master state");
+        };
+        let block = &ms.files[path].blocks[0];
+        assert_eq!(block.block_id, "b", "the block stays replicated");
+        assert_eq!(block.ec_data_shards, 0);
+        assert_eq!(block.locations, vec!["cs0", "cs1"]);
+        let cmds: Vec<_> = ms.pending_commands.values().flatten().collect();
+        assert!(
+            !cmds.iter().any(|c| c.block_id == "b"),
+            "a replica is deleted: {:?}",
+            cmds
+        );
+        for i in 0..9 {
+            assert!(
+                ms.pending_commands[&format!("cs{}", i)]
+                    .iter()
+                    .any(|c| c.r#type == 2 && c.block_id == report.ec_block_id),
+                "the shard on cs{} is kept",
+                i
+            );
+        }
+        assert!(ms.copy_tracker.encodes.is_empty(), "the encode is over");
     }
 
     #[test]

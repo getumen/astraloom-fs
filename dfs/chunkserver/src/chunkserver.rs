@@ -42,6 +42,9 @@ pub struct MyChunkServer {
     /// ENCODE_EC reports awaiting the next heartbeat, by Master address.
     pub pending_encode_reports:
         Arc<Mutex<std::collections::HashMap<String, Vec<crate::dfs::EcEncodeReport>>>>,
+    /// VERIFY_EC reports awaiting the next heartbeat, by Master address.
+    pub pending_verify_reports:
+        Arc<Mutex<std::collections::HashMap<String, Vec<crate::dfs::EcVerifyReport>>>>,
     pub pending_replica_reports:
         Arc<Mutex<std::collections::HashMap<String, Vec<crate::dfs::ReplicaReport>>>>,
     /// Blocks deleted for each Master's DELETE commands, to confirm in the
@@ -125,6 +128,7 @@ impl MyChunkServer {
             pending_deleted_blocks: Arc::new(Mutex::new(std::collections::HashMap::new())),
             block_locks: Arc::new((0..BLOCK_LOCKS).map(|_| Default::default()).collect()),
             pending_encode_reports: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            pending_verify_reports: Arc::new(Mutex::new(std::collections::HashMap::new())),
             fences: Arc::new(fences),
             term_wanted: Arc::new(tokio::sync::Notify::new()),
             term_wait: TERM_WAIT,
@@ -234,6 +238,25 @@ impl MyChunkServer {
     /// Takes the ENCODE_EC reports queued for `master`.
     pub fn take_encode_reports(&self, master: &str) -> Vec<crate::dfs::EcEncodeReport> {
         self.pending_encode_reports
+            .lock()
+            .expect("Mutex poisoned")
+            .remove(master)
+            .unwrap_or_default()
+    }
+
+    /// Queues the outcome of a VERIFY_EC for the next heartbeat to `master`.
+    pub fn queue_verify_report(&self, master: &str, report: crate::dfs::EcVerifyReport) {
+        self.pending_verify_reports
+            .lock()
+            .expect("Mutex poisoned")
+            .entry(master.to_string())
+            .or_default()
+            .push(report);
+    }
+
+    /// Takes the VERIFY_EC reports queued for `master`.
+    pub fn take_verify_reports(&self, master: &str) -> Vec<crate::dfs::EcVerifyReport> {
+        self.pending_verify_reports
             .lock()
             .expect("Mutex poisoned")
             .remove(master)
@@ -1089,6 +1112,132 @@ impl MyChunkServer {
         Ok(shard_hashes)
     }
 
+    /// Reads shard i of `block_id` from `sources[i]`, for every i but `skip`
+    /// and the unavailable (empty) sources, concurrently.
+    async fn fetch_shards(
+        &self,
+        block_id: &str,
+        sources: &[String],
+        skip: Option<usize>,
+    ) -> Vec<(usize, anyhow::Result<Vec<u8>>)> {
+        let fetches = sources
+            .iter()
+            .enumerate()
+            .filter(|(i, addr)| !addr.is_empty() && Some(*i) != skip)
+            .map(|(i, addr)| async move {
+                let result = async {
+                    let channel = self
+                        .tls
+                        .connect(addr, Role::ChunkServer)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("Connect failed to {}: {}", addr, e))?;
+                    let mut client =
+                        crate::dfs::chunk_server_service_client::ChunkServerServiceClient::new(
+                            channel,
+                        )
+                        .max_decoding_message_size(MAX_GRPC_MESSAGE_SIZE);
+                    let resp = client
+                        .read_block(crate::dfs::ReadBlockRequest {
+                            block_id: block_id.to_string(),
+                            offset: 0,
+                            length: 0, // read entire block
+                        })
+                        .await
+                        .map_err(|e| anyhow::anyhow!("ReadBlock failed from {}: {}", addr, e))?;
+                    Ok(resp.into_inner().data)
+                }
+                .await;
+                (i, result)
+            });
+        futures_util::future::join_all(fetches).await
+    }
+
+    /// Checks the shards an ENCODE_EC wrote, for the Master, before it
+    /// records the EC block and deletes the source replicas (VERIFY_EC).
+    /// Reads shard i of `block_id` from `sources[i]` and returns whether
+    /// every shard has its BLAKE3 in `record.shard_blake3` (as the encoder
+    /// reported it), the data shards decode to `record.blake3` (the source
+    /// block's, recorded by the Master before the encode), and encoding that
+    /// data gives every shard's BLAKE3, so that any k of the shards decode to
+    /// the source block. Errs, deciding nothing, if a shard cannot be read.
+    pub async fn verify_ec_encode(
+        &self,
+        block_id: &str,
+        data_shards: usize,
+        parity_shards: usize,
+        sources: &[String],
+        record: &EcRecord,
+    ) -> Result<bool, String> {
+        ids::check_block_id(block_id)?;
+        let total = data_shards + parity_shards;
+        let block_hash = integrity::parse(&record.blake3)
+            .ok_or_else(|| format!("VERIFY_EC of block {} has no BLAKE3", block_id))?;
+        let shard_hashes: Vec<Hash> = record
+            .shard_blake3
+            .iter()
+            .filter_map(|h| integrity::parse(h))
+            .collect();
+        if data_shards == 0
+            || parity_shards == 0
+            || sources.len() != total
+            || sources.iter().any(|s| s.is_empty())
+            || shard_hashes.len() != total
+        {
+            return Err(format!(
+                "VERIFY_EC of block {} needs the server and BLAKE3 of all {} shards",
+                block_id, total
+            ));
+        }
+        let mut shards = Vec::with_capacity(total);
+        for (i, result) in self.fetch_shards(block_id, sources, None).await {
+            let shard = result.map_err(|e| format!("shard {}: {}", i, e))?;
+            if integrity::hash(&shard) != shard_hashes[i] {
+                tracing::error!(
+                    "VERIFY_EC of block {}: shard {} on {} does not have its reported BLAKE3",
+                    block_id,
+                    i,
+                    sources[i]
+                );
+                return Ok(false);
+            }
+            shards.push(shard);
+        }
+        let size = record.original_size as usize;
+        let shard_len = shards[0].len();
+        if size == 0
+            || shards.iter().any(|s| s.len() != shard_len)
+            || dfs_common::erasure::shard_len(size, data_shards) != shard_len
+        {
+            tracing::error!("VERIFY_EC of block {}: shards of the wrong size", block_id);
+            return Ok(false);
+        }
+        let mut data = shards[..data_shards].concat();
+        data.truncate(size);
+        let actual = integrity::hash(&data);
+        if actual != block_hash {
+            tracing::error!(
+                "VERIFY_EC of block {}: the shards do not decode to the source block: {}",
+                block_id,
+                hash_mismatch(&block_hash, &actual)
+            );
+            return Ok(false);
+        }
+        let encoded = dfs_common::erasure::encode(&data, data_shards, parity_shards)
+            .map_err(|e| e.to_string())?;
+        if encoded
+            .iter()
+            .zip(&shard_hashes)
+            .any(|(s, h)| integrity::hash(s) != *h)
+        {
+            tracing::error!(
+                "VERIFY_EC of block {}: the parity shards are not the source block's",
+                block_id
+            );
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     /// Reconstruct an EC shard using Reed-Solomon from available peer shards.
     /// Called when Master issues a RECONSTRUCT_EC_SHARD command. Only source
     /// shards with the BLAKE3 the Master recorded (`shard_hashes`, one per
@@ -1128,48 +1277,12 @@ impl MyChunkServer {
             ));
         }
 
-        // 1. Fetch available shards concurrently
-        type ShardFuture = std::pin::Pin<
-            Box<dyn std::future::Future<Output = (usize, anyhow::Result<Vec<u8>>)> + Send>,
-        >;
-        let mut fetch_futures: Vec<ShardFuture> = Vec::new();
-
-        for (i, src_addr) in sources.iter().enumerate() {
-            // Skip the shard we're reconstructing — RS::reconstruct needs opt_shards[shard_index] = None
-            // to know which shard to fill in. Also skip unavailable sources (empty addr).
-            if src_addr.is_empty() || i == shard_index {
-                continue;
-            }
-            let block_id_c = block_id.clone();
-            let addr = src_addr.clone();
-            let tls = self.tls.clone();
-
-            fetch_futures.push(Box::pin(async move {
-                let channel = match tls.connect(&addr, Role::ChunkServer).await {
-                    Ok(c) => c,
-                    Err(e) => {
-                        return (i, Err(anyhow::anyhow!("Connect failed to {}: {}", addr, e)))
-                    }
-                };
-                let mut client =
-                    crate::dfs::chunk_server_service_client::ChunkServerServiceClient::new(channel)
-                        .max_decoding_message_size(MAX_GRPC_MESSAGE_SIZE);
-                let req = tonic::Request::new(crate::dfs::ReadBlockRequest {
-                    block_id: block_id_c.clone(),
-                    offset: 0,
-                    length: 0, // read entire block
-                });
-                match client.read_block(req).await {
-                    Ok(resp) => (i, Ok(resp.into_inner().data)),
-                    Err(e) => (
-                        i,
-                        Err(anyhow::anyhow!("ReadBlock failed from {}: {}", addr, e)),
-                    ),
-                }
-            }));
-        }
-
-        let results = futures_util::future::join_all(fetch_futures).await;
+        // 1. Fetch the other available shards concurrently. Skip the shard
+        // being reconstructed: RS::reconstruct needs opt_shards[shard_index]
+        // = None to know which shard to fill in.
+        let results = self
+            .fetch_shards(&block_id, &sources, Some(shard_index))
+            .await;
 
         // 2. Populate opt_shards
         let mut opt_shards: Vec<Option<Vec<u8>>> = vec![None; total];
@@ -3286,6 +3399,99 @@ mod tests {
             .path()
             .join("00000000-0000-4000-8000-000000000001")
             .exists());
+    }
+
+    /// VERIFY_EC passes only shards that decode to the source block's
+    /// BLAKE3 and are its RS encoding, whatever shard hashes the encoder
+    /// reported for them.
+    #[tokio::test]
+    async fn verify_ec_encode_passes_only_the_encoding_of_the_source_block() {
+        let pki = dfs_common::security::test_certs::TestPki::new();
+        let mut servers = Vec::new();
+        let mut addrs = Vec::new();
+        let mut dirs = Vec::new();
+        for _ in 0..3 {
+            let dir = tempdir().unwrap();
+            let server = MyChunkServer::new(
+                dir.path().to_path_buf(),
+                None,
+                vec![],
+                pki.tls(&[Role::ChunkServer]),
+            );
+            addrs.push(serve_on_tls(server.clone(), pki.tls(&[Role::ChunkServer])).await);
+            servers.push(server);
+            dirs.push(dir);
+        }
+        let verifier = &servers[0];
+        let data: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        let record = |shards: &[Vec<u8>]| EcRecord {
+            blake3: blake(&data),
+            shard_blake3: shards.iter().map(|s| blake(s)).collect(),
+            original_size: data.len() as u64,
+        };
+        let mut n = 0;
+        // Writes `shards` as a new EC block, and verifies them against
+        // `record`.
+        let mut verify = |shards: Vec<Vec<u8>>, record: EcRecord| {
+            n += 1;
+            let id = format!("00000000-0000-4000-8000-0000000001{:02}", n);
+            let servers = servers.clone();
+            let addrs = addrs.clone();
+            let verifier = verifier.clone();
+            async move {
+                for (server, shard) in servers.iter().zip(&shards) {
+                    server
+                        .create_unfenced(&id, shard, integrity::hash(shard))
+                        .await
+                        .unwrap();
+                }
+                verifier.verify_ec_encode(&id, 2, 1, &addrs, &record).await
+            }
+        };
+
+        let good = dfs_common::erasure::encode(&data, 2, 1).unwrap();
+        assert_eq!(verify(good.clone(), record(&good)).await, Ok(true));
+
+        // A faulty encoder: shards of other data, reported with their own
+        // hashes, which the targets acknowledged.
+        let mut other = data.clone();
+        other[100] ^= 1;
+        let wrong = dfs_common::erasure::encode(&other, 2, 1).unwrap();
+        assert_eq!(verify(wrong.clone(), record(&wrong)).await, Ok(false));
+
+        // The data shards are right but the parity is not: losing a data
+        // shard would lose the block.
+        let mut bad_parity = good.clone();
+        bad_parity[2][0] ^= 1;
+        assert_eq!(
+            verify(bad_parity.clone(), record(&bad_parity)).await,
+            Ok(false)
+        );
+
+        // Junk in the padding of the last data shard.
+        let mut padded = good.clone();
+        *padded[1].last_mut().unwrap() ^= 1;
+        let mut padded_record = record(&padded);
+        padded_record.shard_blake3[2] = blake(&good[2]);
+        assert_eq!(verify(padded, padded_record).await, Ok(false));
+
+        // Right shards, reported with a wrong hash.
+        let mut misreported = record(&good);
+        misreported.shard_blake3[1] = blake(b"other");
+        assert_eq!(verify(good.clone(), misreported).await, Ok(false));
+
+        // A shard that cannot be read decides nothing.
+        let id = "00000000-0000-4000-8000-000000000199";
+        for (server, shard) in servers.iter().zip(&good).take(2) {
+            server
+                .create_unfenced(id, shard, integrity::hash(shard))
+                .await
+                .unwrap();
+        }
+        assert!(verifier
+            .verify_ec_encode(id, 2, 1, &addrs, &record(&good))
+            .await
+            .is_err());
     }
 
     #[tokio::test]

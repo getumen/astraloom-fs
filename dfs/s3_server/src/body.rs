@@ -3,15 +3,20 @@
 //! failed check is the stream's last item, a `BodyError` that the handler
 //! turns into the S3 error. An upload is written as its body arrives and
 //! published only after the stream ended without an error, so a body that
-//! fails a check is never published.
+//! fails a check is never published. An aws-chunked body with trailers
+//! becomes a body with HTTP trailers (`dechunked`), which `with_trailers`
+//! hands to the handler once the data has ended.
 
 use axum::body::{Body, Bytes};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use dfs_common::auth::chunked::{ChunkedDecoder, ChunkedError};
 use dfs_common::auth::AuthError;
 use futures_util::stream::{self, BoxStream, Stream, StreamExt};
+use http_body::Frame;
+use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
+use std::sync::{Arc, Mutex};
 
 /// A request body: its data, or why it is not the one the client signed or
 /// could not be read.
@@ -92,9 +97,45 @@ pub fn entity_too_large(resource: &str) -> Response {
 
 /// The data of a request body.
 pub fn stream(body: Body) -> BodyStream {
-    body.into_data_stream()
-        .map(|piece| piece.map_err(BodyError::from_axum))
-        .boxed()
+    with_trailers(body).0
+}
+
+/// The trailers of a body, set when its data has ended.
+#[derive(Clone, Default)]
+pub struct Trailers(Arc<Mutex<Option<HeaderMap>>>);
+
+impl Trailers {
+    /// The trailers the body ended with, once it has ended.
+    pub fn get(&self) -> Option<HeaderMap> {
+        self.0.lock().ok().and_then(|t| t.clone())
+    }
+}
+
+/// The data of a request body, and its trailers once the data has ended.
+pub fn with_trailers(body: Body) -> (BodyStream, Trailers) {
+    let trailers = Trailers::default();
+    let slot = trailers.clone();
+    let data = stream::unfold(Some(body), move |body| {
+        let slot = slot.clone();
+        async move {
+            let mut body = body?;
+            loop {
+                match body.frame().await {
+                    None => return None,
+                    Some(Err(e)) => return Some((Err(BodyError::from_axum(e)), None)),
+                    Some(Ok(frame)) => match frame.into_data() {
+                        Ok(data) => return Some((Ok(data), Some(body))),
+                        Err(frame) => {
+                            if let (Ok(t), Ok(mut slot)) = (frame.into_trailers(), slot.0.lock()) {
+                                *slot = Some(t);
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    });
+    (data.boxed(), trailers)
 }
 
 /// A body that is `data`.
@@ -140,19 +181,35 @@ fn chunked_error(e: ChunkedError) -> BodyError {
     BodyError::Auth(match e {
         ChunkedError::Malformed => AuthError::MalformedChunkedBody,
         ChunkedError::BadSignature => AuthError::ChunkSignatureDoesNotMatch,
+        ChunkedError::MalformedTrailer => AuthError::MalformedTrailer,
     })
 }
 
-/// The data of the aws-chunked body `inner`, decoded (and its chunk
-/// signatures checked) by `decoder` as it arrives. It fails as soon as a
-/// chunk is wrong or the data exceeds `decoded_length`, and at its end
-/// unless the body ended with its final chunk and had `decoded_length`
-/// bytes of data.
+/// The trailers a decoder read, as HTTP trailers.
+fn trailer_map(decoder: &ChunkedDecoder) -> Result<HeaderMap, BodyError> {
+    let mut map = HeaderMap::new();
+    for (name, value) in decoder.trailers() {
+        let name = HeaderName::from_bytes(name.as_bytes());
+        let value = HeaderValue::from_str(value);
+        let (Ok(name), Ok(value)) = (name, value) else {
+            return Err(chunked_error(ChunkedError::MalformedTrailer));
+        };
+        map.append(name, value);
+    }
+    Ok(map)
+}
+
+/// The aws-chunked body `inner` as frames: its data, decoded (and its chunk
+/// signatures checked) by `decoder` as it arrives, then the trailers the
+/// decoder read, if it reads them. It fails as soon as a chunk is wrong or
+/// the data exceeds `decoded_length`, and at its end unless the body ended
+/// with its final chunk (and trailers) and had `decoded_length` bytes of
+/// data.
 pub fn dechunked<S>(
     inner: S,
     decoder: ChunkedDecoder,
     decoded_length: Option<u64>,
-) -> impl Stream<Item = Result<Bytes, BodyError>>
+) -> impl Stream<Item = Result<Frame<Bytes>, BodyError>>
 where
     S: Stream<Item = Result<Bytes, BodyError>> + Unpin,
 {
@@ -171,7 +228,8 @@ where
                         return fail(chunked_error(ChunkedError::Malformed));
                     }
                     if !data.is_empty() {
-                        return Some((Ok(Bytes::from(data)), Some((inner, decoder, length))));
+                        let frame = Frame::data(Bytes::from(data));
+                        return Some((Ok(frame), Some((inner, decoder, length))));
                     }
                 }
                 Some(Err(e)) => return fail(e),
@@ -181,7 +239,11 @@ where
                         Ok(()) if decoded_length.is_some_and(|n| n != length) => {
                             fail(chunked_error(ChunkedError::Malformed))
                         }
-                        Ok(()) => None,
+                        Ok(()) if decoder.trailers().is_empty() => None,
+                        Ok(()) => match trailer_map(&decoder) {
+                            Ok(map) => Some((Ok(Frame::trailers(map)), None)),
+                            Err(e) => fail(e),
+                        },
                     }
                 }
             }
@@ -196,6 +258,51 @@ mod tests {
     fn pieces(parts: &[&'static [u8]]) -> BodyStream {
         let parts: Vec<_> = parts.iter().map(|p| Ok(Bytes::from_static(p))).collect();
         stream::iter(parts).boxed()
+    }
+
+    /// The data frames of a dechunked body.
+    fn dechunked_data(
+        inner: BodyStream,
+        decoder: ChunkedDecoder,
+        decoded_length: Option<u64>,
+    ) -> impl Stream<Item = Result<Bytes, BodyError>> {
+        dechunked(inner, decoder, decoded_length).filter_map(|f| async move {
+            match f {
+                Ok(frame) => frame.into_data().ok().map(Ok),
+                Err(e) => Some(Err(e)),
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn test_trailers_reach_the_handler_after_the_data() {
+        let framed: &'static [u8] = b"5\r\nhello\r\n0\r\nx-amz-checksum-crc32:NhCmhg==\r\n\r\n";
+        let body = Body::new(http_body_util::StreamBody::new(dechunked(
+            pieces(&[&framed[..9], &framed[9..]]),
+            ChunkedDecoder::with_trailers(None),
+            Some(5),
+        )));
+        let (data, trailers) = with_trailers(body);
+        assert!(trailers.get().is_none());
+        let (data, err) = drain(data).await;
+        assert_eq!(data, b"hello");
+        assert!(err.is_none());
+        assert_eq!(
+            trailers.get().unwrap()["x-amz-checksum-crc32"],
+            "NhCmhg==",
+            "the trailers are there once the data has ended"
+        );
+
+        let body = Body::new(http_body_util::StreamBody::new(dechunked(
+            pieces(&[b"5\r\nhello\r\n0\r\nbad trailer\r\n\r\n"]),
+            ChunkedDecoder::with_trailers(None),
+            None,
+        )));
+        let (_, err) = drain(stream(body)).await;
+        assert!(matches!(
+            err,
+            Some(BodyError::Auth(AuthError::MalformedTrailer))
+        ));
     }
 
     /// The data a stream yields, and the error it ended with.
@@ -249,20 +356,25 @@ mod tests {
     async fn test_dechunked_checks_framing_and_length() {
         let framed: &'static [u8] = b"4;chunk-signature=aa\r\ndata\r\n0;chunk-signature=bb\r\n\r\n";
         let split = || pieces(&[&framed[..3], &framed[3..25], &framed[25..]]);
-        let (data, err) = drain(dechunked(split(), ChunkedDecoder::new(None), Some(4))).await;
+        let (data, err) = drain(dechunked_data(split(), ChunkedDecoder::new(None), Some(4))).await;
         assert_eq!(data, b"data");
         assert!(err.is_none());
-        let (_, err) = drain(dechunked(split(), ChunkedDecoder::new(None), None)).await;
+        let (_, err) = drain(dechunked_data(split(), ChunkedDecoder::new(None), None)).await;
         assert!(err.is_none());
 
         for wrong in [3, 5] {
-            let (_, err) = drain(dechunked(split(), ChunkedDecoder::new(None), Some(wrong))).await;
+            let (_, err) = drain(dechunked_data(
+                split(),
+                ChunkedDecoder::new(None),
+                Some(wrong),
+            ))
+            .await;
             assert!(
                 matches!(err, Some(BodyError::Auth(AuthError::MalformedChunkedBody))),
                 "x-amz-decoded-content-length {wrong}"
             );
         }
-        let (_, err) = drain(dechunked(
+        let (_, err) = drain(dechunked_data(
             pieces(&[&framed[..30]]),
             ChunkedDecoder::new(None),
             None,
@@ -279,7 +391,7 @@ mod tests {
             "s".into(),
             "seed".into(),
         );
-        let (data, err) = drain(dechunked(
+        let (data, err) = drain(dechunked_data(
             split(),
             ChunkedDecoder::new(Some(verifier)),
             Some(4),

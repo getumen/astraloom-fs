@@ -2,18 +2,21 @@
 //! three servers, EC(2,1), replicas on two servers, two encodes, two
 //! versions).
 //!
-//! The Master is a MasterState: `schedule_ec_encode`, `take_pending_encode`,
-//! `block_locations`, `apply_master_command` for ConvertBlockToEc,
-//! `ec_converted`, `expire_pending_encodes` and `confirm_deletes` are the
-//! code under test. Versions are published with CreateFile, AllocateBlock
-//! and CompleteFile. The ChunkServers are the model's: a server holding the
-//! block writes the shards one at a time and reports when all are written;
-//! commands and reports can be lost; DELETE commands run in any order.
-//! The test explores every reachable state breadth-first and checks the
-//! model's invariants on the real state: the object reads as its current
-//! version (`Current`) and can be read (`Readable`).
+//! The Master is a MasterState: `schedule_ec_encode`, `encode_reported`,
+//! `take_verified_encode`, `block_locations`, `apply_master_command` for
+//! ConvertBlockToEc, `ec_converted`, `expire_pending_encodes` and
+//! `confirm_deletes` are the code under test. Versions are published with
+//! CreateFile, AllocateBlock and CompleteFile. The ChunkServers are the
+//! model's: a server holding the block, faulty or not, writes the shards one
+//! at a time and reports when all are written; the server the Master sends
+//! the VERIFY_EC to reports whether they decode to the block (they do not if
+//! the encoder is faulty); commands and reports can be lost; DELETE commands
+//! run in any order. The test explores every reachable state breadth-first
+//! and checks the model's invariants on the real state: the object reads as
+//! its current version (`Current`), can be read (`Readable`), and its EC
+//! block is not a faulty encoder's (`Intact`).
 
-use crate::dfs::{BlockReport, ChunkServerCommand, EcEncodeReport};
+use crate::dfs::{BlockReport, ChunkServerCommand, EcEncodeReport, EcVerifyReport};
 use crate::master::{ChunkServerStatus, MasterState, PendingEncode};
 use crate::simple_raft::{apply_master_command, complete_outcome_key, MasterCommand};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
@@ -37,15 +40,28 @@ const MAX_GEN: u64 = 2;
 enum St {
     Sent,
     Reported,
+    /// The VERIFY_EC sent, to the verifier.
+    Verifying(ChunkServerCommandKey),
+    /// The verifier's report: the command, the verifier and the verdict.
+    Checked(ChunkServerCommandKey, bool),
     Lost,
     Proposed(Vec<String>),
     Done,
+}
+
+/// A VERIFY_EC command and the server it was sent to.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ChunkServerCommandKey {
+    verifier: String,
+    command_id: String,
 }
 
 #[derive(Clone)]
 struct Encode {
     source: String,
     cmd: ChunkServerCommand,
+    /// The encoder is faulty: its shards do not decode to the block.
+    bad: bool,
     /// The version current when it was scheduled (the model's egen).
     gen: u64,
     st: St,
@@ -156,6 +172,9 @@ impl World {
         for (i, e) in self.encodes.iter().enumerate() {
             out.push((e.cmd.ec_block_id.clone(), format!("E{}", i)));
             out.push((e.cmd.command_id.clone(), format!("C{}", i)));
+            if let St::Verifying(k) | St::Checked(k, _) = &e.st {
+                out.push((k.command_id.clone(), format!("V{}", i)));
+            }
         }
         out
     }
@@ -186,7 +205,7 @@ impl World {
             })
             .collect();
         queued.sort();
-        let states: Vec<_> = self.encodes.iter().map(|e| (&e.st, e.gen)).collect();
+        let states: Vec<_> = self.encodes.iter().map(|e| (&e.st, e.gen, e.bad)).collect();
         let mut s = format!(
             "{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
             self.gen,
@@ -233,6 +252,18 @@ impl World {
             .iter()
             .filter(|l| self.disk[*l].contains(&block.block_id))
             .count();
+        if let Some(e) = self
+            .encodes
+            .iter()
+            .find(|e| e.cmd.ec_block_id == block.block_id)
+        {
+            if e.bad {
+                return Err(format!(
+                    "Intact: block {} is the shards of a faulty encoder",
+                    block.block_id
+                ));
+            }
+        }
         let needed = if block.ec_data_shards > 0 { K } else { 1 };
         if holders < needed {
             return Err(format!(
@@ -243,7 +274,7 @@ impl World {
         Ok(())
     }
 
-    fn schedule(&mut self) -> bool {
+    fn schedule(&mut self, bad: bool) -> bool {
         if self.encodes.len() >= max_encodes() {
             return false;
         }
@@ -268,6 +299,7 @@ impl World {
         self.encodes.push(Encode {
             source,
             cmd,
+            bad,
             gen: self.gen,
             st: St::Sent,
             pending: None,
@@ -305,7 +337,10 @@ impl World {
     }
 
     fn lose(&mut self, i: usize) -> bool {
-        if !matches!(self.encodes[i].st, St::Sent | St::Reported) {
+        if !matches!(
+            self.encodes[i].st,
+            St::Sent | St::Reported | St::Verifying(_) | St::Checked(..)
+        ) {
             return false;
         }
         self.encodes[i].st = St::Lost;
@@ -322,24 +357,78 @@ impl World {
         true
     }
 
-    fn accept(&mut self, i: usize) -> bool {
+    /// The Master takes the encoder's report.
+    fn assign(&mut self, i: usize) -> bool {
         if self.encodes[i].st != St::Reported {
             return false;
         }
-        let cmd = &self.encodes[i].cmd;
+        let e = &self.encodes[i];
         let report = EcEncodeReport {
-            shard_blake3: vec![vec![1; 32]; cmd.ec_shard_targets.len()],
-            command_id: cmd.command_id.clone(),
-            block_id: cmd.block_id.clone(),
-            ec_block_id: cmd.ec_block_id.clone(),
+            shard_blake3: vec![vec![1; 32]; e.cmd.ec_shard_targets.len()],
+            command_id: e.cmd.command_id.clone(),
+            block_id: e.cmd.block_id.clone(),
+            ec_block_id: e.cmd.ec_block_id.clone(),
         };
-        match self.master.take_pending_encode(&report) {
-            Some(p) => {
+        let source = e.source.clone();
+        if self.master.encode_reported(&report, &source).is_err() {
+            self.encodes[i].st = St::Done;
+            return true;
+        }
+        let (verifier, cmd) = self
+            .master
+            .pending_commands
+            .iter_mut()
+            .find_map(|(s, cmds)| {
+                let j = cmds.iter().position(|c| c.r#type == 7)?;
+                Some((s.clone(), cmds.remove(j)))
+            })
+            .expect("a VERIFY_EC command");
+        self.master.pending_commands.retain(|_, c| !c.is_empty());
+        assert_ne!(verifier, source, "the encoder verifies its own shards");
+        assert_eq!(cmd.block_id, self.encodes[i].cmd.ec_block_id);
+        self.encodes[i].st = St::Verifying(ChunkServerCommandKey {
+            verifier,
+            command_id: cmd.command_id,
+        });
+        true
+    }
+
+    /// The verifier reads every shard and reports whether they decode to
+    /// the block.
+    fn check(&mut self, i: usize) -> bool {
+        let e = &self.encodes[i];
+        let St::Verifying(k) = &e.st else {
+            return false;
+        };
+        if !e
+            .cmd
+            .ec_shard_targets
+            .iter()
+            .all(|t| self.disk[t].contains(&e.cmd.ec_block_id))
+        {
+            return false;
+        }
+        self.encodes[i].st = St::Checked(k.clone(), !e.bad);
+        true
+    }
+
+    /// The Master takes the verifier's report.
+    fn accept(&mut self, i: usize) -> bool {
+        let St::Checked(k, verified) = self.encodes[i].st.clone() else {
+            return false;
+        };
+        let report = EcVerifyReport {
+            command_id: k.command_id.clone(),
+            ec_block_id: self.encodes[i].cmd.ec_block_id.clone(),
+            verified,
+        };
+        match self.master.take_verified_encode(&report, &k.verifier) {
+            Ok(Some(p)) => {
                 let old = self.master.block_locations(&p.path, &p.block_id);
                 self.encodes[i].st = St::Proposed(old);
                 self.encodes[i].pending = Some(p);
             }
-            None => self.encodes[i].st = St::Done,
+            Ok(None) | Err(_) => self.encodes[i].st = St::Done,
         }
         true
     }
@@ -389,6 +478,7 @@ struct Stats {
     states: usize,
     converted: usize,
     refused: usize,
+    rejected: usize,
     expired: usize,
     overwritten_while_encoding: usize,
 }
@@ -413,7 +503,8 @@ fn explore() -> Result<Stats, String> {
                 moves.push((label, w));
             }
         };
-        try_move("Schedule".into(), &|w| w.schedule());
+        try_move("Schedule".into(), &|w| w.schedule(false));
+        try_move("ScheduleFaulty".into(), &|w| w.schedule(true));
         if world.gen < MAX_GEN {
             try_move("Overwrite".into(), &|w| {
                 w.publish();
@@ -429,6 +520,8 @@ fn explore() -> Result<Stats, String> {
             try_move(format!("Report(e{})", i), &|w| w.report(i));
             try_move(format!("Lose(e{})", i), &|w| w.lose(i));
             try_move(format!("Expire(e{})", i), &|w| w.expire(i));
+            try_move(format!("Assign(e{})", i), &|w| w.assign(i));
+            try_move(format!("Check(e{})", i), &|w| w.check(i));
             try_move(format!("Accept(e{})", i), &|w| w.accept(i));
             try_move(format!("Commit(e{})", i), &|w| w.commit(i));
         }
@@ -436,6 +529,14 @@ fn explore() -> Result<Stats, String> {
             moves.push(("RunDelete".into(), w));
         }
         for (label, next) in moves {
+            if label.starts_with("Accept")
+                && matches!(
+                    world.encodes[label[8..label.len() - 1].parse::<usize>().unwrap()].st,
+                    St::Checked(_, false)
+                )
+            {
+                stats.rejected += 1;
+            }
             if label.starts_with("Expire") {
                 stats.expired += 1;
             }
@@ -464,6 +565,7 @@ fn test_ec_conversion_code_conforms_to_model() {
     println!("{:?}", stats);
     assert!(stats.converted > 0, "{:?}", stats);
     assert!(stats.refused > 0, "{:?}", stats);
+    assert!(stats.rejected > 0, "{:?}", stats);
     assert!(stats.expired > 0, "{:?}", stats);
     assert!(stats.overwritten_while_encoding > 0, "{:?}", stats);
 }

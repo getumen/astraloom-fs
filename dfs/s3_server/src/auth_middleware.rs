@@ -245,7 +245,11 @@ pub async fn auth_middleware(
         normalized_query_string,
     );
 
-    if input.payload_hash == "UNSIGNED-PAYLOAD" && !state.allow_unsigned_payload && !is_presigned {
+    let unsigned = matches!(
+        input.payload_hash.as_str(),
+        "UNSIGNED-PAYLOAD" | STREAMING_UNSIGNED_TRAILER
+    );
+    if unsigned && !state.allow_unsigned_payload && !is_presigned {
         audit_ctx.role_arn = role_arn_from_token;
         return auth_failure(
             &AuthError::MissingAuth,
@@ -419,13 +423,16 @@ async fn authorized(
 }
 
 const STREAMING_SIGNED: &str = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
+const STREAMING_SIGNED_TRAILER: &str = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER";
+const STREAMING_UNSIGNED_TRAILER: &str = "STREAMING-UNSIGNED-PAYLOAD-TRAILER";
 
 /// The request with its body checked against `x-amz-content-sha256` as it
 /// is read: a SHA-256 must be the body's, and an aws-chunked body is
-/// replaced by its data, its chunk signatures checked. A check that fails
-/// fails the body (see crate::body), not this call. Without a verifier
-/// (auth is off) nothing is checked, but the chunk framing is still
-/// removed.
+/// replaced by its data (its chunk signatures checked) and its trailers
+/// (their signature checked), as HTTP trailers. A check that fails fails
+/// the body (see crate::body), not this call. Without a verifier (auth is
+/// off) nothing is checked, but the chunk framing is still removed. The
+/// chunks of STREAMING-UNSIGNED-PAYLOAD-TRAILER are never signed.
 fn payload(
     req: Request<Body>,
     verifier: Option<ChunkVerifier>,
@@ -441,36 +448,63 @@ fn payload(
     if declared == "UNSIGNED-PAYLOAD" || (is_hash && verifier.is_none()) {
         return Ok(req);
     }
-    if !is_hash && declared != STREAMING_SIGNED {
-        return Err(AuthError::UnsupportedPayload(declared));
-    }
     let (mut parts, body) = req.into_parts();
     let data = crate::body::stream(body);
-    let body = if is_hash {
-        Body::from_stream(crate::body::hashed(data, declared))
-    } else {
-        let decoded_length = parts
-            .headers
-            .get("x-amz-decoded-content-length")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok());
-        // The body is plain from here on, of the declared length.
-        match decoded_length {
-            Some(n) => parts
-                .headers
-                .insert(axum::http::header::CONTENT_LENGTH, n.into()),
-            None => parts.headers.remove(axum::http::header::CONTENT_LENGTH),
-        };
-        parts.headers.insert(
-            "x-amz-content-sha256",
-            axum::http::HeaderValue::from_static("UNSIGNED-PAYLOAD"),
-        );
-        Body::from_stream(crate::body::dechunked(
-            data,
-            ChunkedDecoder::new(verifier),
-            decoded_length,
-        ))
+    if is_hash {
+        let body = Body::from_stream(crate::body::hashed(data, declared));
+        return Ok(Request::from_parts(parts, body));
+    }
+    let decoder = match declared.as_str() {
+        STREAMING_SIGNED => ChunkedDecoder::new(verifier),
+        STREAMING_SIGNED_TRAILER => ChunkedDecoder::with_trailers(verifier),
+        STREAMING_UNSIGNED_TRAILER => ChunkedDecoder::with_trailers(None),
+        _ => return Err(AuthError::UnsupportedPayload(declared)),
     };
+    let decoded_length = parts
+        .headers
+        .get("x-amz-decoded-content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    // The body is plain from here on, of the declared length.
+    match decoded_length {
+        Some(n) => parts
+            .headers
+            .insert(axum::http::header::CONTENT_LENGTH, n.into()),
+        None => parts.headers.remove(axum::http::header::CONTENT_LENGTH),
+    };
+    parts.headers.insert(
+        "x-amz-content-sha256",
+        axum::http::HeaderValue::from_static("UNSIGNED-PAYLOAD"),
+    );
+    // aws-chunked is the framing just removed, not the object's encoding.
+    let encodings: Option<String> = parts
+        .headers
+        .get(axum::http::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            v.split(',')
+                .map(str::trim)
+                .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("aws-chunked"))
+                .collect::<Vec<_>>()
+                .join(",")
+        });
+    match encodings {
+        Some(e) if !e.is_empty() => {
+            if let Ok(v) = axum::http::HeaderValue::from_str(&e) {
+                parts
+                    .headers
+                    .insert(axum::http::header::CONTENT_ENCODING, v);
+            }
+        }
+        _ => {
+            parts.headers.remove(axum::http::header::CONTENT_ENCODING);
+        }
+    }
+    let body = Body::new(http_body_util::StreamBody::new(crate::body::dechunked(
+        data,
+        decoder,
+        decoded_length,
+    )));
     Ok(Request::from_parts(parts, body))
 }
 
@@ -489,6 +523,7 @@ pub(crate) fn s3_error_response(err: &AuthError) -> Response {
         AuthError::PayloadHashMismatch => StatusCode::BAD_REQUEST,
         AuthError::ChunkSignatureDoesNotMatch => StatusCode::FORBIDDEN,
         AuthError::MalformedChunkedBody => StatusCode::BAD_REQUEST,
+        AuthError::MalformedTrailer => StatusCode::BAD_REQUEST,
         AuthError::UnsupportedPayload(_) => StatusCode::NOT_IMPLEMENTED,
     };
 
@@ -542,6 +577,8 @@ fn resolve_s3_action_and_resource_from_parts(
                 "s3:GetObjectAcl"
             } else if query_params.contains_key("tagging") {
                 "s3:GetObjectTagging"
+            } else if query_params.contains_key("attributes") {
+                "s3:GetObjectAttributes"
             } else {
                 "s3:GetObject"
             };
@@ -879,6 +916,7 @@ pub(crate) fn classify_auth_error(err: &AuthError) -> String {
         AuthError::PayloadHashMismatch => "payload_hash_mismatch",
         AuthError::ChunkSignatureDoesNotMatch => "chunk_signature_mismatch",
         AuthError::MalformedChunkedBody => "malformed_chunked_body",
+        AuthError::MalformedTrailer => "malformed_trailer",
         AuthError::UnsupportedPayload(_) => "unsupported_payload",
     }
     .to_string()
@@ -1040,7 +1078,7 @@ mod tests {
         let req = payload(put("UNSIGNED-PAYLOAD", b"x"), Some(verifier())).unwrap();
         assert!(body_of(req).await.is_ok());
         assert!(matches!(
-            payload(put("STREAMING-UNSIGNED-PAYLOAD-TRAILER", b"x"), None),
+            payload(put("STREAMING-SOMETHING-ELSE", b"x"), None),
             Err(AuthError::UnsupportedPayload(_))
         ));
     }
@@ -1061,6 +1099,38 @@ mod tests {
         assert_eq!(req.headers()["content-length"], "4");
         assert_eq!(body_of(req).await.unwrap(), b"data");
         let req = payload(put(STREAMING_SIGNED, framed), Some(verifier())).unwrap();
+        assert!(matches!(
+            body_of(req).await,
+            Err(BodyError::Auth(AuthError::ChunkSignatureDoesNotMatch))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_payload_hands_the_trailers_on() {
+        use crate::body::BodyError;
+        let framed: &[u8] = b"4\r\ndata\r\n0\r\nx-amz-checksum-crc32:rfo+Tw==\r\n\r\n";
+        let mut req = put(STREAMING_UNSIGNED_TRAILER, framed);
+        req.headers_mut()
+            .insert("x-amz-decoded-content-length", 4.into());
+        req.headers_mut()
+            .insert("content-encoding", "gzip, aws-chunked".parse().unwrap());
+        // With auth on, the unsigned chunks are not checked against a verifier.
+        let req = payload(req, Some(verifier())).unwrap();
+        assert_eq!(req.headers()["content-encoding"], "gzip");
+        let (data, trailers) = crate::body::with_trailers(req.into_body());
+        let data: Vec<_> = futures_util::StreamExt::collect(data).await;
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0].as_ref().unwrap().as_ref(), b"data");
+        assert_eq!(trailers.get().unwrap()["x-amz-checksum-crc32"], "rfo+Tw==");
+
+        let mut req = put(STREAMING_UNSIGNED_TRAILER, framed);
+        req.headers_mut()
+            .insert("content-encoding", "aws-chunked".parse().unwrap());
+        let req = payload(req, None).unwrap();
+        assert!(req.headers().get("content-encoding").is_none());
+
+        // The signed variant needs the trailer signature.
+        let req = payload(put(STREAMING_SIGNED_TRAILER, framed), Some(verifier())).unwrap();
         assert!(matches!(
             body_of(req).await,
             Err(BodyError::Auth(AuthError::ChunkSignatureDoesNotMatch))

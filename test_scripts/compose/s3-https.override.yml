@@ -1,0 +1,9 @@
+# Overlay for docker-compose.yml: serve the S3 port over HTTPS with the
+# self-signed certificate test_scripts/s3_checksum_test.sh makes in certs/.
+# Over HTTPS the AWS SDKs and the CLI send checksums as trailers of
+# aws-chunked bodies (STREAMING-UNSIGNED-PAYLOAD-TRAILER).
+services:
+  s3-server:
+    environment:
+      - TLS_CERT=/certs/s3-https.crt
+      - TLS_KEY=/certs/s3-https.key
