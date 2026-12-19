@@ -60,8 +60,8 @@
      stale, the receiver has not voted for another, and the candidate's log
      is at least as up to date. handle_vote_reply: a majority makes a
      leader, which appends a NoOp and sets nextIndex to its last index + 1
-     and matchIndex to its snapshot's index (become_leader;
-     MatchFromSnapshot) or to 0;
+     and matchIndex to 0 (become_leader; MatchFromSnapshot sets it to
+     the leader's snapshot index instead);
    - replication (send_to_peer, replication_for): a leader sends a peer
      whose nextIndex is in its snapshot the snapshot, else an
      AppendEntries "append" (prev = nextIndex - 1 and every entry after
@@ -106,10 +106,11 @@
                 10's fix);
    RefusalHint  a refusal raises matchIndex, and so nextIndex, to the
                 follower's commit index (escape 44's fix).
-   MatchFromSnapshot (TRUE in the code) a new leader takes every peer to hold
-                its snapshot: matchIndex starts at the snapshot's index,
-                and a refusal keeps nextIndex above it, so a peer behind the
-                snapshot is never sent it. FALSE is the dissertation's 0.
+   MatchFromSnapshot (TRUE breaks the code, escape 49) a new leader takes
+                every peer to hold its snapshot: matchIndex starts at the
+                snapshot's index, and a refusal keeps nextIndex above it,
+                so a peer behind the snapshot is never sent it. FALSE is
+                the code and the dissertation's 0.
 
    No symmetry reduction or VIEW: TLC's liveness checking is not sound
    with them, and the servers are not symmetric anyway (Fixed, phases,

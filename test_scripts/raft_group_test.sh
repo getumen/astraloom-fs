@@ -17,7 +17,10 @@
 #      snapshot, which carries the leader's configuration;
 #   3. the Master leader is stopped: the others elect a leader, and a write
 #      succeeds; it is restarted: it rejoins, and a write succeeds;
-#   4. the Config Server leader is stopped and restarted the same way.
+#   4. a follower is stopped while the others compact, then the leader is
+#      stopped and the follower restarted: it catches up from the new
+#      leader's snapshot (ESCAPES 49);
+#   5. the Config Server leader is stopped and restarted the same way.
 #
 # Before the fix of ESCAPES 47 a node's own entry was its gRPC address
 # ("dfs-rg-master1:50051"): a follower that took it from the snapshot could
@@ -172,7 +175,37 @@ write_file /rg/after-rejoin
 pass "master$ML rejoined (leader master$LEADER), and writes succeed"
 
 echo ""
-echo "--- 4. the Config Server leader is stopped and restarted ---"
+echo "--- 4. a follower behind a new leader's snapshot catches up from it ---"
+# F is stopped while the others commit and compact; the leader is stopped
+# and F restarted, so G, whose log is longer, leads with a snapshot past F's
+# last entry. Before ESCAPES 49's fix a new leader took every peer to hold
+# its snapshot (match_index = its last_included_index), never sent F the
+# snapshot, and with F behind for ever G had no majority to commit.
+F="" G=""
+for n in 1 2 3; do
+    [ "$n" = "$LEADER" ] && continue
+    if [ -z "$F" ]; then F=$n; else G=$n; fi
+done
+docker stop "dfs-rg-master$F" >/dev/null
+docker exec "$CLI_IN" sh -c "for i in \$(seq 1 50); do
+    /app/dfs_cli --config-servers $CONFIG_SERVERS put /etc/hostname /rg/behind/\$i >/dev/null || exit 1
+done" || fail "writes while master$F was stopped failed"
+SNAPS_BEFORE=$(docker logs "dfs-rg-master$F" 2>&1 | grep -c "installing snapshot" || true)
+docker stop "dfs-rg-master$LEADER" >/dev/null
+docker start "dfs-rg-master$F" >/dev/null
+NEW=$(agreed_leader master "$F" "$G") || fail "master$F did not catch up with master$G"
+[ "$NEW" = "$G" ] || fail "master$NEW leads, expected master$G, whose log is longer"
+[ "$(docker logs "dfs-rg-master$F" 2>&1 | grep -c "installing snapshot")" -gt "$SNAPS_BEFORE" ] ||
+    fail "master$F caught up without master$G's snapshot: the test did not cover it"
+write_file /rg/behind-new-leader
+pass "master$F caught up from the snapshot of the new leader master$G, and a write succeeds"
+docker start "dfs-rg-master$LEADER" >/dev/null
+agreed_leader master 1 2 3 >/dev/null || fail "master$LEADER did not rejoin the group"
+write_file /rg/all-back
+pass "master$LEADER rejoined, and a write succeeds"
+
+echo ""
+echo "--- 5. the Config Server leader is stopped and restarted ---"
 docker stop "dfs-rg-config$CL" >/dev/null
 OTHERS=()
 for n in 1 2 3; do [ "$n" != "$CL" ] && OTHERS+=("$n"); done

@@ -184,7 +184,7 @@ fn bounds() -> Vec<Bounds> {
                 max_config_changes: 1,
                 max_snapshots: 1,
                 max_in_flight: 1,
-                tlc_states: 640_623,
+                tlc_states: 532_457,
                 ..BASE
             },
         ),

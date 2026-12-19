@@ -314,7 +314,7 @@ Bounds, with three servers except `RaftTwoChanges` (distinct states; times with 
 | `RaftReadSmall.cfg` | one term, logs of one entry, one read, `PartialAppends` | 92,005 |
 | `RaftRead.cfg` | two terms, logs of two entries, one read, no check-quorum | 4,044,725 (about 7 min) |
 | `RaftMembershipSmall.cfg` | s1 and s2 the members, s3 to join; one server added or removed, two terms, logs of three entries, one message in flight, `PartialAppends` | 43,450 |
-| `RaftMembership.cfg` | `RaftMembershipSmall` with logs of four entries, one snapshot and one crash | 640,623 |
+| `RaftMembership.cfg` | `RaftMembershipSmall` with logs of four entries, one snapshot and one crash | 532,457 |
 | `RaftReadMembership.cfg` | `RaftMembershipSmall` with one read | 265,932 (under a minute, 5.5 GB) |
 | `RaftMembershipOneTerm.cfg` | s1 and s2 the members, s3 to join; one server added or removed, one term, logs of three entries | 27,665 |
 | `RaftSnapshotSmall.cfg` | one term, logs of one entry, one snapshot, `PartialAppends` | 39,741 |
@@ -407,7 +407,7 @@ Properties: `StableLeader`, eventually a server leads for good with every health
 | Config | Bounds | States |
 | :-- | :-- | --: |
 | `RaftLiveness.cfg` | no fault; any first timeouts, any phase order; `StableLeader`, `AllCatchUp` | 484,752 (about 3 min, 5.7 GB) |
-| `RaftLiveness-Snapshot.cfg` | no fault; one TimeoutNow and one compaction, phases by id; `StableLeader`, `AllCatchUp`; `MatchFromSnapshot` false (below) | 678,177 (about 4 min, 6.4 GB) |
+| `RaftLiveness-Snapshot.cfg` | no fault; one TimeoutNow and one compaction, phases by id; `StableLeader`, `AllCatchUp` | 678,177 (about 4 min, 6.4 GB) |
 | `RaftLiveness-Unreachable.cfg` | escape 47's topology: no request reaches server 1 after the fault; `StableLeader`, `RequestCommitted` | 53,148 (under 30 s) |
 | `RaftLiveness-Unheard.cfg` | escape 10's topology: replies to server 1's requests are lost after the fault; `StableLeader`, `RequestCommitted` | 175,191 (under 2 min) |
 
@@ -418,7 +418,7 @@ Each variant breaks the code in one place and must violate the one property its 
 - `RaftLiveness-IgnoreHint.cfg` (`AllCatchUp`, escape 44): a refusal's commit index is ignored, as before 55a9554. Server 1 compacts its committed entry 1; server 2 is elected by a TimeoutNow and appends its NoOp at 2; a heartbeat and an AppendEntries of prev 2, sent together on the client's request, are both refused, so `nextIndex` drops to 1, below server 1's snapshot, and every later request is refused.
 - `RaftLiveness-WrongAddress.cfg` (`AllCatchUp`, escape 47): the topology of `RaftLiveness-Unreachable.cfg`. Server 1 never gets the request; the passing config shows the other two still elect and commit, which is what the deployment saw.
 - `RaftLiveness-NoCheckQuorum.cfg` (`RequestCommitted`, escape 10): the topology of `RaftLiveness-Unheard.cfg` without check-quorum. Server 1 leads when the fault comes and leads for ever: its heartbeats keep the others' timers and leases fresh, and no reply reaches it, so nothing commits.
-- `RaftLiveness-MatchAtSnapshot.cfg` (`AllCatchUp`): `become_leader` sets every `matchIndex` to the leader's snapshot index, as the code on main does (`self.match_index = vec![self.last_included_index; ...]`, and `Raft.tla`'s `BecomeLeader` copies it). A refusal keeps `nextIndex` above `matchIndex`, so `nextIndex` never reaches the snapshot and the leader never sends it: a follower that lacks entries the leader has compacted never catches up. Server 3, which has compacted its log at 3, is elected while server 1 holds only entry 1. **This is a bug of the code, found by this model**; `RaftLiveness-Snapshot.cfg` passes with `matchIndex` starting at 0 (the dissertation's rule). It came with the fix of escape 44, which added "never below `matchIndex + 1`".
+- `RaftLiveness-MatchAtSnapshot.cfg` (`AllCatchUp`, escape 49): `become_leader` sets every `matchIndex` to the leader's snapshot index, as the code did before the fix (`Raft.tla`'s `BecomeLeader` copied it). A refusal keeps `nextIndex` above `matchIndex`, so `nextIndex` never reaches the snapshot and the leader never sends it: a follower that lacks entries the leader has compacted never catches up. Server 3, which has compacted its log at 3, is elected while server 1 holds only entry 1. This model found the bug; the code and `Raft.tla` now start `matchIndex` at 0 (the dissertation's rule), also for a server added to the configuration (`update_peer_tracking`, `UpdatePeers`), which this model, having no membership change, does not check.
 
 Escape 4 (a removed server deposing the leader for ever) is not a variant: with `Lease` false, a server that cannot be reached deposes every leader, the terms of all servers grow without bound, and the model has no finite cycle for TLC to report (`TermsBounded` fails instead). Escapes 12 and 13 (the lease surviving a term change; an event-loop stall) need the lease's term and stalls, which the model does not have.
 

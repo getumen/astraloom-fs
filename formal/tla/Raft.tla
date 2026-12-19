@@ -251,7 +251,7 @@ Boot(i, p) ==
         peers |-> peers,
         next |-> [j \in Servers \ {i} |->
                     IF j \in peers THEN p.snap + Len(p.log) + 1 ELSE 0],
-        match |-> [j \in Servers \ {i} |-> IF j \in peers THEN p.snap ELSE 0],
+        match |-> [j \in Servers \ {i} |-> 0],
         nonVoting |-> {}, change |-> NoChange, finalized |-> FALSE,
         progress |-> [j \in {} |-> 0],
         readRound |-> 0, reads |-> {}]
@@ -272,7 +272,8 @@ Init ==
 (* Steps of one server, as functions of its state s. *)
 
 (* update_peer_tracking: the peers are the members and non-voting members
-   other than the server; a new peer starts after the last entry. *)
+   other than the server; a new peer starts after the last entry, known to
+   hold nothing. *)
 UpdatePeers(s, i) ==
     LET ps == (Members(s.config) \cup s.nonVoting) \ {i}
     IN [s EXCEPT
@@ -282,9 +283,7 @@ UpdatePeers(s, i) ==
                       ELSE IF j \in s.peers THEN s.next[j]
                       ELSE LastIndex(s) + 1],
           !.match = [j \in Servers \ {i} |->
-                       IF j \notin ps THEN 0
-                       ELSE IF j \in s.peers THEN s.match[j]
-                       ELSE s.snap]]
+                       IF j \in ps /\ j \in s.peers THEN s.match[j] ELSE 0]]
 
 (* refresh_config: the configuration of the log, after entries were appended
    or cut or a snapshot installed. *)
@@ -365,7 +364,7 @@ BecomeLeader(s, i) ==
         s1 == [s EXCEPT
                  !.role = "Leader", !.log = l1,
                  !.next = [j \in Servers \ {i} |-> IF j \in s.peers THEN last + 1 ELSE 0],
-                 !.match = [j \in Servers \ {i} |-> IF j \in s.peers THEN s.snap ELSE 0],
+                 !.match = [j \in Servers \ {i} |-> 0],
                  !.finalized = FALSE,
                  !.change = IF IsJoint(s.config) /\ ResumeChange
                               THEN [kind |-> "Joint",

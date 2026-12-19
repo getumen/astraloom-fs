@@ -1339,9 +1339,12 @@ impl RaftCore {
         save_log_entries(store, &[(absolute_index, &entry)], 0..0);
 
         // Initialize next_index and match_index AFTER appending the NoOp entry
-        // so that next_index points to the entry after the NoOp
+        // so that next_index points to the entry after the NoOp. A new
+        // leader knows nothing a peer holds: match_index starts at 0, not
+        // at the leader's snapshot, or a refusal could never take
+        // next_index down to the snapshot of a peer behind it.
         self.next_index = vec![self.log.len() + self.last_included_index; self.peers.len()];
-        self.match_index = vec![self.last_included_index; self.peers.len()];
+        self.match_index = vec![0; self.peers.len()];
 
         tracing::info!(
             "Node {} (L) initialized next_index={:?}, match_index={:?}, log.len()={}, last_included_index={}",
@@ -2042,6 +2045,9 @@ impl RaftCore {
             .filter(|(i, _)| *i < self.next_index.len() && *i < self.match_index.len())
             .map(|(i, addr)| (addr.clone(), (self.next_index[i], self.match_index[i])))
             .collect();
+        // A new peer starts after the last entry and is known to hold
+        // nothing, so its refusals can take next_index down to the
+        // snapshot.
         let default_next = self.last_log_index() + 1;
         self.peers = members.into_iter().map(|(_, addr)| addr).collect();
         self.next_index = self
@@ -2052,7 +2058,7 @@ impl RaftCore {
         self.match_index = self
             .peers
             .iter()
-            .map(|a| old.get(a).map_or(self.last_included_index, |v| v.1))
+            .map(|a| old.get(a).map_or(0, |v| v.1))
             .collect();
 
         tracing::info!(
@@ -5040,6 +5046,68 @@ mod tests {
         };
         core.handle_append_reply(&refuse, &db);
         assert!(matches!(core.replication_for(0), Replication::Snapshot));
+    }
+
+    /// A node with a snapshot at 3 is elected; peer 2 holds nothing. Its
+    /// refusals take next_index down to the snapshot, which is sent. With
+    /// match_index starting at the leader's snapshot, next_index stayed
+    /// above it and the peer was refused for ever.
+    #[test]
+    fn test_a_new_leader_sends_its_snapshot_to_a_peer_behind_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open_default(dir.path()).unwrap();
+        let mut core = leader_with_entries(&db, 3);
+        core.compact(3, b"state at 3", &db).unwrap();
+        core.role = Role::Candidate;
+        core.current_term = 2;
+        core.become_leader(&db);
+        let to_2 = core.peer_index(2).unwrap();
+        assert_eq!(core.match_index[to_2], 0);
+        let refuse = AppendEntriesReply {
+            term: 2,
+            success: false,
+            match_index: 0,
+            peer_id: 2,
+            read_round: 0,
+        };
+        for _ in 0..3 {
+            core.handle_append_reply(&refuse, &db);
+        }
+        assert!(
+            matches!(core.replication_for(to_2), Replication::Snapshot),
+            "next_index {} never reaches the snapshot at 3",
+            core.next_index[to_2]
+        );
+    }
+
+    /// A server added to a leader with a snapshot at 3 holds nothing: its
+    /// refusals take next_index down to the snapshot, which is sent. With
+    /// a new peer's match_index at the snapshot it was refused for ever.
+    #[test]
+    fn test_a_server_added_after_a_snapshot_gets_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open_default(dir.path()).unwrap();
+        let mut core = leader_with_entries(&db, 3);
+        core.compact(3, b"state at 3", &db).unwrap();
+        core.non_voting_members.insert(4, member(4).1);
+        core.update_peer_tracking();
+        let to_4 = core.peer_index(4).unwrap();
+        assert_eq!(core.match_index[to_4], 0);
+        let refuse = AppendEntriesReply {
+            term: 1,
+            success: false,
+            match_index: 0,
+            peer_id: 4,
+            read_round: 0,
+        };
+        for _ in 0..3 {
+            core.handle_append_reply(&refuse, &db);
+        }
+        assert!(
+            matches!(core.replication_for(to_4), Replication::Snapshot),
+            "next_index {} never reaches the snapshot at 3",
+            core.next_index[to_4]
+        );
     }
 
     /// An InstallSnapshot of leader 2 in term 2 at `index` of `term`, of the
