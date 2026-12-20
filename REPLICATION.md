@@ -31,7 +31,7 @@ See [docs/block_integrity.md](docs/block_integrity.md).
 - The Master records the BLAKE3 of every block (of every shard, for EC) at CompleteFile, and refuses a CompleteFile without them.
 - Next to each block, a `<block_id>.b3` file holds its BLAKE3 and the chaining value of each 64 KiB group, so that a range can be verified against the block's hash.
 - Reads are verified by the ChunkServer and again by the client, against the Master's hash. On a mismatch the client reads another replica and reports the bad copy; the ChunkServer reports it in its heartbeat and repairs it from a replica with the recorded hash.
-- A scrubber on each ChunkServer checks every block every 60 seconds. It reports corrupt blocks to the Masters in the next heartbeat and fetches a good copy from another replica.
+- A scrubber on each ChunkServer checks every block, by default 7 days after its previous pass ended and at most 10 MiB/s (`--scrub-interval-secs`, `--scrub-mib-per-sec`). It reports corrupt blocks to the Masters in the next heartbeat and fetches a good copy from another replica.
 - Copies made for the healer, moves and EC conversions verify the source copy against the recorded hash before sending it.
 
 ## Epoch fencing

@@ -29,6 +29,8 @@ pub struct MyChunkServer {
     storage_dir: PathBuf,
     cold_storage_dir: Option<PathBuf>, // None = tiering disabled
     config_server_addrs: Vec<String>,
+    /// The Config Server that last answered the shard map, asked first.
+    config_leader: Arc<Mutex<Option<String>>>,
     pub shard_map: Arc<Mutex<ShardMap>>,
     // LRU cache for frequently accessed blocks
     // Cache size is in number of blocks (not bytes)
@@ -120,6 +122,7 @@ impl MyChunkServer {
             storage_dir,
             cold_storage_dir,
             config_server_addrs,
+            config_leader: Arc::new(Mutex::new(None)),
             shard_map,
             block_cache,
             tls,
@@ -379,8 +382,24 @@ impl MyChunkServer {
         .map_err(|e| std::io::Error::other(e.to_string()))?
     }
 
+    /// Fetches the shard map from the Config Server leader: the one that
+    /// answered last first, then the others; a follower's "Not Leader|addr"
+    /// refusal sends the request to the leader it names next.
     pub async fn refresh_shard_map(&self) -> Result<(), String> {
-        for config_addr in &self.config_server_addrs {
+        let mut order: std::collections::VecDeque<String> = self
+            .config_leader
+            .lock()
+            .unwrap()
+            .iter()
+            .chain(self.config_server_addrs.iter())
+            .cloned()
+            .collect();
+        let mut tried = std::collections::HashSet::new();
+        while let Some(config_addr) = order.pop_front() {
+            if !tried.insert(config_addr.clone()) {
+                continue;
+            }
+            let config_addr = &config_addr;
             use crate::dfs::config_service_client::ConfigServiceClient;
             match self.connect_endpoint(config_addr, Role::ConfigServer).await {
                 Ok(channel) => {
@@ -403,16 +422,29 @@ impl MyChunkServer {
                             let mut shard_map = self.shard_map.lock().unwrap();
                             *shard_map = new_map;
                             let num_masters = shard_map.get_all_masters().len();
-                            tracing::info!(
+                            tracing::debug!(
                                 "Refreshed shard map: {} shards, {} total masters found",
                                 num_shards,
                                 num_masters
                             );
+                            *self.config_leader.lock().unwrap() = Some(config_addr.clone());
                             return Ok(());
                         }
-                        Err(e) => {
-                            tracing::warn!("Failed to fetch shard map from {}: {}", config_addr, e)
-                        }
+                        Err(e) => match not_leader_hint(&e) {
+                            Some(leader) => {
+                                tracing::debug!(
+                                    "Config Server {} is not the leader; asking {}",
+                                    config_addr,
+                                    leader
+                                );
+                                order.push_front(leader);
+                            }
+                            None => tracing::warn!(
+                                "Failed to fetch shard map from {}: {}",
+                                config_addr,
+                                e
+                            ),
+                        },
                     }
                 }
                 Err(e) => {
@@ -1356,9 +1388,11 @@ impl MyChunkServer {
     }
 
     /// Verifies every block this server holds (both tiers) against the hash
-    /// file written with it. Returns the corrupt ones.
-    pub fn scrub(&self) -> Vec<String> {
+    /// file written with it, reading at most `bytes_per_sec` (None: no
+    /// limit). Returns the corrupt ones.
+    pub fn scrub(&self, bytes_per_sec: Option<u64>) -> Vec<String> {
         let mut corrupted_blocks = Vec::new();
+        let mut pace = Pace::new(bytes_per_sec);
         let dirs = std::iter::once(&self.storage_dir).chain(self.cold_storage_dir.as_ref());
         for dir in dirs {
             let entries = match fs::read_dir(dir) {
@@ -1378,26 +1412,76 @@ impl MyChunkServer {
                 let Some(block_id) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if let Err(e) = self.read_verified(block_id) {
-                    tracing::error!("Corruption detected by scrubber: {}", e);
-                    corrupted_blocks.push(block_id.to_string());
+                match self.read_verified(block_id) {
+                    Ok((data, _)) => pace.read(data.len() as u64),
+                    Err(e) => {
+                        tracing::error!("Corruption detected by scrubber: {}", e);
+                        corrupted_blocks.push(block_id.to_string());
+                    }
                 }
             }
         }
         corrupted_blocks
     }
 
-    pub async fn run_background_scrubber(server: MyChunkServer, interval: std::time::Duration) {
+    /// Scrubs every block `first` after the start, then `interval` after
+    /// each pass ends, reading at most `bytes_per_sec`.
+    pub async fn run_background_scrubber(
+        server: MyChunkServer,
+        first: std::time::Duration,
+        interval: std::time::Duration,
+        bytes_per_sec: Option<u64>,
+    ) {
+        let mut wait = first;
         loop {
-            tokio::time::sleep(interval).await;
+            tokio::time::sleep(wait).await;
+            wait = interval;
             tracing::info!("Starting background block scrubber...");
             let scrubber = server.clone();
-            match tokio::task::spawn_blocking(move || scrubber.scrub()).await {
+            match tokio::task::spawn_blocking(move || scrubber.scrub(bytes_per_sec)).await {
                 // Each is reported to the Masters and repaired.
                 Ok(corrupted_blocks) => corrupted_blocks.iter().for_each(|b| server.corrupt(b)),
                 Err(e) => tracing::error!("Scrubber task failed: {}", e),
             }
             tracing::info!("Background block scrubber finished.");
+        }
+    }
+}
+
+/// The leader a Config Server's "Not Leader|addr" refusal names, if any.
+fn not_leader_hint(status: &tonic::Status) -> Option<String> {
+    if status.code() != tonic::Code::FailedPrecondition {
+        return None;
+    }
+    let addr = status.message().strip_prefix("Not Leader|")?.trim();
+    (!addr.is_empty()).then(|| addr.to_string())
+}
+
+/// Holds a reader to a rate: after each read it sleeps until the bytes read
+/// so far took at least bytes / rate seconds since the start.
+struct Pace {
+    bytes_per_sec: Option<u64>,
+    start: std::time::Instant,
+    bytes: u64,
+}
+
+impl Pace {
+    fn new(bytes_per_sec: Option<u64>) -> Self {
+        Pace {
+            bytes_per_sec,
+            start: std::time::Instant::now(),
+            bytes: 0,
+        }
+    }
+
+    fn read(&mut self, bytes: u64) {
+        let Some(rate) = self.bytes_per_sec.filter(|r| *r > 0) else {
+            return;
+        };
+        self.bytes += bytes;
+        let due = std::time::Duration::from_secs_f64(self.bytes as f64 / rate as f64);
+        if let Some(wait) = due.checked_sub(self.start.elapsed()) {
+            std::thread::sleep(wait);
         }
     }
 }
@@ -2478,7 +2562,7 @@ mod tests {
             .move_block_to_cold("00000000-0000-4000-8000-000000000103")
             .await
             .unwrap();
-        assert!(server.scrub().is_empty());
+        assert!(server.scrub(None).is_empty());
 
         let flip = |path: std::path::PathBuf, at: usize| {
             let mut bytes = std::fs::read(&path).unwrap();
@@ -2499,7 +2583,7 @@ mod tests {
             cold_dir.path().join("00000000-0000-4000-8000-000000000103"),
             0,
         );
-        let mut corrupt = server.scrub();
+        let mut corrupt = server.scrub(None);
         corrupt.sort();
         assert_eq!(
             corrupt,
@@ -2793,7 +2877,7 @@ mod tests {
             [unsealed.to_string(), format!("{}.b3", unsealed)]
         );
         assert_eq!(server.fences.current("shard-1"), 3);
-        assert!(server.scrub().is_empty());
+        assert!(server.scrub(None).is_empty());
     }
 
     /// A repair replaces a corrupt copy only with the recorded bytes.
@@ -3217,6 +3301,132 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read(dir.path().join(id)).unwrap(), shards[0]);
+    }
+
+    /// A Config Server that answers FetchShardMap as the leader, or refuses
+    /// it naming `leader`; counts the requests.
+    struct FakeConfig {
+        leader: Option<String>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl crate::dfs::config_service_server::ConfigService for FakeConfig {
+        async fn fetch_shard_map(
+            &self,
+            _: tonic::Request<crate::dfs::FetchShardMapRequest>,
+        ) -> Result<tonic::Response<crate::dfs::FetchShardMapResponse>, Status> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match &self.leader {
+                Some(leader) => Err(Status::failed_precondition(format!(
+                    "Not Leader|{}",
+                    leader
+                ))),
+                None => Ok(tonic::Response::new(Default::default())),
+            }
+        }
+        async fn register_master(
+            &self,
+            _: tonic::Request<crate::dfs::RegisterMasterRequest>,
+        ) -> Result<tonic::Response<crate::dfs::RegisterMasterResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn shard_heartbeat(
+            &self,
+            _: tonic::Request<crate::dfs::ShardHeartbeatRequest>,
+        ) -> Result<tonic::Response<crate::dfs::ShardHeartbeatResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn begin_split(
+            &self,
+            _: tonic::Request<crate::dfs::BeginSplitRequest>,
+        ) -> Result<tonic::Response<crate::dfs::BeginSplitResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn decide_split(
+            &self,
+            _: tonic::Request<crate::dfs::DecideSplitRequest>,
+        ) -> Result<tonic::Response<crate::dfs::DecideSplitResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn get_split(
+            &self,
+            _: tonic::Request<crate::dfs::GetSplitRequest>,
+        ) -> Result<tonic::Response<crate::dfs::GetSplitResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+    }
+
+    async fn serve_config(fake: FakeConfig, tls: ClusterTls) -> String {
+        use crate::dfs::config_service_server::ConfigServiceServer;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tls.grpc_incoming(listener).unwrap();
+        tokio::spawn(
+            tls.grpc_server()
+                .add_service(ConfigServiceServer::new(fake))
+                .serve_with_incoming(incoming),
+        );
+        addr.to_string()
+    }
+
+    /// A follower's "Not Leader|addr" sends the request to the leader it
+    /// names, even one the ChunkServer was not given, and the next refresh
+    /// asks that leader first: the follower is asked once.
+    #[tokio::test]
+    async fn the_shard_map_is_fetched_from_the_config_leader() {
+        let pki = dfs_common::security::test_certs::TestPki::new();
+        let count = || Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (to_leader, to_follower) = (count(), count());
+        let leader = serve_config(
+            FakeConfig {
+                leader: None,
+                calls: to_leader.clone(),
+            },
+            pki.tls(&[Role::ConfigServer]),
+        )
+        .await;
+        let follower = serve_config(
+            FakeConfig {
+                leader: Some(leader),
+                calls: to_follower.clone(),
+            },
+            pki.tls(&[Role::ConfigServer]),
+        )
+        .await;
+        let dir = tempdir().unwrap();
+        let server = MyChunkServer::new(
+            dir.path().to_path_buf(),
+            None,
+            vec![follower],
+            pki.tls(&[Role::ChunkServer]),
+        );
+        server.refresh_shard_map().await.unwrap();
+        server.refresh_shard_map().await.unwrap();
+        use std::sync::atomic::Ordering::SeqCst;
+        assert_eq!(to_follower.load(SeqCst), 1);
+        assert_eq!(to_leader.load(SeqCst), 2);
+    }
+
+    /// With a rate, a scrub takes at least the bytes read / the rate.
+    #[tokio::test]
+    async fn the_scrubber_reads_at_most_its_rate() {
+        let dir = tempdir().unwrap();
+        let server = MyChunkServer::new(dir.path().to_path_buf(), None, vec![], test_tls());
+        for id in [
+            "00000000-0000-4000-8000-000000000001",
+            "00000000-0000-4000-8000-000000000002",
+        ] {
+            write_local(&server, id, &make_test_data(64 * 1024)).await;
+        }
+        let start = std::time::Instant::now();
+        assert!(server.scrub(Some(256 * 1024)).is_empty());
+        let took = start.elapsed();
+        assert!(
+            took >= std::time::Duration::from_millis(450),
+            "128 KiB at 256 KiB/s took {:?}",
+            took
+        );
     }
 
     async fn serve_on_tls(server: MyChunkServer, tls: ClusterTls) -> String {

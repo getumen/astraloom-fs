@@ -63,6 +63,16 @@ struct Args {
     /// Defaults to empty string (rack unknown).
     #[arg(long, default_value = "")]
     rack_id: String,
+
+    /// Seconds between the end of one scrub (every block read and checked
+    /// against its BLAKE3) and the start of the next. The first starts an
+    /// hour after the start, or after this if it is shorter.
+    #[arg(long, default_value_t = 7 * 24 * 3600)]
+    scrub_interval_secs: u64,
+
+    /// The most the scrubber reads, in MiB per second; 0 is no limit.
+    #[arg(long, default_value_t = 10)]
+    scrub_mib_per_sec: u64,
 }
 
 /// Limit for each Config Server / Master call made by the heartbeat loop.
@@ -119,10 +129,14 @@ async fn main() -> anyhow::Result<()> {
     // Start background scrubber
 
     let server_for_scrubber = chunk_server.clone();
+    let scrub_interval = std::time::Duration::from_secs(args.scrub_interval_secs);
+    let scrub_rate = (args.scrub_mib_per_sec > 0).then(|| args.scrub_mib_per_sec * 1024 * 1024);
     tokio::spawn(async move {
         MyChunkServer::run_background_scrubber(
             server_for_scrubber,
-            std::time::Duration::from_secs(60),
+            scrub_interval.min(std::time::Duration::from_secs(3600)),
+            scrub_interval,
+            scrub_rate,
         )
         .await;
     });
