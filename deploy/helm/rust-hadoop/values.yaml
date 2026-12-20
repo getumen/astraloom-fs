@@ -40,7 +40,11 @@ tls:
     renewBefore: 360h  # 15 days
     caDuration: 87600h # 10 years, for the chart's own CA
 
-# Enable multi-Raft sharding architecture
+# Run the Master shards after the first (metaserverShard2 and
+# extraMetaserverShards), each its own Raft group of Masters in its own pods.
+# A Master process serves one shard; this is not Multi-Raft (many groups per
+# process, created by splits): a split moves a range to a shard that already
+# runs. See DYNAMIC_SHARDING.md.
 sharding:
   enabled: true
 
