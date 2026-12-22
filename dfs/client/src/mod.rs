@@ -34,6 +34,7 @@ const TERM_AHEAD_BACKOFF: Duration = Duration::from_millis(500);
 const CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Time allowed to connect to a Master before trying the next one.
 const MASTER_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const PIPELINE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Time allowed for one metadata RPC; Masters answer in milliseconds when healthy.
 const MASTER_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -573,6 +574,32 @@ impl Client {
         self.tls.connect(&self.resolve_url(addr), server).await
     }
 
+    /// Connects to the first of `servers` that can be reached, and gives the
+    /// pipeline from there on. Nothing was sent to the ones before, so they
+    /// are skipped like a later server that fails (formal/tla/BlockWrite.tla).
+    /// The Master notices a dead server only after a while, and allocates
+    /// blocks to it until then.
+    async fn connect_pipeline<'a>(
+        &self,
+        servers: &'a [String],
+    ) -> anyhow::Result<(Channel, &'a [String])> {
+        let mut last = anyhow!("No chunk servers available");
+        for (i, server) in servers.iter().enumerate() {
+            let endpoint = self
+                .tls
+                .grpc_endpoint(&self.resolve_url(server), Role::ChunkServer)?
+                .connect_timeout(PIPELINE_CONNECT_TIMEOUT);
+            match endpoint.connect().await {
+                Ok(channel) => return Ok((channel, &servers[i..])),
+                Err(e) => {
+                    tracing::warn!("ChunkServer {} cannot be reached: {:?}", server, e);
+                    last = anyhow!(e).context(format!("ChunkServer {} cannot be reached", server));
+                }
+            }
+        }
+        Err(last)
+    }
+
     pub async fn list_files(&self, path: &str) -> anyhow::Result<Vec<String>> {
         let (response, _) = self
             .execute_rpc(Some(path), |mut client| {
@@ -910,9 +937,7 @@ impl Client {
         // Replicated: write through the pipeline of chunk_servers.
         let blake3 = integrity::hash(&buffer);
         let actual_size = buffer.len() as u64;
-        let channel = self
-            .connect_endpoint(&chunk_servers[0], Role::ChunkServer)
-            .await?;
+        let (channel, pipeline) = self.connect_pipeline(&chunk_servers).await?;
         let mut chunk_client =
             crate::dfs::chunk_server_service_client::ChunkServerServiceClient::with_interceptor(
                 channel,
@@ -925,7 +950,7 @@ impl Client {
             WriteBlockRequest {
                 block_id: block.block_id.clone(),
                 data: buffer,
-                next_servers: chunk_servers[1..].to_vec(),
+                next_servers: pipeline[1..].to_vec(),
                 expected_blake3: blake3.to_vec(),
                 shard_index: -1, // replicated
                 master_term,
@@ -937,7 +962,7 @@ impl Client {
             bail!("Failed to write block: {}", write_resp.error_message);
         }
         // Every replica computed the BLAKE3 of what it received.
-        let locations = acknowledged(&block.block_id, &chunk_servers, &write_resp, &blake3)?;
+        let locations = acknowledged(&block.block_id, pipeline, &write_resp, &blake3)?;
         if locations.len() < chunk_servers.len() {
             tracing::warn!(
                 "Block {} written to {}/{} replicas",
@@ -2524,6 +2549,40 @@ mod tests {
 
     // Right after a failover a ChunkServer may not know the new leader's
     // term yet: the write is retried, not failed.
+    #[tokio::test]
+    async fn a_pipeline_begins_at_the_first_server_that_can_be_reached() {
+        use dfs_common::security::{test_certs::TestPki, Role};
+        let pki = TestPki::new();
+        let tls = pki.tls(&[Role::ChunkServer]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = listener.local_addr().unwrap().to_string();
+        let incoming = tls.grpc_incoming(listener).unwrap();
+        tokio::spawn(
+            tls.grpc_server()
+                .add_service(ChunkServerServiceServer::new(TermAheadChunkServer {
+                    refusals: 0,
+                    writes: Default::default(),
+                }))
+                .serve_with_incoming(incoming),
+        );
+        // A port that was free a moment ago, and a name that does not exist.
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let down = free.local_addr().unwrap().to_string();
+        drop(free);
+        let gone = "stopped.invalid:50052".to_string();
+        let client = super::Client::new(vec![], vec![], pki.tls(&[Role::Client]));
+        for dead in [vec![], vec![down.clone()], vec![gone.clone(), down.clone()]] {
+            let mut servers = dead.clone();
+            servers.extend([up.clone(), gone.clone()]);
+            let (_, pipeline) = client.connect_pipeline(&servers).await.unwrap();
+            assert_eq!(pipeline, &servers[dead.len()..]);
+        }
+        let dead = [gone, down.clone()];
+        let none = client.connect_pipeline(&dead).await;
+        let error = format!("{:#}", none.unwrap_err());
+        assert!(error.contains(&down), "{error}");
+    }
+
     #[tokio::test]
     async fn a_write_refused_as_term_ahead_is_retried() {
         let (result, writes) = write_with_refusals(2).await;

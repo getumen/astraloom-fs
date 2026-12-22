@@ -139,8 +139,19 @@ pass "each of them now has 3 listed copies, all on disk"
 # its files and is back at once: the Master must find out by asking, and the
 # server must get its own copies back, since no other server can take them.
 docker stop dfs-chunkserver-extra2 >/dev/null
+# Nobody has noticed yet. The writes go on, also those whose pipeline begins
+# with the server that is gone.
+first=0
+for i in $(seq 1 12); do
+    docker exec "$CLIENT" "${CLI[@]}" put /data.bin "/replica_healing/gone$i" >"$WORK/put.log" 2>&1 ||
+        fail "a write failed after dfs-chunkserver-extra2 stopped: $(cat "$WORK/put.log")"
+    ! grep -q "dfs-chunkserver-extra2:50052 cannot be reached" "$WORK/put.log" || first=$((first + 1))
+done
+[ "$first" -gt 0 ] || fail "no pipeline began with the stopped server, so nothing was tested"
+pass "12 writes succeeded, $first of them past a stopped first server"
+# The Master of the shard that has /replica_healing.
 for _ in $(seq 1 30); do
-    docker logs --since 40s "$CLIENT" 2>&1 | grep -q "ChunkServer dfs-chunkserver-extra2:50052 is dead" && break
+    docker logs --since 40s dfs-master1-shard2 2>&1 | grep -q "ChunkServer dfs-chunkserver-extra2:50052 is dead" && break
     sleep 1
 done
 FILE="/replica_healing/three"
