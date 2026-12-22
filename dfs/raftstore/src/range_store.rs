@@ -12,8 +12,13 @@ pub type RangeId = u64;
 /// The range of a Master or Config Server process, which runs one group.
 pub const ONLY_RANGE: RangeId = 1;
 
+/// First byte of the keys of the Raft logs.
+const RAFT_KEYS: u8 = 1;
+/// First byte of the keys of the state machines (range_disk.rs).
+pub(crate) const STATE_KEYS: u8 = 2;
+
 /// One range's view of a database shared by all ranges of the node: every key
-/// is prefixed with the range's id. The id has a fixed length, so no key of
+/// is prefixed with a byte for the Raft logs and the range's id. The id has a fixed length, so no key of
 /// one range can be read as a key of another, and the ranges' keys do not
 /// interleave.
 #[derive(Clone)]
@@ -28,9 +33,15 @@ impl RangeStore {
         Self { db, range }
     }
 
-    fn key(&self, key: &[u8]) -> Vec<u8> {
-        [&self.range.to_be_bytes(), key].concat()
+    pub(crate) fn key(&self, key: &[u8]) -> Vec<u8> {
+        [&[RAFT_KEYS], &self.range.to_be_bytes()[..], key].concat()
     }
+}
+
+/// The range and the Raft key of a database key, if it is one of a Raft log.
+pub(crate) fn parse_key(key: &[u8]) -> Option<(RangeId, &[u8])> {
+    let (range, name) = key.strip_prefix(&[RAFT_KEYS])?.split_first_chunk::<8>()?;
+    Some((u64::from_be_bytes(*range), name))
 }
 
 impl RaftStore for RangeStore {
@@ -139,8 +150,8 @@ mod tests {
         // Every key belongs to one of them.
         for item in db.iterator(rocksdb::IteratorMode::Start) {
             let (key, _) = item.unwrap();
-            let id = u64::from_be_bytes(key[..8].try_into().unwrap());
-            assert!(id == a || id == b, "{key:?}");
+            let id = u64::from_be_bytes(key[1..9].try_into().unwrap());
+            assert!(key[0] == RAFT_KEYS && (id == a || id == b), "{key:?}");
         }
     }
 }

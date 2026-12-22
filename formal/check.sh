@@ -253,6 +253,73 @@ for variant in NoGrace:ReadsComplete GcRenameSource:Listed DropKept:Listed ReadS
     fi
 done
 
+java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/kv-propose" \
+    -config "$root/formal/tla/KvPropose.cfg" "$root/formal/tla/KvPropose.tla"
+for mode in NoLatch ReleaseEarly NoWait StaleTerm; do
+    set +e
+    java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/kv-propose-$mode" \
+        -config "$root/formal/tla/KvPropose-$mode.cfg" "$root/formal/tla/KvPropose.tla" > "$tmp/kv-propose-$mode.log" 2>&1
+    status=$?
+    set -e
+    cat "$tmp/kv-propose-$mode.log"
+    if [[ $status -ne 12 ]] || ! grep -Fq "Invariant NoLostUpdate is violated" "$tmp/kv-propose-$mode.log"; then
+        echo "Expected the $mode evaluation variant to violate NoLostUpdate (TLC exit 12)." >&2
+        exit 1
+    fi
+done
+
+java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/disk-state" \
+    -config "$root/formal/tla/DiskState.cfg" "$root/formal/tla/DiskState.tla"
+for variant in TwoWrites:AppliedOnce TwoDatabases:NothingMissing InstallInTwo:NothingMissing; do
+    mode=${variant%%:*}
+    invariant=${variant#*:}
+    set +e
+    java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/disk-state-$mode" \
+        -config "$root/formal/tla/DiskState-$mode.cfg" "$root/formal/tla/DiskState.tla" > "$tmp/disk-state-$mode.log" 2>&1
+    status=$?
+    set -e
+    cat "$tmp/disk-state-$mode.log"
+    if [[ $status -ne 12 ]] || ! grep -Fq "Invariant $invariant is violated" "$tmp/disk-state-$mode.log"; then
+        echo "Expected the $mode disk state variant to violate $invariant (TLC exit 12)." >&2
+        exit 1
+    fi
+done
+
+java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/round-sync" \
+    -config "$root/formal/tla/RoundSync.cfg" "$root/formal/tla/RoundSync.tla"
+for mode in SendEarly LeaveOut; do
+    set +e
+    java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/round-sync-$mode" \
+        -config "$root/formal/tla/RoundSync-$mode.cfg" "$root/formal/tla/RoundSync.tla" > "$tmp/round-sync-$mode.log" 2>&1
+    status=$?
+    set -e
+    cat "$tmp/round-sync-$mode.log"
+    if [[ $status -ne 12 ]] || ! grep -Fq "Invariant PromisesKept is violated" "$tmp/round-sync-$mode.log"; then
+        echo "Expected the $mode round variant to violate PromisesKept (TLC exit 12)." >&2
+        exit 1
+    fi
+done
+
+for model in RangeSplit SplitSnapshots SplitQuorum; do
+    java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/$model" \
+        -config "$root/formal/tla/$model.cfg" "$root/formal/tla/$model.tla"
+done
+for variant in "RangeSplit-NoVersion:12:Invariant RightState is violated" "RangeSplit-Overlap:12:Invariant OneOwner is violated" \
+    "RangeSplit-NoCreate:13:Temporal properties were violated" "SplitSnapshots-Old:13:Temporal properties were violated" \
+    "SplitQuorum-Jump:12:Invariant OnAMajority is violated" "SplitQuorum-LastOnly:12:Invariant OnAMajority is violated"; do
+    IFS=: read -r mode code message <<< "$variant"
+    set +e
+    java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/$mode" \
+        -config "$root/formal/tla/$mode.cfg" "$root/formal/tla/${mode%%-*}.tla" > "$tmp/$mode.log" 2>&1
+    status=$?
+    set -e
+    cat "$tmp/$mode.log"
+    if [[ $status -ne $code ]] || ! grep -Fq "$message" "$tmp/$mode.log"; then
+        echo "Expected $mode to fail: $message (TLC exit $code)." >&2
+        exit 1
+    fi
+done
+
 java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/client-dedup" \
     -config "$root/formal/tla/ClientDedup.cfg" "$root/formal/tla/ClientDedup.tla"
 for variant in NoTable:AppliedOnce NewSeq:AppliedOnce AckOwn:AnswersFirst NoStaleCheck:AppliedOnce; do
@@ -355,4 +422,4 @@ done
 # The code against the models: exhaustive state exploration on the Master's
 # real apply functions (see "Conformance with the code" in formal/README.md).
 CONFORMANCE_FULL=1 cargo test --release --locked --manifest-path "$root/Cargo.toml" \
-    -p dfs-metaserver --lib conformance -- --nocapture
+    -p dfs-metaserver -p raftstore --lib conformance -- --nocapture

@@ -9,6 +9,9 @@ How each check is tied to the code:
 | Verus: read bounds, `epoch.rs`, `fence.rs` | verifies the Rust code itself |
 | TLA+ `ObjectPut`, `ShardSplit`, `BlockLocations`, `Rename`, `RenameConcurrent`, `RenameSource`, `EcConvert`, `BlockGc`, `BucketDelete`, `BlockWrite`, `MovingBlocks`, `BlockAudit`, `RackSpread` | a conformance test explores the model's actions on the Master's real apply functions and checks the model's invariants (see each section) |
 | TLA+ `Raft` | a conformance test explores the model's actions on the Raft decision functions (`RaftCore`) of three nodes, checks the model's invariants, and reaches exactly as many states as TLC |
+| TLA+ `KvPropose` | a conformance test runs the model's steps on three `RaftCore`s and `RaftKv`'s state machine and checks the model's invariant; the state counts differ, because the model has only the leader's log |
+| TLA+ `DiskState` | a conformance test runs the model's steps on `RaftCore`, `RangeDisk` and RocksDB, cuts the write-ahead log for power failures, and reaches exactly as many states as TLC |
+| TLA+ `RoundSync`, `RangeSplit`, `SplitSnapshots`, `SplitQuorum` | a seeded simulation of the driver on real databases, not exhaustive (see their sections) |
 | TLA+ `RaftLiveness` | none: RaftNode's timing runs on real clocks; the model is kept in step with the code by hand (see its section) |
 | TLA+ `Epoch`, `ShardEpoch` | none: the models are abstractions, kept in step with the code by hand; `shard_term_divergence_test.sh` runs the case of `ShardEpoch-Shared.cfg` on the Docker cluster |
 | TLA+ `ClientDedup`, `ClientSessionExpiry` | none: the models abstract Raft to an ordered log (or to attempts applied in any order); unit tests in `sessions.rs` and `master.rs` replay their cases on the real code |
@@ -262,6 +265,71 @@ java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1
 Not modelled: racks, losing a copy after it was acknowledged, the healer, and removing the copies whose acknowledgement was lost.
 
 **Conformance with the code.** `dfs/metaserver/src/block_write_conformance.rs` completes each outcome of the pipeline with the Master's code: the CompleteFile handler's `check_min_replicas`, then `apply_master_command` for AllocateBlock and CompleteFile. It must reach TLC's 67 states. The pipeline there is the model's. The ChunkServers' pipeline runs in `a_write_names_only_servers_that_hold_the_block` (`chunkserver.rs`), with all 27 combinations of the model's three outcomes for the three servers after the first. A lost acknowledgement can hide the ones behind it, which the model allows: they then count as lost too.
+
+## TLC: evaluating a request before proposing it
+
+```sh
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/KvPropose.cfg formal/tla/KvPropose.tla
+```
+
+In the design of `docs/multi_raft.md` the leader of a range evaluates a request against its applied state and proposes the resulting writes. `KvPropose.tla` models read-modify-writes of one key over leader changes: a new leader keeps the committed entries, may keep or lose the others, and may have applied less than is committed. TLC checks `NoLostUpdate` (every committed request saw the committed one before it) for three requests and three terms in 2,893 distinct states. Each variant must violate it:
+
+- `KvPropose-NoLatch.cfg`: requests on one key are evaluated side by side.
+- `KvPropose-ReleaseEarly.cfg`: a request releases its latch once its entry is proposed, not once it is applied.
+- `KvPropose-NoWait.cfg`: a new leader evaluates before it has applied the first entry of its own term.
+- `KvPropose-StaleTerm.cfg`: a request evaluated in one term is proposed in a later one, by a node that lost its leadership and won it again. The first version of the model dropped such requests without saying that the code must.
+
+Not modelled: range epochs, requests on several keys, and exactly-once execution of retried requests (`ClientDedup.tla`).
+
+**Conformance with the code.** `dfs/raftstore/src/raft_kv/conformance.rs` explores every state of three `RaftCore`s with two requests and, in `formal/check.sh`, three terms (3,071,677 states; `cargo test` has two terms): elections, single AppendEntries exchanges, applying, evaluating after a confirmed ReadIndex, and proposing in the evaluated term, in any order, with deposed leaders that go on. It checks `NoLostUpdate` on what each node has committed. It fails if a request may be proposed in another term, if a read's index can be below the leader's NoOp, if the read does not wait for it, or if the latch is released at the proposal. The latches of `update` itself, `RaftNode`'s event loop and compaction are not in it; unit tests in `kv.rs` and `raft_kv.rs` run them.
+
+## TLC: a replica's state on disk
+
+```sh
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/DiskState.cfg formal/tla/DiskState.tla
+```
+
+`DiskState.tla` models one replica that keeps its state on disk beside its Raft log, over power failures. The log's writes are synced; applying an entry is not, and a failure loses any suffix of the unsynced writes. TLC checks `AppliedOnce` (the state is exactly the entries up to the applied index) and `NothingMissing` (the entries after it are still in the log) for four entries and two failures in 200 distinct states. Each variant must fail:
+
+- `DiskState-TwoWrites.cfg`: the applied index is written after the changes. `AppliedOnce` fails.
+- `DiskState-TwoDatabases.cfg`: the Raft log has a database of its own, so that cutting it can be durable before the state is. `NothingMissing` fails.
+- `DiskState-InstallInTwo.cfg`: a leader's snapshot moves the log's start before the state is replaced. `NothingMissing` fails.
+
+Not modelled: other replicas (`Raft.tla`, which is unchanged: a snapshot is still the state at the entry the log was cut at), and a disk that loses or changes synced data.
+
+**Conformance with the code.** `dfs/raftstore/src/range_disk/conformance.rs` runs a follower's `RaftCore` on `RangeDisk` and a real RocksDB, and reaches the same 200 states. A power failure is a copy of the database's files with the write-ahead log cut after some of the unsynced writes, or inside the last one. It checks every result of every step, also when it leads to a known state, and that a snapshot to send is the state at the cut. It fails if the applied index is a write of its own, if installing takes two writes, if applying bypasses the write-ahead log, or if the live state is sent as the snapshot.
+
+## TLC and simulation: many Raft groups in one round
+
+```sh
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/RoundSync.cfg formal/tla/RoundSync.tla
+```
+
+`Raft.tla` takes for granted that what a node tells others is on its disk. `MultiRaft` (`dfs/raftstore/src/multi.rs`) runs many groups on one database and makes one synced write per round for all of them, so this has to be shown. `RoundSync.tla` models it for three groups over two power failures: every group decides, one write stores the decisions, then the messages leave. TLC checks `PromisesKept` in 33,264 distinct states. `RoundSync-SendEarly.cfg` (messages leave before the write) and `RoundSync-LeaveOut.cfg` (the write leaves out a group) must violate it.
+
+**Simulation of the code.** `dfs/raftstore/src/multi/simulation.rs` runs three nodes with three ranges each on real databases, with a clock, a network and faults that come from a seed: messages are lost, repeated and reordered, nodes are cut off for longer than an election, clocks jump, and a power failure cuts the write-ahead log at any byte after the last sync. After every step it checks that replicas agree on every committed entry for good, that a range has one leader per term, that each state is what its entries make it, that no answered update is lost, and that reads are not stale. At the end every range must make progress again and its replicas must be equal. `cargo test` runs 40 seeds, `formal/check.sh` 2,000. It fails if nothing is synced before sending, if a batch can be proposed in another term than it was evaluated in, if reads are not confirmed by a majority, if an entry is skipped, and if messages are not sent again. The first versions missed three of these: they had too many faults for an election to happen while something waited.
+
+Unlike the conformance tests, a simulation is not exhaustive: it can miss a bug.
+
+The simulation leaves out the thread, the clock and the HTTP transport of `multi/node.rs`. `three_nodes_over_http_serve_split_and_restart` runs them on this machine: counters over a split and two restarts, without network faults.
+
+## TLC and simulation: splitting a range
+
+```sh
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/RangeSplit.cfg formal/tla/RangeSplit.tla
+```
+
+A split is an entry in the range's log; a replica that applies it makes its replica of the new range from the keys that are there. Three small models cover what can go wrong with replicas that are behind:
+
+- `RangeSplit.tla` follows one key that moves to the new range, over the logs of both ranges and snapshots of either. TLC checks `NoLostUpdate`, `OneOwner` (a key belongs to at most one replica on a node), `RightState`, and `AllCreated` (every node gets its replica of the new range) in 4,221 distinct states. Variants that must fail: `-NoVersion` (a write evaluated before the split is applied after it), `-Overlap` (a snapshot makes the new range's replica beside an old one that has its keys), `-NoCreate` (only the split entry makes it).
+- `SplitSnapshots.tla` has two splits in a row and one node that is behind. TLC checks `CatchesUp` in 37 distinct states. `-Old` must fail: a snapshot from before the second split overlaps the range that split made, and is refused for ever.
+- `SplitQuorum.tla` has the majorities. A replica that installs a snapshot from after a split jumps over it and loses its copy of the moved keys. TLC checks `OnAMajority` (once a split is committed, a majority has the new range's replica, or the entry that makes it) in 51,992 distinct states. `-Jump` (a snapshot is installed at once) and `-LastOnly` (it names only the last split) must fail.
+
+**How the last two came about.** `RangeSplit.tla` passed, and so did 40 seeds of the simulation. With 2,000 seeds, ranges were left on one node of three. The model had one split, and took the new range's log for committed without asking on how many nodes it is.
+
+**The code** runs in the simulation of the section above, which splits ranges all the while and compares every replica with a model of the ranges in the test. It fails for each variant above that the code can have, and if a restart forgets ranges that splits made. That the split is one write is tested by cutting the write-ahead log at every byte of it (`a_split_is_there_entirely_or_not_at_all`): the simulation did not hit that. There is no exhaustive conformance test of the split.
+
+Not modelled: merges, membership changes, and ChunkServers, whose fence of the new range starts at its first term.
 
 ## TLC: converting cold blocks to erasure coding
 

@@ -440,6 +440,14 @@ pub enum Event<C> {
         command: Command<C>,
         reply_tx: tokio::sync::oneshot::Sender<Result<(), Rejection>>,
     },
+    /// A SessionRequest to be appended only while this node leads in `term`,
+    /// for a command that was decided on what the node had applied in that
+    /// term (raft_kv.rs).
+    TermRequest {
+        term: u64,
+        command: Command<C>,
+        reply_tx: tokio::sync::oneshot::Sender<Result<(), Rejection>>,
+    },
     GetLeaderInfo {
         reply_tx: tokio::sync::oneshot::Sender<Option<String>>,
     },
@@ -552,7 +560,41 @@ pub trait RaftStore {
     /// and counts its own entries only after the write, so the model's
     /// assumption that a crash keeps them must hold across a power failure.
     fn write_batch(&self, pairs: Vec<(Vec<u8>, Vec<u8>)>, deletes: Vec<Vec<u8>>) -> Result<()>;
+
+    /// The log is cut at the entry that `meta` (a key and its value) names,
+    /// whose state machine is `data`: writes both and deletes `replaced`, as
+    /// one write_batch. A store that keeps the state machine itself ignores
+    /// `data`, and must have applied exactly up to that entry.
+    fn save_compaction(
+        &self,
+        meta: (Vec<u8>, Vec<u8>),
+        data: &[u8],
+        replaced: Vec<Vec<u8>>,
+    ) -> Result<()> {
+        self.write_batch(
+            vec![meta, (SNAPSHOT_DATA.to_vec(), data.to_vec())],
+            replaced,
+        )
+    }
+
+    /// The same for a leader's snapshot. A store that keeps the state machine
+    /// itself replaces it by `data`, in the same write.
+    fn save_install(
+        &self,
+        meta: (Vec<u8>, Vec<u8>),
+        data: &[u8],
+        replaced: Vec<Vec<u8>>,
+    ) -> Result<()> {
+        self.save_compaction(meta, data, replaced)
+    }
+
+    /// The state machine as of the entry the log was cut at last.
+    fn read_snapshot(&self) -> Result<Option<Vec<u8>>> {
+        self.get(SNAPSHOT_DATA)
+    }
 }
+
+const SNAPSHOT_DATA: &[u8] = b"snapshot_data";
 
 /// The options of every Raft write: synced, so the WAL reaches the disk
 /// before the write returns. A leader's batch of entries is one write, so
@@ -561,6 +603,14 @@ fn durable_write_options() -> rocksdb::WriteOptions {
     let mut options = rocksdb::WriteOptions::default();
     options.set_sync(true);
     options
+}
+
+/// Writes a batch that is durable when this returns.
+pub(crate) fn write_synced(db: &DB, batch: rocksdb::WriteBatch) -> Result<()> {
+    db.write_opt(batch, &durable_write_options())?;
+    #[cfg(test)]
+    crate::power_failure::synced(db);
+    Ok(())
 }
 
 impl RaftStore for DB {
@@ -576,7 +626,7 @@ impl RaftStore for DB {
         for (key, value) in pairs {
             batch.put(key, value);
         }
-        Ok(self.write_opt(batch, &durable_write_options())?)
+        write_synced(self, batch)
     }
 }
 
@@ -656,25 +706,22 @@ fn save_log_entries<C: Entry, S: RaftStore + ?Sized>(
 }
 
 /// Stores a snapshot, its metadata (with its configuration) and its state
-/// machine, and deletes the log entries in `replaced`, in one atomic batch: a
-/// crash in between would leave a state machine that does not match its
-/// index, or entries that do not follow the snapshot.
-fn save_snapshot<S: RaftStore + ?Sized>(
-    store: &S,
+/// machine, and deletes the log entries in `replaced`, in one atomic batch
+/// (`save`): a crash in between would leave a state machine that does not
+/// match its index, or entries that do not follow the snapshot.
+fn save_snapshot(
     meta: &SnapshotMeta,
-    data: &[u8],
     replaced: std::ops::RangeInclusive<usize>,
+    save: impl FnOnce((Vec<u8>, Vec<u8>), Vec<Vec<u8>>) -> Result<()>,
 ) {
-    let meta_bytes = serialize(meta, "the snapshot metadata");
-    persist(
-        store,
-        vec![
-            (b"snapshot_meta".to_vec(), meta_bytes),
-            (b"snapshot_data".to_vec(), data.to_vec()),
-        ],
-        replaced.map(log_key).collect(),
-        "the snapshot",
+    let meta = (
+        b"snapshot_meta".to_vec(),
+        serialize(meta, "the snapshot metadata"),
     );
+    if let Err(e) = save(meta, replaced.map(log_key).collect()) {
+        tracing::error!("Failed to persist the snapshot: {:#}; aborting", e);
+        std::process::abort();
+    }
 }
 
 fn load_snapshot_meta<S: RaftStore + ?Sized>(store: &S) -> Result<Option<SnapshotMeta>> {
@@ -1268,6 +1315,25 @@ impl<C: Entry> RaftCore<C> {
             .remove(&peer_id)
             .or_else(|| self.non_voting_members.get(&peer_id).cloned())?;
         self.peers.iter().position(|p| *p == addr)
+    }
+
+    /// After a restart: the state machine kept itself, up to entry `applied`,
+    /// which is therefore committed.
+    pub(crate) fn resume(&mut self, applied: usize) -> Result<()> {
+        anyhow::ensure!(
+            (self.last_included_index..=self.last_log_index()).contains(&applied),
+            "the state is at entry {}, but the log holds {} to {}",
+            applied,
+            self.last_included_index,
+            self.last_log_index()
+        );
+        self.commit_index = self.commit_index.max(applied);
+        Ok(())
+    }
+
+    /// Whether this node is the leader of `term`, now.
+    pub fn leads_in(&self, term: u64) -> bool {
+        self.role == Role::Leader && self.current_term == term
     }
 
     /// Registers a linearizable read on this leader. Its index is at least
@@ -2014,7 +2080,10 @@ impl<C: Entry> RaftCore<C> {
             last_included_term: term,
             config: config.clone(),
         };
-        save_snapshot(store, &meta, data, (self.last_included_index + 1)..=index);
+        let replaced = (self.last_included_index + 1)..=index;
+        save_snapshot(&meta, replaced, |meta, replaced| {
+            store.save_compaction(meta, data, replaced)
+        });
 
         let new_log_start = index - self.last_included_index + 1;
         let rest = self.log[new_log_start..].to_vec();
@@ -2043,7 +2112,7 @@ impl<C: Entry> RaftCore<C> {
         let meta =
             load_snapshot_meta(store)?.ok_or_else(|| anyhow::anyhow!("No snapshot stored"))?;
         let data = store
-            .get(b"snapshot_data")
+            .read_snapshot()
             .context("Failed to read the snapshot")?
             .ok_or_else(|| anyhow::anyhow!("No snapshot stored"))?;
         Ok(InstallSnapshotArgs {
@@ -2105,7 +2174,9 @@ impl<C: Entry> RaftCore<C> {
                         vec![],
                     )
                 };
-                save_snapshot(store, &meta, &args.data, replaced);
+                save_snapshot(&meta, replaced, |meta, replaced| {
+                    store.save_install(meta, &args.data, replaced)
+                });
                 self.last_included_index = index;
                 self.last_included_term = args.last_included_term;
                 self.log = vec![LogEntry {
@@ -2471,6 +2542,63 @@ pub fn check_raft_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Loads the persisted term, vote, log and the start of the log. Any unreadable
+/// entry is an error: defaulting a term or vote would break Raft safety (a node
+/// could vote twice in a term), and dropping a log entry would lose committed
+/// state.
+pub fn load_raft_state<C: Entry, S: RaftStore + ?Sized>(db: &S) -> Result<PersistedState<C>> {
+    let term = match db.get(b"term").context("Failed to read term")? {
+        Some(val) => u64::from_be_bytes(
+            val.as_slice()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("Corrupted term ({} bytes)", val.len()))?,
+        ),
+        None => 0,
+    };
+    let voted_for = match db.get(b"vote").context("Failed to read vote")? {
+        Some(val) => {
+            Some(usize::from_be_bytes(val.as_slice().try_into().map_err(
+                |_| anyhow::anyhow!("Corrupted vote ({} bytes)", val.len()),
+            )?))
+        }
+        None => None,
+    };
+
+    let (last_included_index, last_included_term, snapshot_config) = match load_snapshot_meta(db)? {
+        Some(meta) => (
+            meta.last_included_index,
+            meta.last_included_term,
+            Some(meta.config),
+        ),
+        None => (0, 0, None),
+    };
+
+    let mut log = vec![LogEntry {
+        term: last_included_term,
+        command: Command::NoOp,
+    }];
+    let mut index = last_included_index + 1;
+    while let Some(val) = db
+        .get(format!("log:{}", index).as_bytes())
+        .with_context(|| format!("Failed to read log entry {}", index))?
+    {
+        log.push(
+            serde_json::from_slice::<LogEntry<C>>(&val)
+                .with_context(|| format!("Corrupted log entry {}", index))?,
+        );
+        index += 1;
+    }
+
+    Ok((
+        term,
+        voted_for,
+        log,
+        last_included_index,
+        last_included_term,
+        snapshot_config,
+    ))
+}
+
 impl<M: StateMachine> RaftNode<M> {
     /// The configuration a node starts with when its log and snapshot have
     /// none: the initial members of a new cluster (its peers and itself),
@@ -2604,73 +2732,22 @@ impl<M: StateMachine> RaftNode<M> {
         None
     }
 
-    /// Loads the persisted term, vote, snapshot and log. Any unreadable entry
-    /// is an error: defaulting a term or vote would break Raft safety (a node
-    /// could vote twice in a term), and dropping a snapshot or log entry would
-    /// lose committed state.
+    /// Loads the persisted Raft state (`load_raft_state`), and the state
+    /// machine of its snapshot into `app_state`.
     pub fn load_state<S: RaftStore + ?Sized>(
         db: &S,
         app_state: &Arc<Mutex<M>>,
     ) -> Result<PersistedState<M::Command>> {
-        let term = match db.get(b"term").context("Failed to read term")? {
-            Some(val) => u64::from_be_bytes(
-                val.as_slice()
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("Corrupted term ({} bytes)", val.len()))?,
-            ),
-            None => 0,
-        };
-        let voted_for = match db.get(b"vote").context("Failed to read vote")? {
-            Some(val) => {
-                Some(usize::from_be_bytes(val.as_slice().try_into().map_err(
-                    |_| anyhow::anyhow!("Corrupted vote ({} bytes)", val.len()),
-                )?))
-            }
-            None => None,
-        };
-
-        let (last_included_index, last_included_term, snapshot_config) =
-            match load_snapshot_meta(db)? {
-                Some(meta) => {
-                    let data = db
-                        .get(b"snapshot_data")
-                        .context("Failed to read snapshot data")?
-                        .ok_or_else(|| anyhow::anyhow!("Snapshot metadata without data"))?;
-                    let state = M::restore(&data).context("Corrupted snapshot data")?;
-                    *app_state.lock().expect("Mutex poisoned") = state;
-                    (
-                        meta.last_included_index,
-                        meta.last_included_term,
-                        Some(meta.config),
-                    )
-                }
-                None => (0, 0, None),
-            };
-
-        let mut log = vec![LogEntry {
-            term: last_included_term,
-            command: Command::NoOp,
-        }];
-        let mut index = last_included_index + 1;
-        while let Some(val) = db
-            .get(format!("log:{}", index).as_bytes())
-            .with_context(|| format!("Failed to read log entry {}", index))?
-        {
-            log.push(
-                serde_json::from_slice::<LogEntry<M::Command>>(&val)
-                    .with_context(|| format!("Corrupted log entry {}", index))?,
-            );
-            index += 1;
+        let persisted = load_raft_state(db)?;
+        if persisted.5.is_some() {
+            let data = db
+                .read_snapshot()
+                .context("Failed to read snapshot data")?
+                .ok_or_else(|| anyhow::anyhow!("Snapshot metadata without data"))?;
+            *app_state.lock().expect("Mutex poisoned") =
+                M::restore(&data).context("Corrupted snapshot data")?;
         }
-
-        Ok((
-            term,
-            voted_for,
-            log,
-            last_included_index,
-            last_included_term,
-            snapshot_config,
-        ))
+        Ok(persisted)
     }
 
     fn check_read_indices(&mut self) {
@@ -3089,9 +3166,9 @@ impl<M: StateMachine> RaftNode<M> {
 
         for event in events {
             match event {
-                Event::ClientRequest { .. } | Event::SessionRequest { .. } => {
-                    client_requests.push(event)
-                }
+                Event::ClientRequest { .. }
+                | Event::SessionRequest { .. }
+                | Event::TermRequest { .. } => client_requests.push(event),
                 other => other_events.push(other),
             }
         }
@@ -3126,6 +3203,19 @@ impl<M: StateMachine> RaftNode<M> {
                 Event::SessionRequest { command, reply_tx } => {
                     commands.push(command);
                     reply_txs.push(PendingReply::Session(reply_tx));
+                }
+                Event::TermRequest {
+                    term,
+                    command,
+                    reply_tx,
+                } => {
+                    let reply = PendingReply::Session(reply_tx);
+                    if self.core.leads_in(term) {
+                        commands.push(command);
+                        reply_txs.push(reply);
+                    } else {
+                        reply.failed(self.core.current_leader_address.clone(), false);
+                    }
                 }
                 _ => {}
             }
@@ -3165,7 +3255,9 @@ impl<M: StateMachine> RaftNode<M> {
                     let _ = tx.send(response);
                 }
             }
-            event @ (Event::ClientRequest { .. } | Event::SessionRequest { .. }) => {
+            event @ (Event::ClientRequest { .. }
+            | Event::SessionRequest { .. }
+            | Event::TermRequest { .. }) => {
                 self.handle_client_requests(vec![event]).await?;
             }
             Event::GetLeaderInfo { reply_tx } => {
