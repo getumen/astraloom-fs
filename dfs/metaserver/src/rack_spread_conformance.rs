@@ -115,6 +115,7 @@ impl World {
                     location: command.target_chunk_server_address,
                     replaces_location: command.replaces_location,
                     command_id: command.command_id,
+                    copy_name: 0,
                 };
                 apply_master_command(
                     &mut w.master,

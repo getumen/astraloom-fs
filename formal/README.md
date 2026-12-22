@@ -13,7 +13,7 @@ How each check is tied to the code:
 | TLA+ `DiskState` | a conformance test runs the model's steps on `RaftCore`, `RangeDisk` and RocksDB, cuts the write-ahead log for power failures, and reaches exactly as many states as TLC |
 | TLA+ `RoundSync`, `RangeSplit`, `SplitSnapshots`, `SplitQuorum` | a seeded simulation of the driver on real databases, not exhaustive (see their sections) |
 | TLA+ `RenameLock` | `meta::rename::conformance` (`dfs/metaserver/src/meta/rename/conformance.rs`) |
-| TLA+ `CopyNames` | none yet: the design is not implemented |
+| TLA+ `CopyNames` | `meta::change::conformance` (`dfs/metaserver/src/meta/change/conformance.rs`), for the metadata's part |
 | TLA+ `BucketClose` | `meta::bucket::conformance` (`dfs/metaserver/src/meta/bucket/conformance.rs`) |
 | TLA+ `RequestRecord` | `meta::conformance` (`dfs/metaserver/src/meta/conformance.rs`) |
 | TLA+ `RaftLiveness` | none: RaftNode's timing runs on real clocks; the model is kept in step with the code by hand (see its section) |
@@ -396,7 +396,7 @@ java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1
 - `CopyNames-LastName.cfg`: a late command gives a copy a lower name.
 - `CopyNames-AnyVersion.cfg`: a report is recorded in any version.
 
-Not modelled: copies that vanish or go bad, and EC shards. The code does not do this yet, so there is no conformance test.
+Not modelled: copies that vanish or go bad, and EC shards. `meta::change::conformance` runs `Change::Copied` (`dfs/metaserver/src/meta/change.rs`), which records copies and says which one to delete, through every reachable state and must reach the same number. The rules of the ChunkServer (never a lower name, delete only by name) are written in that test; the ChunkServer's own (`copy_name.rs`) are tested for every name by `a_copy_keeps_the_highest_name_and_is_deleted_by_it`. **The Master does not use names yet**: its commands have none, so every copy has the name 0 and a DELETE is for any copy, as before.
 
 ## TLC: converting cold blocks to erasure coding
 

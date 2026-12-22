@@ -161,6 +161,22 @@ test_shard_isolation() {
     else
         fail "shard1 did not recover after healing"
     fi
+
+    # Cut off for longer than 15 seconds, the Master took every ChunkServer for
+    # dead. It takes writes again once two of them have reported.
+    local recovered=""
+    for i in $(seq 1 30); do
+        if write_file "/z_np_healed$i.txt" "healed" 2>/dev/null; then
+            recovered=$i
+            break
+        fi
+        sleep 1
+    done
+    if [ -n "$recovered" ] && read_back "/z_np_healed$recovered.txt" "healed"; then
+        pass "shard1 takes writes again after healing (attempt $recovered)"
+    else
+        fail "shard1 took no writes within 30 attempts after healing"
+    fi
 }
 
 # Test 2: latency on shard1's master must slow its RPCs but not break them.

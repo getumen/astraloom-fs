@@ -3,6 +3,7 @@ pub mod dfs {
 }
 
 pub mod chunkserver;
+mod copy_name;
 mod epoch;
 mod fence;
 mod read_bounds;

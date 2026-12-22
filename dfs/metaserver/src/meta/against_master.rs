@@ -14,7 +14,7 @@
 //! here, so none are sent. Both answer a repeated request differently, so every
 //! request is new.
 
-use super::change::{change, Change};
+use super::change::{change, Change, Changed};
 use super::*;
 use crate::dfs::{write_precondition::Condition, ComposePart};
 use crate::master::{MasterState, TransactionRecord, TxState};
@@ -345,6 +345,14 @@ impl Both {
             0..=1 => {
                 let location = self.pick(&["s1", "s2", "s3", "s4"]).to_string();
                 let replaces = self.pick(&["s1", "s2", "s3", ""]).to_string();
+                let blocks = new.iter().flat_map(|f| &f.blocks);
+                let block = blocks.clone().find(|b| b.block_id == block_id);
+                let block = block.cloned().unwrap_or_default();
+                if block.locations.contains(&location)
+                    || !(replaces.is_empty() || block.locations.contains(&replaces))
+                {
+                    return; // the Master records these reports, too
+                }
                 let command = MasterCommand::UpdateBlockLocation {
                     block_id: block_id.clone(),
                     location: location.clone(),
@@ -353,6 +361,7 @@ impl Both {
                 };
                 let own = Change::Copied {
                     block_id,
+                    version: block.locations_version,
                     location,
                     replaces,
                 };
@@ -419,7 +428,14 @@ impl Both {
             "read" => old.is_some(),
             _ => outcome.expect("an outcome").is_ok(),
         };
-        assert_eq!(self.apply(&path, own), ok, "{context}");
+        // One more copy is recorded by both, but the Master's outcome says that
+        // none was replaced.
+        let changed = self.apply(&path, own);
+        let done = match name {
+            "copied" => matches!(changed, Changed::Replaced { .. }),
+            _ => changed == Changed::Yes,
+        };
+        assert_eq!(done, ok, "{context}: {changed:?}");
         if let (true, Some(block)) = (ok, replicated) {
             // What the Master does in memory (`ec_converted`).
             self.old.garbage.insert(block.block_id, block.locations);
@@ -428,7 +444,7 @@ impl Both {
         assert_eq!(self.old_state(), self.new_state(), "{context}");
     }
 
-    fn apply(&mut self, path: &str, own: Change) -> bool {
+    fn apply(&mut self, path: &str, own: Change) -> Changed {
         let (batch, done) = change(&self.new.now(), path, own, self.n).unwrap();
         self.new.apply(batch);
         done
@@ -536,6 +552,11 @@ impl Both {
         let (mut files, mut writes) = (Files::new(), Files::new());
         for mut file in reader.list("", "", 99).unwrap() {
             file.generation = 0;
+            for block in &mut file.blocks {
+                // Only here.
+                block.locations_version = 0;
+                block.copy_names.clear();
+            }
             files.insert(file.path.clone(), file);
         }
         for path in PATHS {

@@ -6169,6 +6169,7 @@ mod tests {
                 ec_data_shards: 0,
                 ec_parity_shards: 0,
                 original_size: 0,
+                ..Default::default()
             }],
             etag_md5: "".into(),
             created_at_ms: 0,
@@ -6300,6 +6301,7 @@ mod tests {
                     ec_data_shards: 0,
                     ec_parity_shards: 0,
                     original_size: 0,
+                    ..Default::default()
                 }],
                 etag_md5: String::new(),
                 created_at_ms: 0,
@@ -6594,6 +6596,7 @@ mod tests {
                     ec_data_shards: 0,
                     ec_parity_shards: 0,
                     original_size: 0,
+                    ..Default::default()
                 }],
                 etag_md5: String::new(),
                 created_at_ms: 0,
@@ -6646,6 +6649,7 @@ mod tests {
                     ec_data_shards: 0,
                     ec_parity_shards: 0,
                     original_size: 0,
+                    ..Default::default()
                 }],
                 etag_md5: String::new(),
                 created_at_ms: 0,
@@ -7070,6 +7074,7 @@ mod tests {
                     ec_data_shards: 4,
                     ec_parity_shards: 2,
                     original_size: 100,
+                    ..Default::default()
                 }],
                 etag_md5: "".to_string(),
                 created_at_ms: 0,

@@ -129,6 +129,7 @@ async fn grpc_checks_the_role_of_the_caller() {
                     master_term: 0,
                     shard_id: "shard-1".into(),
                     restore: false,
+                    copy_name: 0,
                 })
                 .await
                 .map(|_| ())

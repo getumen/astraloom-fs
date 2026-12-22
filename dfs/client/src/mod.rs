@@ -2691,6 +2691,7 @@ mod tests {
             ec_data_shards: 0,
             ec_parity_shards: 0,
             original_size: 0,
+            ..Default::default()
         };
         let result = client.fetch_single_block(&block).await;
         assert!(result.is_err());
@@ -2723,6 +2724,7 @@ mod tests {
             ec_data_shards: 0,
             ec_parity_shards: 0,
             original_size: 0,
+            ..Default::default()
         };
         // Should fail gracefully (not panic) even with hedge enabled
         let result = client.fetch_single_block(&block).await;
@@ -2742,6 +2744,7 @@ mod tests {
             ec_data_shards: 0,
             ec_parity_shards: 0,
             original_size: 0,
+            ..Default::default()
         };
         let result = client.fetch_single_block(&block).await;
         assert!(result.is_err());

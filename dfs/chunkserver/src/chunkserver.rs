@@ -1,3 +1,4 @@
+use crate::copy_name;
 use crate::dfs::chunk_server_service_server::ChunkServerService;
 use crate::dfs::{ReadBlockRequest, ReadBlockResponse, WriteBlockRequest, WriteBlockResponse};
 use std::fs;
@@ -117,6 +118,8 @@ impl MyChunkServer {
         for dir in std::iter::once(&storage_dir).chain(cold_storage_dir.as_ref()) {
             recover_storage(dir).expect("Failed to recover the block files");
         }
+        recover_names(&storage_dir, cold_storage_dir.as_deref())
+            .expect("Failed to recover the names of the copies");
 
         // Filled from the Config Servers.
         let shard_map = Arc::new(Mutex::new(ShardMap::new()));
@@ -383,6 +386,18 @@ impl MyChunkServer {
         term: u64,
         block_id: &str,
     ) -> std::io::Result<bool> {
+        self.delete_copy(shard_id, term, block_id, None).await
+    }
+
+    /// Like `delete_block`, but with a `name` only the copy that has it: a
+    /// newer one stays, and that is Ok(true), too (copy_name.rs).
+    pub async fn delete_copy(
+        &self,
+        shard_id: &str,
+        term: u64,
+        block_id: &str,
+        name: Option<u64>,
+    ) -> std::io::Result<bool> {
         check_ids(shard_id, block_id).map_err(invalid_input)?;
         let Some(fence) = self.fences.get(shard_id) else {
             tracing::warn!(
@@ -407,9 +422,22 @@ impl MyChunkServer {
             }
         };
         let _block = self.block_lock(block_id).lock().await;
+        if let Some(name) = name {
+            let held = copy_name::read(&self.storage_dir, block_id)?;
+            if held != name {
+                tracing::info!(
+                    "A DELETE of copy {} of block {} does nothing to copy {}",
+                    name,
+                    block_id,
+                    held
+                );
+                return Ok(true);
+            }
+        }
         if let Ok(mut cache) = self.block_cache.lock() {
             cache.pop(block_id);
         }
+        let (names, id) = (self.storage_dir.clone(), block_id.to_string());
         let mut paths = vec![
             self.storage_dir.join(block_id),
             self.storage_dir.join(format!("{}.b3", block_id)),
@@ -427,6 +455,7 @@ impl MyChunkServer {
                     Err(e) => return Err(e),
                 }
             }
+            copy_name::remove(&names, &id)?;
             Ok(true)
         })
         .await
@@ -542,6 +571,28 @@ impl MyChunkServer {
         (root, file)
     }
 
+    /// Gives the copy of `block_id` that is `held`, or is to be written next,
+    /// its name. One with a higher name keeps it: the command is an old one.
+    /// The caller holds the block's lock.
+    async fn name_copy(&self, block_id: &str, name: u64, held: bool) -> Result<(), Status> {
+        let (dir, id) = (self.storage_dir.clone(), block_id.to_string());
+        let named = tokio::task::spawn_blocking(move || {
+            let now = copy_name::read(&dir, &id)?;
+            if held && now > name {
+                return Ok(Err(now));
+            }
+            copy_name::write(&dir, &id, name).map(Ok)
+        });
+        let named = named.await.map_err(|e| Status::internal(e.to_string()))?;
+        named
+            .map_err(|e: std::io::Error| Status::internal(e.to_string()))?
+            .map_err(|now| {
+                Status::failed_precondition(format!(
+                    "NEWER_COPY: this server holds copy {now} of block {block_id}, not older than {name}"
+                ))
+            })
+    }
+
     /// The creation of `block_id` with `data`, whose writer sent the BLAKE3
     /// `expected` (with `replace`, the restore of a corrupt copy, see
     /// `DiskWrite`); and the BLAKE3 this server computed of `data`.
@@ -653,7 +704,7 @@ impl MyChunkServer {
     /// (`Exists`), unless `restore` (a REPLICATE: `expected` is the Master's
     /// record): then a copy with `expected` is kept as it is (`Written`), and
     /// one without it, being corrupt, is replaced by `data`, which must have
-    /// `expected`.
+    /// `expected`. The number in `restore` is the name of the copy.
     async fn write_fenced(
         &self,
         shard_id: &str,
@@ -661,7 +712,7 @@ impl MyChunkServer {
         block_id: &str,
         data: &[u8],
         expected: &[u8],
-        restore: bool,
+        restore: Option<u64>,
     ) -> Result<(WriteOutcome, Hash), Status> {
         // A monotonic snapshot is sufficient to reject a stale request early;
         // admission still rechecks under the gate before any disk mutation.
@@ -687,15 +738,18 @@ impl MyChunkServer {
         };
         let expected = integrity::parse(expected)
             .ok_or_else(|| Status::invalid_argument("expected_blake3 must be 32 bytes"))?;
-        let _block = if restore {
+        let _block = if restore.is_some() {
             Some(self.block_lock(block_id).lock().await)
         } else {
             None
         };
         // The hot tier is checked atomically when the block is created.
         let replace = self.holds(block_id);
+        if let Some(name) = restore {
+            self.name_copy(block_id, name, replace).await?;
+        }
         if replace {
-            if !restore {
+            if restore.is_none() {
                 return Ok((WriteOutcome::Exists, expected));
             }
             let server = self.clone();
@@ -750,7 +804,7 @@ impl MyChunkServer {
         data: Vec<u8>,
         expected: Vec<u8>,
         next_servers: Vec<String>,
-        restore: bool,
+        restore: Option<u64>,
     ) -> Result<Result<Stored, String>, Status> {
         let (outcome, actual) = self
             .write_fenced(&shard_id, master_term, &block_id, &data, &expected, restore)
@@ -786,6 +840,7 @@ impl MyChunkServer {
                 master_term,
                 shard_id: shard_id.clone(),
                 restore: false,
+                copy_name: 0,
             };
             match self
                 .forward_block(&request_id, next_server, replicate_req)
@@ -1076,6 +1131,7 @@ impl MyChunkServer {
         block_id: &str,
         target_addr: &str,
         expected: &[u8],
+        copy_name: u64,
     ) -> Result<(), String> {
         check_ids(issuer.shard_id, block_id)?;
         let expected = integrity::parse(expected)
@@ -1119,6 +1175,7 @@ impl MyChunkServer {
             master_term: issuer.term,
             shard_id: issuer.shard_id.to_string(),
             restore: true,
+            copy_name,
         });
 
         let resp = client
@@ -1370,6 +1427,7 @@ impl MyChunkServer {
     /// shards with the BLAKE3 the Master recorded (`shard_hashes`, one per
     /// shard) are used, and the reconstructed shard is written only if it
     /// has its recorded BLAKE3.
+    #[allow(clippy::too_many_arguments)]
     pub async fn reconstruct_ec_shard(
         &self,
         block_id: String,
@@ -1378,6 +1436,7 @@ impl MyChunkServer {
         parity_shards: usize,
         sources: Vec<String>, // one address per shard slot; empty = unavailable
         record: EcRecord,
+        copy_name: u64,
     ) -> anyhow::Result<()> {
         ids::check_block_id(&block_id).map_err(anyhow::Error::msg)?;
         let block_hash = integrity::parse(&record.blake3).ok_or_else(|| {
@@ -1469,6 +1528,10 @@ impl MyChunkServer {
         let shard_data = opt_shards[shard_index]
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Shard {} still None after reconstruct", shard_index))?;
+        let _block = self.block_lock(&block_id).lock().await;
+        if !self.holds(&block_id) {
+            self.name_copy(&block_id, copy_name, false).await?;
+        }
         self.create_unfenced(&block_id, shard_data, shard_hashes[shard_index])
             .await
             .map_err(|e| anyhow::anyhow!("Failed to write reconstructed shard: {}", e))?;
@@ -1635,6 +1698,23 @@ fn recover_storage(dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Removes the names of copies that are not there.
+fn recover_names(hot: &std::path::Path, cold: Option<&std::path::Path>) -> std::io::Result<()> {
+    for entry in fs::read_dir(hot)? {
+        let name = entry?.file_name();
+        let block_id = name
+            .to_str()
+            .and_then(|n| n.strip_suffix(copy_name::SUFFIX));
+        let Some(block_id) = block_id.filter(|id| ids::is_block_id(id)) else {
+            continue;
+        };
+        if !hot.join(block_id).exists() && !cold.is_some_and(|c| c.join(block_id).exists()) {
+            copy_name::remove(hot, block_id)?;
+        }
+    }
+    Ok(())
+}
+
 /// What the Master recorded for an EC block (RECONSTRUCT_EC_SHARD): the
 /// BLAKE3 of the block's data and of each of its k+m shards, and the size of
 /// the data.
@@ -1715,7 +1795,7 @@ impl ChunkServerService for MyChunkServer {
                     req.data,
                     req.expected_blake3,
                     req.next_servers,
-                    false,
+                    None,
                 )
                 .await?;
             Ok(Response::new(match stored {
@@ -1871,7 +1951,7 @@ impl ChunkServerService for MyChunkServer {
                     req.data,
                     req.expected_blake3,
                     req.next_servers,
-                    req.restore,
+                    req.restore.then_some(req.copy_name),
                 )
                 .await?;
             Ok(Response::new(match stored {
@@ -2243,6 +2323,7 @@ mod tests {
                 master_term: u64::MAX,
                 shard_id: "shard-1".into(),
                 restore: false,
+                copy_name: 0,
             }))
             .await
             .unwrap_err();
@@ -3267,6 +3348,97 @@ mod tests {
         );
     }
 
+    /// The two rules of formal/tla/CopyNames.tla, for every name that a copy
+    /// here can have and every name in a command: a copy never gets a lower
+    /// name, and a DELETE is for a name.
+    #[tokio::test]
+    async fn a_copy_keeps_the_highest_name_and_is_deleted_by_it() {
+        let id = "00000000-0000-4000-8000-000000000021";
+        for held in [None, Some(0), Some(1), Some(2), Some(3)] {
+            for name in 0..=3 {
+                let dir = tempfile::TempDir::new().unwrap();
+                let server = MyChunkServer::new(dir.path().to_path_buf(), None, vec![], test_tls());
+                server.observe_master_term("shard-1", 1).await;
+                let copy = |copy_name| {
+                    server.replicate_block(Request::new(crate::dfs::ReplicateBlockRequest {
+                        block_id: id.into(),
+                        data: b"data".to_vec(),
+                        next_servers: vec![],
+                        expected_blake3: blake(b"data"),
+                        master_term: 1,
+                        shard_id: "shard-1".into(),
+                        restore: true,
+                        copy_name,
+                    }))
+                };
+                let now = || {
+                    let held = dir.path().join(id).exists();
+                    held.then(|| copy_name::read(dir.path(), id).unwrap())
+                };
+                if let Some(held) = held {
+                    // The write of a client gives no name.
+                    write_local(&server, id, b"data").await;
+                    copy(held).await.unwrap();
+                }
+                assert_eq!(now(), held);
+
+                let newer = held.is_some_and(|held| held > name);
+                assert_eq!(copy(name).await.is_err(), newer, "{name} onto {held:?}");
+                let kept = if newer { held } else { Some(name) };
+                assert_eq!(now(), kept, "{name} onto {held:?}");
+
+                for other in (0..=4).filter(|n| Some(*n) != kept) {
+                    assert!(server
+                        .delete_copy("shard-1", 1, id, Some(other))
+                        .await
+                        .unwrap());
+                    assert_eq!(now(), kept, "a DELETE of {other}");
+                }
+                assert!(server.delete_copy("shard-1", 1, id, kept).await.unwrap());
+                assert_eq!(now(), None);
+                assert_eq!(
+                    std::fs::read_dir(dir.path())
+                        .unwrap()
+                        .filter(|e| {
+                            e.as_ref()
+                                .unwrap()
+                                .file_name()
+                                .to_str()
+                                .unwrap()
+                                .starts_with(id)
+                        })
+                        .count(),
+                    0,
+                    "nothing is left"
+                );
+            }
+        }
+    }
+
+    /// Names are found again after a restart, also those of cold blocks. One
+    /// without a copy, from a power failure, is not.
+    #[test]
+    fn names_of_copies_survive_a_restart() {
+        let (hot, cold) = (
+            tempfile::TempDir::new().unwrap(),
+            tempfile::TempDir::new().unwrap(),
+        );
+        let id = |n: u8| format!("00000000-0000-4000-8000-0000000000{n:02}");
+        for (n, dir) in [(1, Some(&hot)), (2, Some(&cold)), (3, None)] {
+            if let Some(dir) = dir {
+                std::fs::write(dir.path().join(id(n)), b"data").unwrap();
+            }
+            copy_name::write(hot.path(), &id(n), 7).unwrap();
+        }
+        let start = || {
+            let (hot, cold) = (hot.path().to_path_buf(), cold.path().to_path_buf());
+            MyChunkServer::new(hot, Some(cold), vec![], test_tls())
+        };
+        drop(start());
+        let names = [1, 2, 3].map(|n| copy_name::read(hot.path(), &id(n)).unwrap());
+        assert_eq!(names, [7, 7, 0]);
+    }
+
     // A DELETE from an old leader must not remove a copy once a newer term is
     // known (a newer leader may have placed that copy here).
     #[tokio::test]
@@ -3523,7 +3695,7 @@ mod tests {
             );
             assert!(server.move_block_to_cold(id).await.is_err(), "{}", id);
             assert!(server
-                .initiate_replication(issuer, id, "127.0.0.1:1", &[0; 32])
+                .initiate_replication(issuer, id, "127.0.0.1:1", &[0; 32], 0)
                 .await
                 .is_err());
             let ok = "00000000-0000-4000-8000-0000000000ee";
@@ -3546,7 +3718,8 @@ mod tests {
                         blake3: vec![0; 32],
                         shard_blake3: vec![vec![0; 32]; 2],
                         original_size: 1,
-                    }
+                    },
+                    0,
                 )
                 .await
                 .is_err());
@@ -3602,13 +3775,13 @@ mod tests {
         let mut other = data.clone();
         other[1] ^= 1;
         let err = target
-            .reconstruct_ec_shard(id.into(), 0, 2, 1, sources.clone(), record(&other))
+            .reconstruct_ec_shard(id.into(), 0, 2, 1, sources.clone(), record(&other), 0)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("does not decode"), "{}", err);
         assert!(!target.holds(id));
         target
-            .reconstruct_ec_shard(id.into(), 0, 2, 1, sources, record(&data))
+            .reconstruct_ec_shard(id.into(), 0, 2, 1, sources, record(&data), 0)
             .await
             .unwrap();
         assert_eq!(std::fs::read(dir.path().join(id)).unwrap(), shards[0]);
@@ -3808,6 +3981,7 @@ mod tests {
                 "00000000-0000-4000-8000-000000000001",
                 &target_addr,
                 &blake(&data),
+                0,
             )
             .await
             .expect_err("a deposed leader's REPLICATE must be refused by the target");
@@ -3826,6 +4000,7 @@ mod tests {
                 "00000000-0000-4000-8000-000000000001",
                 &target_addr,
                 &blake(&data),
+                0,
             )
             .await
             .expect("the current leader's REPLICATE is copied");
@@ -3912,6 +4087,7 @@ mod tests {
                 "00000000-0000-4000-8000-000000000001",
                 &targets[0],
                 &blake(b"other bytes"),
+                0,
             )
             .await
             .unwrap_err();

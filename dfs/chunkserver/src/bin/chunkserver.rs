@@ -286,6 +286,7 @@ async fn main() -> anyhow::Result<()> {
                                             let replaces = command.replaces_location.clone();
                                             let command_id = command.command_id.clone();
                                             let expected = command.blake3.clone();
+                                            let copy_name = command.copy_name.unwrap_or(0);
                                             let master = master_url.clone();
                                             let shard = shard_id.clone();
                                             // The term of the Master that sent this response.
@@ -301,6 +302,7 @@ async fn main() -> anyhow::Result<()> {
                                                         &block_id,
                                                         &target,
                                                         &expected,
+                                                        copy_name,
                                                     )
                                                     .await
                                                 {
@@ -313,6 +315,7 @@ async fn main() -> anyhow::Result<()> {
                                                                 location: target,
                                                                 replaces_location: replaces,
                                                                 command_id,
+                                                                copy_name,
                                                             },
                                                         ),
                                                     Err(e) => tracing::warn!(
@@ -327,13 +330,14 @@ async fn main() -> anyhow::Result<()> {
                                         Ok(CommandType::Delete) => {
                                             let chunk_server_clone = chunk_server_heartbeat.clone();
                                             let block_id = command.block_id.clone();
+                                            let name = command.copy_name;
                                             let master = master_url.clone();
                                             let shard = shard_id.clone();
                                             // The term of the Master that sent this response.
                                             let term = resp.master_term;
                                             tokio::spawn(async move {
                                                 match chunk_server_clone
-                                                    .delete_block(&shard, term, &block_id)
+                                                    .delete_copy(&shard, term, &block_id, name)
                                                     .await
                                                 {
                                                     Ok(false) => {}
@@ -357,6 +361,7 @@ async fn main() -> anyhow::Result<()> {
                                         Ok(CommandType::ReconstructEcShard) => {
                                             let chunk_server_clone = chunk_server_heartbeat.clone();
                                             let block_id = command.block_id.clone();
+                                            let copy_name = command.copy_name.unwrap_or(0);
                                             let shard_index = command.shard_index as usize;
                                             let data_shards = command.ec_data_shards as usize;
                                             let parity_shards = command.ec_parity_shards as usize;
@@ -381,6 +386,7 @@ async fn main() -> anyhow::Result<()> {
                                                         parity_shards,
                                                         sources,
                                                         record,
+                                                        copy_name,
                                                     )
                                                     .await
                                                 {
@@ -392,6 +398,7 @@ async fn main() -> anyhow::Result<()> {
                                                                 location,
                                                                 replaces_location: replaces,
                                                                 command_id,
+                                                                copy_name,
                                                             },
                                                         ),
                                                     Err(e) => {

@@ -10,10 +10,11 @@
 //! the requests of clients have a record of their answer, and the others look
 //! at the state first and do nothing if it is done. Two of them lose something
 //! when they are repeated, which is harmless: `Change::Copied` then does not
-//! say that the replaced copy may be deleted, and `Change::Read` counts twice.
+//! say which copy was replaced, which stays on its server, and `Change::Read`
+//! counts twice.
 
 use super::bucket::{close, end, is_open, occupied, visit, Closed};
-use super::change::{change, Change};
+use super::change::{change, Change, Changed};
 use super::rename::{drop_decision, finish, moving, place, prepare, Moving, Prepared};
 use super::*;
 use raftstore::multi::NodeId;
@@ -111,6 +112,7 @@ pub enum Done {
     /// And where the range ends, if others follow.
     Files(Vec<FileMetadata>, Option<Key>),
     Yes(bool),
+    Changed(Changed),
     Prepared(Prepared),
     Moving(Option<Box<Moving>>),
     Closed(Closed),
@@ -179,7 +181,7 @@ impl Step {
             }
             Step::Change { path, change: own } => {
                 let (batch, done) = change(view, &path, own, now_ms)?;
-                Ok((batch, Done::Yes(done)))
+                Ok((batch, Done::Changed(done)))
             }
             Step::Prepare { from, to, id } => {
                 let (batch, prepared) = prepare(view, &from, &to, &id)?;

@@ -194,6 +194,7 @@ impl World {
             location: target.into(),
             replaces_location: replaced.into(),
             command_id,
+            copy_name: 0,
         });
         w.n += 1;
         w

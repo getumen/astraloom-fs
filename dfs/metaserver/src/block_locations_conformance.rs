@@ -230,6 +230,7 @@ impl World {
                     location: cmd.target_chunk_server_address.clone(),
                     replaces_location: cmd.replaces_location.clone(),
                     command_id: cmd.command_id.clone(),
+                    copy_name: 0,
                 });
                 out.push((format!("RunCopy({})", s), w));
             }

@@ -121,6 +121,8 @@ message ReplicaReport {
   string replaces_location = 3;
   // command_id of the REPLICATE / RECONSTRUCT_EC_SHARD command that made it.
   string command_id = 4;
+  // The name that the command gave it.
+  uint64 copy_name = 5;
 }
 
 message HeartbeatResponse {
@@ -193,6 +195,10 @@ message ChunkServerCommand {
   repeated bytes ec_shard_blake3 = 15;
   // For CHECK: blocks the Master lists this server for.
   repeated string check_block_ids = 16;
+  // For REPLICATE and RECONSTRUCT_EC_SHARD: the name of the new copy (see
+  // BlockInfo.copy_names). For DELETE: the name of the copy to delete; another
+  // one stays. A DELETE without a name is for any copy: the block is gone.
+  optional uint64 copy_name = 17;
 }
 
 service ChunkServerService {
@@ -555,6 +561,12 @@ message BlockInfo {
   uint64 original_size = 7;       // Unpadded data length for EC decode
   // EC block: the BLAKE3 of each shard (k+m entries), in shard order.
   repeated bytes shard_blake3 = 8;
+  // Rises with every change of the locations. A copy that is made for version v
+  // has the name v + 1 (formal/tla/CopyNames.tla).
+  uint64 locations_version = 9;
+  // The name of the copy at each of `locations`; a missing one is 0, the name
+  // of the copies that the write made.
+  repeated uint64 copy_names = 10;
 }
 
 // Like WriteBlockRequest (write-once, verified against expected_blake3), from
@@ -571,6 +583,9 @@ message ReplicateBlockRequest {
   // has expected_blake3 and replaced if it does not (it is corrupt). A
   // pipeline write to a block the target holds is refused (write-once).
   bool restore = 7;
+  // With restore: the name of the copy (see BlockInfo.copy_names). Refused if the
+  // target holds a copy with a higher one.
+  uint64 copy_name = 8;
 }
 
 message ReplicateBlockResponse {

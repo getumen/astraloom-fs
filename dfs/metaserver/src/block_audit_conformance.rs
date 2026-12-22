@@ -194,6 +194,7 @@ impl World {
             location: target,
             replaces_location: command.replaces_location.clone(),
             command_id: command.command_id.clone(),
+            copy_name: 0,
         };
         assert!(w
             .master
