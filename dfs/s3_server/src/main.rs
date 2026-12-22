@@ -15,6 +15,7 @@ mod s3_types;
 mod state;
 mod sts_handler;
 mod tagging;
+mod unread_body;
 mod uploads;
 
 use crate::state::{
@@ -267,6 +268,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/metrics", get(handle_metrics))
         .merge(authed_routes)
         .with_state(state)
+        .layer(middleware::from_fn(unread_body::layer))
         .layer(tower_http::trace::TraceLayer::new_for_http());
 
     let port = std::env::var("PORT")
