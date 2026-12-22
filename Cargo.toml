@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "dfs/metaserver",
+    "dfs/raftstore",
     "dfs/chunkserver",
     "dfs/client",
     "dfs/s3_server",

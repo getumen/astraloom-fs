@@ -1,5 +1,5 @@
 ---------------------------- MODULE RaftLiveness ----------------------------
-(* Liveness of the Raft in dfs/metaserver/src/simple_raft.rs: with a stable
+(* Liveness of the Raft in dfs/raftstore/src/raft.rs: with a stable
    majority, a leader is elected and kept, and a client request is
    committed. Raft.tla checks safety and has no time; this model has
    abstract time and checks temporal properties under fairness. It leaves

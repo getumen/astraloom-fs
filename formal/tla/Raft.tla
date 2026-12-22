@@ -1,7 +1,7 @@
 ------------------------------- MODULE Raft -------------------------------
 (* Leader election, log replication, commitment, linearizable reads,
    membership changes and snapshots of the Raft in
-   dfs/metaserver/src/simple_raft.rs, as RaftCore does them:
+   dfs/raftstore/src/raft.rs, as RaftCore does them:
 
    - start_election: a member whose timer fires increments its term, votes
      for itself (both persisted) and sends RequestVote to its peers; the

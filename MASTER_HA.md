@@ -1,6 +1,6 @@
 # Master high availability
 
-Metadata lives in two kinds of Raft groups, both run by the same Raft implementation (`dfs/metaserver/src/simple_raft.rs`):
+Metadata lives in two kinds of Raft groups, both run by the same Raft implementation (`dfs/raftstore/src/raft.rs`):
 
 | Group | Binary | State |
 |-------|--------|-------|

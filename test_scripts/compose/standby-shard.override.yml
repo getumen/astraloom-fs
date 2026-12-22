@@ -14,7 +14,7 @@ services:
       - DFS_CA_CERT=/certs/ca.crt
       - DFS_TLS_CERT=/certs/admin.crt
       - DFS_TLS_KEY=/certs/admin.key
-      - RUST_LOG=info,dfs_metaserver::simple_raft=warn
+      - RUST_LOG=info,raftstore=warn
     ports:
       - "8093:8080"
     networks:

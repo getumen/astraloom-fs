@@ -47,10 +47,11 @@
 
 use crate::master::MasterState;
 use crate::simple_raft::{
-    AppState, AppendEntriesArgs, AppendEntriesReply, AppendReplyOutcome, ClusterConfiguration,
-    Command, ConfigChangeState, ConfigCommand, ConfigStateInner, InstallSnapshotArgs,
-    InstallSnapshotReply, LogEntry, MasterInfo, MembershipCommand, PendingRead, RaftCore, RaftNode,
-    RaftStore, Replication, RequestVoteArgs, RequestVoteReply, Role, Start, TimeoutNowArgs,
+    AppCommand, AppState, AppendEntriesArgs, AppendEntriesReply, AppendReplyOutcome,
+    ClusterConfiguration, Command, ConfigChangeState, ConfigCommand, ConfigStateInner,
+    InstallSnapshotArgs, InstallSnapshotReply, LogEntry, MasterInfo, MembershipCommand,
+    PendingRead, RaftCore, RaftNode, RaftStore, Replication, RequestVoteArgs, RequestVoteReply,
+    Role, Start, TimeoutNowArgs,
 };
 use anyhow::Result;
 use std::cell::RefCell;
@@ -372,7 +373,7 @@ fn ids(m: &HashMap<usize, String>, p: &[usize; 3]) -> Vec<usize> {
 fn entry(e: &LogEntry, p: &[usize; 3]) -> Entry {
     match &e.command {
         Command::NoOp => Entry::Value(e.term, 0),
-        Command::Config(ConfigCommand::RegisterMaster { address, .. }) => {
+        Command::App(AppCommand::Config(ConfigCommand::RegisterMaster { address, .. })) => {
             Entry::Value(e.term, address.parse().expect("request number"))
         }
         Command::Membership(MembershipCommand::BeginJointConsensus {
@@ -412,10 +413,10 @@ fn entry_config(e: &Entry) -> Option<Config> {
 }
 
 fn request(n: usize) -> Command {
-    Command::Config(ConfigCommand::RegisterMaster {
+    Command::App(AppCommand::Config(ConfigCommand::RegisterMaster {
         address: n.to_string(),
         shard_id: String::new(),
-    })
+    }))
 }
 
 /// The model's log of a node: the entries after its snapshot.

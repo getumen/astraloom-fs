@@ -4,7 +4,9 @@ use crate::dfs::{
     FetchShardMapRequest, FetchShardMapResponse, GetSplitRequest, GetSplitResponse, ShardPeers,
     SplitInfo,
 };
-use crate::simple_raft::{AppState, Command, ConfigCommand, Event, SplitDecision, SplitRecord};
+use crate::simple_raft::{
+    AppCommand, AppState, Command, ConfigCommand, Event, SplitDecision, SplitRecord,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -71,9 +73,9 @@ impl MyConfigServer {
                     continue;
                 }
                 let (tx, rx) = tokio::sync::oneshot::channel();
-                let command = Command::Config(ConfigCommand::SetLayout {
+                let command = Command::App(AppCommand::Config(ConfigCommand::SetLayout {
                     starts: layout.clone(),
-                });
+                }));
                 if raft_tx
                     .send(Event::ClientRequest {
                         command,
@@ -111,7 +113,7 @@ impl MyConfigServer {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.raft_tx
             .send(Event::ClientRequest {
-                command: Command::Config(command),
+                command: Command::App(AppCommand::Config(command)),
                 reply_tx: tx,
             })
             .await

@@ -10,7 +10,7 @@ use crate::dfs::{
     BeginSplitRequest, DecideSplitRequest, FetchShardMapRequest, GetSplitRequest,
     ReceiveRangeRequest, SplitInfo,
 };
-use crate::simple_raft::{AppState, Command, Event, MasterCommand};
+use crate::simple_raft::{AppCommand, AppState, Command, Event, MasterCommand};
 use crate::split::OutgoingSplit;
 use dfs_common::security::Role;
 use dfs_common::sharding::{KeyRange, ShardMap};
@@ -173,7 +173,7 @@ impl SplitContext {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.raft_tx
             .send(Event::ClientRequest {
-                command: Command::Master(command),
+                command: Command::App(AppCommand::Master(command)),
                 reply_tx: tx,
             })
             .await

@@ -17,8 +17,8 @@ use crate::dfs::{
 };
 use crate::sessions::{SessionKey, SessionResponse};
 use crate::simple_raft::{
-    AppState, Command, Event, MasterCommand, MembershipChange, MembershipChangeError, Rejection,
-    Role,
+    AppCommand, AppState, Command, Event, MasterCommand, MembershipChange, MembershipChangeError,
+    Rejection, Role,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -3114,7 +3114,7 @@ async fn propose_via_raft(
     let (tx, rx) = tokio::sync::oneshot::channel();
     if raft_tx
         .send(Event::ClientRequest {
-            command: Command::Master(command),
+            command: Command::App(AppCommand::Master(command)),
             reply_tx: tx,
         })
         .await
@@ -3456,9 +3456,9 @@ async fn run_data_shuffler(state: Arc<Mutex<AppState>>, raft_tx: mpsc::Sender<Ev
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 let _ = raft_tx
                     .send(Event::ClientRequest {
-                        command: Command::Master(MasterCommand::StopShuffle {
+                        command: Command::App(AppCommand::Master(MasterCommand::StopShuffle {
                             prefix: prefix.clone(),
-                        }),
+                        })),
                         reply_tx: tx,
                     })
                     .await;
@@ -3752,10 +3752,10 @@ impl MyMaster {
             let _ = self
                 .raft_tx
                 .send(Event::ClientRequest {
-                    command: Command::Master(MasterCommand::MoveToCold {
+                    command: Command::App(AppCommand::Master(MasterCommand::MoveToCold {
                         path: path.clone(),
                         moved_at_ms: now_ms,
-                    }),
+                    })),
                     reply_tx: tx,
                 })
                 .await;
@@ -3799,11 +3799,11 @@ impl MyMaster {
             if self
                 .raft_tx
                 .send(Event::ClientRequest {
-                    command: Command::Master(MasterCommand::AbortWrite {
+                    command: Command::App(AppCommand::Master(MasterCommand::AbortWrite {
                         path,
                         writer_id,
                         prefix: false,
-                    }),
+                    })),
                     reply_tx: tx,
                 })
                 .await
@@ -3820,7 +3820,9 @@ impl MyMaster {
         if self
             .raft_tx
             .send(Event::ClientRequest {
-                command: Command::Master(MasterCommand::ForgetGarbage { block_ids }),
+                command: Command::App(AppCommand::Master(MasterCommand::ForgetGarbage {
+                    block_ids,
+                })),
                 reply_tx: tx,
             })
             .await
@@ -3968,11 +3970,11 @@ impl MyMaster {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.raft_tx
             .send(Event::SessionRequest {
-                command: Command::Master(MasterCommand::Session {
+                command: Command::App(AppCommand::Master(MasterCommand::Session {
                     session: key.clone(),
                     stamp: crate::sessions::Stamp::now(),
                     command: Box::new(command),
-                }),
+                })),
                 reply_tx: tx,
             })
             .await
@@ -4179,12 +4181,12 @@ impl MyMaster {
             if self
                 .raft_tx
                 .send(Event::ClientRequest {
-                    command: Command::Master(MasterCommand::UpdateBlockLocation {
+                    command: Command::App(AppCommand::Master(MasterCommand::UpdateBlockLocation {
                         block_id: report.block_id.clone(),
                         location: report.location.clone(),
                         replaces_location: report.replaces_location.clone(),
                         op_id: op_id.clone(),
-                    }),
+                    })),
                     reply_tx: tx,
                 })
                 .await
@@ -4267,13 +4269,13 @@ impl MyMaster {
             if self
                 .raft_tx
                 .send(Event::ClientRequest {
-                    command: Command::Master(MasterCommand::ConvertBlockToEc {
+                    command: Command::App(AppCommand::Master(MasterCommand::ConvertBlockToEc {
                         path: encode.path.clone(),
                         generation: encode.generation,
                         block_id: encode.block_id.clone(),
                         ec_block: encode.ec_block.clone(),
                         op_id: op_id.clone(),
-                    }),
+                    })),
                     reply_tx: tx,
                 })
                 .await
@@ -4431,10 +4433,12 @@ impl MasterService for MyMaster {
                     let (tx, _rx) = tokio::sync::oneshot::channel();
                     let _ = raft_tx
                         .send(Event::ClientRequest {
-                            command: Command::Master(MasterCommand::UpdateAccessStats {
-                                path: path_clone,
-                                accessed_at_ms: now_ms,
-                            }),
+                            command: Command::App(AppCommand::Master(
+                                MasterCommand::UpdateAccessStats {
+                                    path: path_clone,
+                                    accessed_at_ms: now_ms,
+                                },
+                            )),
                             reply_tx: tx,
                         })
                         .await;
@@ -5085,11 +5089,13 @@ impl MasterService for MyMaster {
                 if self
                     .raft_tx
                     .send(Event::ClientRequest {
-                        command: Command::Master(MasterCommand::UpdateTransactionState {
-                            tx_id: tx_id.clone(),
-                            new_state: TxState::Prepared,
-                            only_from: None,
-                        }),
+                        command: Command::App(AppCommand::Master(
+                            MasterCommand::UpdateTransactionState {
+                                tx_id: tx_id.clone(),
+                                new_state: TxState::Prepared,
+                                only_from: None,
+                            },
+                        )),
                         reply_tx: tx,
                     })
                     .await
@@ -5214,9 +5220,11 @@ impl MasterService for MyMaster {
                 let _ = self
                     .raft_tx
                     .send(Event::ClientRequest {
-                        command: Command::Master(MasterCommand::SetParticipantAcked {
-                            tx_id: tx_id.clone(),
-                        }),
+                        command: Command::App(AppCommand::Master(
+                            MasterCommand::SetParticipantAcked {
+                                tx_id: tx_id.clone(),
+                            },
+                        )),
                         reply_tx: tx,
                     })
                     .await;
@@ -5292,9 +5300,9 @@ impl MasterService for MyMaster {
             if self
                 .raft_tx
                 .send(Event::ClientRequest {
-                    command: Command::Master(MasterCommand::CreateTransactionRecord {
-                        record: tx_record,
-                    }),
+                    command: Command::App(AppCommand::Master(
+                        MasterCommand::CreateTransactionRecord { record: tx_record },
+                    )),
                     reply_tx: tx,
                 })
                 .await
@@ -5370,7 +5378,7 @@ impl MasterService for MyMaster {
                     if self
                         .raft_tx
                         .send(Event::ClientRequest {
-                            command: Command::Master(command),
+                            command: Command::App(AppCommand::Master(command)),
                             reply_tx: tx,
                         })
                         .await
@@ -5429,11 +5437,13 @@ impl MasterService for MyMaster {
             if self
                 .raft_tx
                 .send(Event::ClientRequest {
-                    command: Command::Master(MasterCommand::UpdateTransactionState {
-                        tx_id: tx_id.clone(),
-                        new_state: TxState::Aborted,
-                        only_from: Some(TxState::Prepared),
-                    }),
+                    command: Command::App(AppCommand::Master(
+                        MasterCommand::UpdateTransactionState {
+                            tx_id: tx_id.clone(),
+                            new_state: TxState::Aborted,
+                            only_from: Some(TxState::Prepared),
+                        },
+                    )),
                     reply_tx: tx,
                 })
                 .await
@@ -5712,7 +5722,7 @@ impl MasterService for MyMaster {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.raft_tx
             .send(Event::ClientRequest {
-                command: Command::Master(command),
+                command: Command::App(AppCommand::Master(command)),
                 reply_tx: tx,
             })
             .await
@@ -5746,7 +5756,7 @@ impl MasterService for MyMaster {
             if self
                 .raft_tx
                 .send(Event::ClientRequest {
-                    command: Command::Master(cmd),
+                    command: Command::App(AppCommand::Master(cmd)),
                     reply_tx: tx,
                 })
                 .await
@@ -7132,8 +7142,10 @@ mod tests {
                         // Apply command directly to state (single-node shortcut)
                         {
                             let mut lock = state_clone.lock().expect("Mutex poisoned");
-                            if let (AppState::Master(ref mut ms), Command::Master(cmd)) =
-                                (&mut *lock, &command)
+                            if let (
+                                AppState::Master(ref mut ms),
+                                Command::App(AppCommand::Master(cmd)),
+                            ) = (&mut *lock, &command)
                             {
                                 crate::simple_raft::apply_master_command(ms, cmd);
                             }
@@ -7143,8 +7155,10 @@ mod tests {
                     Event::SessionRequest { command, reply_tx } => {
                         {
                             let mut lock = state_clone.lock().expect("Mutex poisoned");
-                            if let (AppState::Master(ref mut ms), Command::Master(cmd)) =
-                                (&mut *lock, &command)
+                            if let (
+                                AppState::Master(ref mut ms),
+                                Command::App(AppCommand::Master(cmd)),
+                            ) = (&mut *lock, &command)
                             {
                                 crate::simple_raft::apply_master_command(ms, cmd);
                             }
@@ -7464,7 +7478,8 @@ mod tests {
             let mut n = 0;
             let mut apply = |command: Command| {
                 let mut state = applied.lock().unwrap();
-                if let (AppState::Master(ref mut ms), Command::Master(cmd)) = (&mut *state, command)
+                if let (AppState::Master(ref mut ms), Command::App(AppCommand::Master(cmd))) =
+                    (&mut *state, command)
                 {
                     before(n, ms);
                     n += 1;

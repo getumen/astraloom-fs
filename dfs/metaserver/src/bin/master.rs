@@ -109,7 +109,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "master=debug,dfs_metaserver=debug".into()),
+                .unwrap_or_else(|_| "master=debug,dfs_metaserver=debug,raftstore=debug".into()),
         )
         .with(tracing_subscriber::fmt::layer())
         .init();
@@ -413,7 +413,11 @@ async fn handle_metrics(State(app_state): State<AppState>) -> Result<String, Int
     last_applied_gauge.set(info.last_applied as f64);
     log_len_gauge.set(info.log_len as f64);
     votes_gauge.set(info.votes_received as f64);
-    safe_mode_gauge.set(if info.is_safe_mode { 1.0 } else { 0.0 });
+    safe_mode_gauge.set(if app_state.raft_state.lock().unwrap().is_safe_mode() {
+        1.0
+    } else {
+        0.0
+    });
 
     let mut buffer = vec![];
     let encoder = TextEncoder::new();

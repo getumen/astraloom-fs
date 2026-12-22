@@ -32,7 +32,7 @@ services:
       - DFS_CA_CERT=/certs/ca.crt
       - DFS_TLS_CERT=/certs/admin.crt
       - DFS_TLS_KEY=/certs/admin.key
-      - RUST_LOG=info,dfs_metaserver::simple_raft=warn
+      - RUST_LOG=info,raftstore=warn
     ports:
       - "8080:8080"
     networks:
@@ -55,7 +55,7 @@ services:
       - DFS_CA_CERT=/certs/ca.crt
       - DFS_TLS_CERT=/certs/admin.crt
       - DFS_TLS_KEY=/certs/admin.key
-      - RUST_LOG=info,dfs_metaserver::simple_raft=warn
+      - RUST_LOG=info,raftstore=warn
     ports:
       - "8081:8080"
     networks:
@@ -85,7 +85,7 @@ services:
       - DFS_CA_CERT=/certs/ca.crt
       - DFS_TLS_CERT=/certs/admin.crt
       - DFS_TLS_KEY=/certs/admin.key
-      - RUST_LOG=info,dfs_metaserver::simple_raft=warn
+      - RUST_LOG=info,raftstore=warn
     ports:
       - "8091:8080"
     networks:

@@ -39,6 +39,7 @@ rustls = { version = "0.23", features = ["ring"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1.0"
 dfs-common = { path = "../common" }
+raftstore = { path = "../raftstore" }
 
 
 prometheus = "0.14"
