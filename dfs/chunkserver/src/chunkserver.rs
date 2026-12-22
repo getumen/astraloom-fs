@@ -2689,6 +2689,121 @@ mod tests {
         assert_eq!(resp.replicas_written, 1);
     }
 
+    /// What becomes of a forwarded block at one server (BlockWrite.tla).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Fate {
+        Acknowledges,
+        /// It stores and forwards the block, but its answer is lost.
+        LosesTheAnswer,
+        DoesNotStore,
+    }
+
+    /// A ChunkServer to which a forwarded block has a given fate.
+    struct Fated(MyChunkServer, Fate);
+
+    #[tonic::async_trait]
+    impl ChunkServerService for Fated {
+        async fn write_block(
+            &self,
+            _: Request<WriteBlockRequest>,
+        ) -> Result<Response<WriteBlockResponse>, Status> {
+            Err(Status::unimplemented("test"))
+        }
+
+        async fn read_block(
+            &self,
+            _: Request<ReadBlockRequest>,
+        ) -> Result<Response<ReadBlockResponse>, Status> {
+            Err(Status::unimplemented("test"))
+        }
+
+        async fn replicate_block(
+            &self,
+            request: Request<crate::dfs::ReplicateBlockRequest>,
+        ) -> Result<Response<crate::dfs::ReplicateBlockResponse>, Status> {
+            if self.1 == Fate::DoesNotStore {
+                return Err(Status::unavailable("test: down"));
+            }
+            let response = self.0.replicate_block(request).await?;
+            if self.1 == Fate::LosesTheAnswer {
+                return Err(Status::unavailable("test: answer lost"));
+            }
+            Ok(response)
+        }
+    }
+
+    /// The pipeline's part of BlockWrite.tla, for every fate of the servers
+    /// after the first: the servers named in the response hold the block and
+    /// each one is named once, whoever acknowledged is named, and a server
+    /// that fails does not keep the block from the ones after it.
+    #[tokio::test]
+    async fn a_write_names_only_servers_that_hold_the_block() {
+        use crate::dfs::chunk_server_service_server::ChunkServerServiceServer;
+        use dfs_common::security::test_certs::TestPki;
+        use Fate::*;
+        let fates = [Acknowledges, LosesTheAnswer, DoesNotStore];
+        let pki = TestPki::new();
+        let tls = pki.tls(&[Role::ChunkServer]);
+        let mut runs = 0;
+        for second in fates {
+            for third in fates {
+                for fourth in fates {
+                    let chain = [second, third, fourth];
+                    let dirs: Vec<_> = (0..4).map(|_| tempdir().unwrap()).collect();
+                    let mut addrs = Vec::new();
+                    for (dir, fate) in dirs[1..].iter().zip(chain) {
+                        let server =
+                            MyChunkServer::new(dir.path().into(), None, vec![], tls.clone());
+                        server.observe_master_term("shard-1", 2).await;
+                        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                        addrs.push(listener.local_addr().unwrap().to_string());
+                        tokio::spawn(
+                            tls.grpc_server()
+                                .add_service(ChunkServerServiceServer::new(Fated(server, fate)))
+                                .serve_with_incoming(tls.grpc_incoming(listener).unwrap()),
+                        );
+                    }
+                    let first =
+                        MyChunkServer::new(dirs[0].path().into(), None, vec![], tls.clone());
+                    first.observe_master_term("shard-1", 2).await;
+                    let block_id = "00000000-0000-4000-8000-000000000204";
+                    let resp = first
+                        .write_block(Request::new(WriteBlockRequest {
+                            block_id: block_id.into(),
+                            data: b"data".to_vec(),
+                            next_servers: addrs.clone(),
+                            expected_blake3: blake(b"data"),
+                            master_term: 2,
+                            shard_id: "shard-1".into(),
+                            ..Default::default()
+                        }))
+                        .await
+                        .unwrap()
+                        .into_inner();
+                    assert!(resp.success, "{chain:?}");
+                    assert_eq!(resp.replica_blake3.len(), resp.downstream.len() + 1);
+                    assert!(resp.replica_blake3.iter().all(|h| *h == blake(b"data")));
+                    let holds = |i: usize| dirs[i + 1].path().join(block_id).exists();
+                    let mut lost = false;
+                    for (i, (addr, fate)) in addrs.iter().zip(chain).enumerate() {
+                        let named = resp.downstream.iter().filter(|a| *a == addr).count();
+                        assert!(named <= 1, "{chain:?}: {:?}", resp.downstream);
+                        assert!(named == 0 || holds(i), "{chain:?}: {i} is named");
+                        assert_eq!(holds(i), fate != DoesNotStore, "{chain:?}: {i}");
+                        // After a lost answer the servers behind it may hold
+                        // the block already, and refuse it as a rewrite.
+                        if fate == Acknowledges && !lost {
+                            assert_eq!(named, 1, "{chain:?}: {i} is not named");
+                        }
+                        lost |= fate == LosesTheAnswer;
+                    }
+                    runs += 1;
+                }
+            }
+        }
+        assert_eq!(runs, 27);
+    }
+
     /// Blocks are write-once: neither a client's WriteBlock nor a
     /// ReplicateBlock replaces (or appends to) a block a server holds, even
     /// with the right hash for the new bytes.

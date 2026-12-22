@@ -135,6 +135,22 @@ for variant in RecordAllocated:LocationsHeld OneCopy:Durable; do
     fi
 done
 
+java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/moving-blocks" \
+    -config "$root/formal/tla/MovingBlocks.cfg" "$root/formal/tla/MovingBlocks.tla"
+# DestCopies is a known gap in the code, not a former design (formal/README.md).
+for mode in RecordWhileLocked DestCopies; do
+    set +e
+    java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/moving-blocks-$mode" \
+        -config "$root/formal/tla/MovingBlocks-$mode.cfg" "$root/formal/tla/MovingBlocks.tla" > "$tmp/moving-blocks-$mode.log" 2>&1
+    status=$?
+    set -e
+    cat "$tmp/moving-blocks-$mode.log"
+    if [[ $status -ne 12 ]] || ! grep -Fq "Invariant Held is violated" "$tmp/moving-blocks-$mode.log"; then
+        echo "Expected the $mode moving blocks variant to violate Held (TLC exit 12)." >&2
+        exit 1
+    fi
+done
+
 java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/shard-split" \
     -config "$root/formal/tla/ShardSplit.cfg" "$root/formal/tla/ShardSplit.tla"
 for mode in deleteFirst noFreeze noTombstones lastSentBase; do

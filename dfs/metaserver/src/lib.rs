@@ -23,6 +23,8 @@ fn conformance_full() -> bool {
 }
 pub mod master;
 #[cfg(test)]
+mod moving_blocks_conformance;
+#[cfg(test)]
 mod object_put_conformance;
 #[cfg(test)]
 mod raft_conformance;

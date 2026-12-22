@@ -7,7 +7,7 @@ How each check is tied to the code:
 | Check | Tie to the code |
 | :-- | :-- |
 | Verus: read bounds, `epoch.rs`, `fence.rs` | verifies the Rust code itself |
-| TLA+ `ObjectPut`, `ShardSplit`, `BlockLocations`, `Rename`, `RenameConcurrent`, `RenameSource`, `EcConvert`, `BlockGc`, `BucketDelete`, `BlockWrite` | a conformance test explores the model's actions on the Master's real apply functions and checks the model's invariants (see each section) |
+| TLA+ `ObjectPut`, `ShardSplit`, `BlockLocations`, `Rename`, `RenameConcurrent`, `RenameSource`, `EcConvert`, `BlockGc`, `BucketDelete`, `BlockWrite`, `MovingBlocks` | a conformance test explores the model's actions on the Master's real apply functions and checks the model's invariants (see each section) |
 | TLA+ `Raft` | a conformance test explores the model's actions on the Raft decision functions (`RaftCore`) of three nodes, checks the model's invariants, and reaches exactly as many states as TLC |
 | TLA+ `RaftLiveness` | none: RaftNode's timing runs on real clocks; the model is kept in step with the code by hand (see its section) |
 | TLA+ `Epoch`, `ShardEpoch` | none: the models are abstractions, kept in step with the code by hand; `shard_term_divergence_test.sh` runs the case of `ShardEpoch-Shared.cfg` on the Docker cluster |
@@ -134,7 +134,7 @@ Each step is one Raft apply on one shard and is treated as atomic; every message
 
 `RenameDecision.tla` models one cross-shard rename driven by the rename handler and the recovery task at once (recovery takes a prepared record once it timed out, possibly while the handler still waits for the participant). Each coordinator command is one atomic Raft apply with its guard; an RPC to the participant is atomic and its reply may be lost; either driver may stop at any step. `RenameDecision.cfg` is the code: the coordinator records `CommitDecided` (only from an undecided `Prepared`) before any CommitTransaction is sent, aborts only an undecided record (or a decided one the participant refused), recovery aborts an undecided record and commits a decided one, the source's delete commits the record in the same command, and inquiries answer COMMITTED for a decided record. The participant's cleanup may drop its committed or aborted record at any time (`Collect`; the code does an hour after creating it, without waiting for the coordinator), so a CommitTransaction may find no record; an inquiry about an undecided record first records Aborted at the coordinator (`InquiryAborts`), so a participant aborts only after the coordinator did, and a missing record after the decision can only be a committed one, answered as committed. TLC checks `NoDataLoss` and `EndsAtomically` (a committed record has deleted the source, an aborted one left no destination): 45 distinct states, about a second. `RenameDecision-Collected.cfg` answers an undecided record UNKNOWN and refuses a commit for a missing record, as the code did before: the participant commits, collects its record, and recovery's commit is refused, so the coordinator aborts with the destination created (8 steps). `RenameDecision-Undecided.cfg` is the code before: recovery commits any prepared record, so the handler's abort after a failed prepare lands after recovery committed the participant, and TLC must find the file at both paths (6 steps); the separate delete and Committed commands (Committed landing after a lost delete) violate it too. The participant's CommitTransaction is three steps in the code and atomic here: `rename_recovery_conformance.rs` checks `EndsAtomically` on the code, and found that a participant's presumed abort landed after its create was applied (now the participant aborts only a prepared record whose create was not applied). It also lets the participant collect its ended record at any time; answering a missing record as refused fails `EndsAtomically` there, and answering it as committed without the inquiry's abort fails `NoDataLoss` (the participant presumed abort and collected its record, then the coordinator decided).
 
-`RenameSource.tla` splits what that model does in one step: the handler reads the source, and only then does the record lock it. An overwrite in between must not be lost. TLC checks `LatestKept` (the last version written is at the source or the destination) for one rename and two overwrites in 31 distinct states. `RenameSource-ContentAtRead.cfg` moves the content the handler read, as the former code did, and must violate it: the destination gets the old version and the rename deletes the new one. `dfs/metaserver/src/rename_source_conformance.rs` runs the model's steps on two Masters with `apply_master_command` and must reach the same 31 states. It passes the prepare the metadata of the record, as the handler does; the handler itself is not run.
+`RenameSource.tla` splits what that model does in one step: the handler reads the source, and only then does the record lock it. An overwrite in between must not be lost. TLC checks `LatestKept` (the last version written is at the source or the destination) for one rename and two overwrites in 31 distinct states. `RenameSource-ContentAtRead.cfg` moves the content the handler read, as the former code did, and must violate it: the destination gets the old version and the rename deletes the new one. `dfs/metaserver/src/rename_source_conformance.rs` runs the model's steps on two Masters with `apply_master_command` and must reach the same 31 states. It passes the prepare the metadata of the record, as the handler does. The handlers themselves run in `test_a_rename_keeps_the_last_version_whenever_its_source_is_overwritten` (`master.rs`): two Masters over gRPC, with an overwrite before each Raft entry of the coordinator in turn.
 
 ## TLC: block copies, moves and deletions
 
@@ -154,6 +154,21 @@ Abstractions: crashes are lost commands and reports; a deletion is confirmed as 
 - `take_pending_copy` accepts any report. It needs three copies: a 12-step counterexample in which a copy expires, is scheduled again, and its first report is recorded after the block has moved on.
 
 The schedulers (healer, balancer, shuffler, `schedule_move`) each choose sources and targets in their own code. The test assumes they stay within the model's choices: a live listed source, a live unlisted target that `copy_target_blocked` allows, and replacing the source, nothing, or a dead listed server. It does not run them.
+
+## TLC: block copies of a file that moves to another shard
+
+```sh
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/MovingBlocks.cfg formal/tla/MovingBlocks.tla
+```
+
+`MovingBlocks.tla` models the copies of one block while its file moves to another shard, by a cross-shard rename or with a split range. The source shard locks the file, hands over its metadata as it was then, and may still get reports of copies it scheduled. The move can be given up while it is locked. TLC checks `Held` (every server that either shard lists, or that the metadata on its way lists, holds the block) for four servers and three copies in 1,176 distinct states. Two variants must violate it:
+
+- `MovingBlocks-RecordWhileLocked.cfg`: a report is recorded while the file is locked and the replaced copy deleted, as the former code did.
+- `MovingBlocks-DestCopies.cfg`: **a known gap in the code.** The destination shard may place a copy on a server where a DELETE that the source shard sent before the lock has not run yet. The DELETE then removes the new copy. When this is fixed, this configuration must pass, and `check.sh` will say so.
+
+Not modelled: lost commands and reports, dead servers and expiry (`BlockLocations.tla` has them for one shard), several blocks, and leader changes. A new leader starts without the former one's record of unconfirmed DELETEs; the ChunkServer refuses those once it has heard the new term.
+
+**Conformance with the code.** `dfs/metaserver/src/moving_blocks_conformance.rs` runs the model's steps on two Masters, once for a rename and once for a split, and must reach TLC's 1,176 states each time. Without the check for a rename's lock the first fails, without the check for a frozen range the second. The split's transfer is taken when the range freezes.
 
 ## TLC: moving a key range to a new shard
 
@@ -213,7 +228,7 @@ java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1
 
 Not modelled: racks, losing a copy after it was acknowledged, the healer, and removing the copies whose acknowledgement was lost.
 
-**Conformance with the code.** `dfs/metaserver/src/block_write_conformance.rs` completes each outcome of the pipeline with the Master's code: the CompleteFile handler's `check_min_replicas`, then `apply_master_command` for AllocateBlock and CompleteFile. It must reach TLC's 67 states. The pipeline is the model's; `a_write_skips_a_server_that_is_down` in `chunkserver.rs` tests the ChunkServer's.
+**Conformance with the code.** `dfs/metaserver/src/block_write_conformance.rs` completes each outcome of the pipeline with the Master's code: the CompleteFile handler's `check_min_replicas`, then `apply_master_command` for AllocateBlock and CompleteFile. It must reach TLC's 67 states. The pipeline there is the model's. The ChunkServers' pipeline runs in `a_write_names_only_servers_that_hold_the_block` (`chunkserver.rs`), with all 27 combinations of the model's three outcomes for the three servers after the first. A lost acknowledgement can hide the ones behind it, which the model allows: they then count as lost too.
 
 ## TLC: converting cold blocks to erasure coding
 

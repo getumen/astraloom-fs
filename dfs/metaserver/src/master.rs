@@ -1957,25 +1957,43 @@ impl MasterState {
     /// `location` takes the position of `replaces_location` if that is one of
     /// the block's locations (EC shard order depends on positions), otherwise
     /// it is added to a replicated block. Returns whether `replaces_location`
-    /// was removed from the locations.
+    /// was removed from the locations. Changes nothing while the file is
+    /// moving to another shard.
     pub fn update_block_location(
         &mut self,
         block_id: &str,
         location: &str,
         replaces_location: &str,
     ) -> bool {
-        let Some(block) = self
+        let path = self
             .files
-            .values_mut()
-            .flat_map(|f| f.blocks.iter_mut())
-            .find(|b| b.block_id == block_id)
-        else {
+            .iter()
+            .find(|(_, f)| f.blocks.iter().any(|b| b.block_id == block_id))
+            .map(|(path, _)| path.clone());
+        let Some(path) = path else {
             tracing::warn!(
                 "UpdateBlockLocation: block {} not found (deleted?)",
                 block_id
             );
             return false;
         };
+        // The file's metadata is on its way to another shard as it was when
+        // the file was locked: the other shard would list a replaced copy
+        // that is then deleted (formal/tla/MovingBlocks.tla).
+        if self.is_moving_away(&path) || self.ranges.access(&path) == crate::split::Access::Frozen {
+            tracing::warn!(
+                "UpdateBlockLocation: {} is moving to another shard; the copy of block {} on {} stays unlisted",
+                path,
+                block_id,
+                location
+            );
+            return false;
+        }
+        let block = self
+            .files
+            .get_mut(&path)
+            .and_then(|f| f.blocks.iter_mut().find(|b| b.block_id == block_id))
+            .expect("found above");
         let replaced_at = if replaces_location.is_empty() {
             None
         } else {
@@ -7125,6 +7143,188 @@ mod tests {
         });
         let reply = master.answer_recorded(&key).await.unwrap().into_inner();
         assert!(reply.success, "{:?}", reply);
+    }
+
+    /// A Master with its own shard of `map`, whose Raft applies every entry at
+    /// once. `before(n, state)` runs before the n-th entry it is given.
+    fn master_applying(
+        shard_id: &str,
+        map: &ShardMap,
+        tls: ClusterTls,
+        mut before: impl FnMut(usize, &mut MasterState) + Send + 'static,
+    ) -> (MyMaster, Arc<Mutex<AppState>>) {
+        let mut state = MasterState {
+            leader_term: 1,
+            shard_id: shard_id.to_string(),
+            ..Default::default()
+        };
+        state
+            .ranges
+            .set_owned(vec![dfs_common::sharding::KeyRange {
+                start: String::new(),
+                end: None,
+            }])
+            .unwrap();
+        let app_state = Arc::new(Mutex::new(AppState::Master(state)));
+        let (raft_tx, mut raft_rx) = mpsc::channel::<Event>(64);
+        let applied = app_state.clone();
+        tokio::spawn(async move {
+            let mut n = 0;
+            let mut apply = |command: Command| {
+                let mut state = applied.lock().unwrap();
+                if let (AppState::Master(ref mut ms), Command::Master(cmd)) = (&mut *state, command)
+                {
+                    before(n, ms);
+                    n += 1;
+                    crate::simple_raft::apply_master_command(ms, &cmd);
+                }
+            };
+            while let Some(event) = raft_rx.recv().await {
+                match event {
+                    Event::ClientRequest { command, reply_tx } => {
+                        apply(command);
+                        let _ = reply_tx.send(Ok(()));
+                    }
+                    Event::SessionRequest { command, reply_tx } => {
+                        apply(command);
+                        let _ = reply_tx.send(Ok(()));
+                    }
+                    Event::GetReadIndex { reply_tx } => {
+                        let _ = reply_tx.send(Ok(0));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let config = MasterConfig {
+            shard_id: shard_id.to_string(),
+            tls,
+            ..sharding_config(false)
+        };
+        let master = MyMaster::new(
+            app_state.clone(),
+            raft_tx,
+            Arc::new(Mutex::new(map.clone())),
+            config,
+        );
+        (master, app_state)
+    }
+
+    /// Writes `/a` with etag `etag`; whether that was published.
+    fn overwrite(state: &mut MasterState, etag: &str) -> bool {
+        use crate::simple_raft::apply_master_command;
+        let writer_id = format!("writer-{etag}");
+        apply_master_command(
+            state,
+            &MasterCommand::CreateFile {
+                path: "/a".into(),
+                ec_data_shards: 0,
+                ec_parity_shards: 0,
+                writer_id: writer_id.clone(),
+                precondition: None,
+            },
+        );
+        apply_master_command(
+            state,
+            &MasterCommand::CompleteFile {
+                path: "/a".into(),
+                size: 0,
+                etag_md5: Some(etag.into()),
+                created_at_ms: Some(1),
+                blocks: vec![],
+                writer_id: writer_id.clone(),
+                precondition: None,
+                attributes: Default::default(),
+                stage_only: false,
+                part_of: String::new(),
+                container: String::new(),
+            },
+        );
+        state
+            .op_outcomes
+            .take(&crate::simple_raft::complete_outcome_key(&writer_id))
+            == Some(Ok(()))
+    }
+
+    /// The rename handler and the participant's handlers, over gRPC, with an
+    /// overwrite of the source before each entry the coordinator proposes in
+    /// turn (LatestKept of formal/tla/RenameSource.tla, whose conformance test
+    /// does not run the handlers): the last version published is at one of
+    /// the two paths, and only there.
+    #[tokio::test]
+    async fn test_a_rename_keeps_the_last_version_whenever_its_source_is_overwritten() {
+        use crate::dfs::master_service_server::MasterServiceServer;
+        let etag = |state: &Arc<Mutex<AppState>>, path: &str| match &*state.lock().unwrap() {
+            AppState::Master(ms) => ms.files.get(path).map(|f| f.etag_md5.clone()),
+            _ => unreachable!(),
+        };
+        let mut published_at = Vec::new();
+        let mut entries = usize::MAX;
+        let mut at = 0;
+        while at < entries {
+            let pki = dfs_common::security::test_certs::TestPki::new();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut map = ShardMap::new();
+            map.add_shard("A".to_string(), vec![]);
+            map.add_shard(
+                "B".to_string(),
+                vec![listener.local_addr().unwrap().to_string()],
+            );
+            map.set_layout(std::collections::BTreeMap::from([
+                (String::new(), "A".to_string()),
+                ("/m".to_string(), "B".to_string()),
+            ]))
+            .unwrap();
+
+            let tls = pki.tls(&[PeerRole::Master]);
+            let (participant, state_b) = master_applying("B", &map, tls.clone(), |_, _| {});
+            let incoming = tls.grpc_incoming(listener).unwrap();
+            tokio::spawn(
+                tls.grpc_server()
+                    .add_service(MasterServiceServer::new(participant))
+                    .serve_with_incoming(incoming),
+            );
+            // Entries seen, and whether the overwrite was published.
+            let seen = Arc::new(Mutex::new((0, false)));
+            let log = seen.clone();
+            let (coordinator, state_a) = master_applying("A", &map, tls, move |n, state| {
+                let mut log = log.lock().unwrap();
+                log.0 = n + 1;
+                if n == at {
+                    log.1 = overwrite(state, "v2");
+                }
+            });
+            if let AppState::Master(ref mut ms) = *state_a.lock().unwrap() {
+                assert!(overwrite(ms, "v1"));
+            }
+            let reply = coordinator
+                .rename(Request::new(RenameRequest {
+                    source_path: "/a".to_string(),
+                    dest_path: "/z".to_string(),
+                    session: session("c", 1),
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(reply.success, "overwrite before entry {at}: {reply:?}");
+
+            let (count, published) = *seen.lock().unwrap();
+            entries = count;
+            let (a, z) = (etag(&state_a, "/a"), etag(&state_b, "/z"));
+            let latest = Some(if published { "v2" } else { "v1" }.to_string());
+            if a.is_some() {
+                // Overwritten after the rename was over.
+                assert_eq!((a, z), (latest, Some("v1".into())), "before entry {at}");
+            } else {
+                assert_eq!(z, latest, "before entry {at}");
+            }
+            published_at.push(published);
+            at += 1;
+        }
+        // Both sides of the lock were tried: before the record it is
+        // published, while the record holds the source it is not.
+        assert!(published_at[0], "{published_at:?}");
+        assert!(!published_at[1], "{published_at:?}");
     }
 
     /// One that does not end in time is retried by the client.
