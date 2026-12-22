@@ -777,6 +777,9 @@ pub(crate) fn apply_master_command(master_state: &mut MasterState, cmd: &MasterC
                         || master_state.is_path_locked(dest_path, None)
                     {
                         Err(crate::master::PATH_LOCKED_ERROR.to_string())
+                    } else if master_state.files.contains_key(dest_path) {
+                        // As between shards: a rename replaces nothing.
+                        Err(format!("Destination file already exists: {}", dest_path))
                     } else {
                         Ok(())
                     }
@@ -1421,6 +1424,77 @@ mod tests {
             "{:?}",
             outcome
         );
+    }
+
+    /// A rename has the same outcome whether its paths are in one shard or in
+    /// two, for a source and a destination that exist or not. One within a
+    /// shard replaced an existing destination, whose blocks then leaked.
+    #[test]
+    fn test_a_rename_ends_the_same_within_a_shard_and_between_two() {
+        use crate::master::{MasterState, TransactionRecord, TxState};
+        let file = |path: &str, block: &str| FileMetadata {
+            path: path.into(),
+            blocks: vec![crate::dfs::BlockInfo {
+                block_id: block.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for (source, dest) in [(false, false), (false, true), (true, false), (true, true)] {
+            let state_with = |paths: &[(&str, bool)]| {
+                let mut state = MasterState::default();
+                let all = dfs_common::sharding::KeyRange {
+                    start: String::new(),
+                    end: None,
+                };
+                state.ranges.set_owned(vec![all]).unwrap();
+                for (path, _) in paths.iter().filter(|(_, there)| *there) {
+                    state.files.insert(path.to_string(), file(path, path));
+                }
+                state
+            };
+            let mut one = state_with(&[("/x", source), ("/y", dest)]);
+            let before = one.files.clone();
+            apply_master_command(
+                &mut one,
+                &MasterCommand::RenameFile {
+                    source_path: "/x".into(),
+                    dest_path: "/y".into(),
+                    op_id: "op".into(),
+                },
+            );
+            let within = one.op_outcomes.take("op").expect("an outcome");
+
+            // The source's shard and the destination's each check their path.
+            let mut between = Ok(());
+            for (shard, there) in [("S", ("/x", source)), ("T", ("/y", dest))] {
+                let mut state = state_with(&[there]);
+                let mut record = TransactionRecord::new_rename(
+                    "t".into(),
+                    "/x".into(),
+                    "/y".into(),
+                    "S".into(),
+                    "T".into(),
+                    file("/y", "/x"),
+                );
+                record.operations.retain(|op| op.shard_id == shard);
+                record.state = TxState::Prepared;
+                apply_master_command(
+                    &mut state,
+                    &MasterCommand::CreateTransactionRecord { record },
+                );
+                let outcome = state.op_outcomes.take("t").expect("an outcome");
+                between = between.and(outcome);
+            }
+            assert_eq!(within, between, "source {source}, destination {dest}");
+            assert_eq!(within.is_ok(), source && !dest);
+            if within.is_ok() {
+                assert_eq!(one.files.len(), 1);
+                assert_eq!(one.files["/y"].blocks[0].block_id, "/x");
+            } else {
+                assert_eq!(one.files, before, "a refused rename changes nothing");
+            }
+        }
     }
 
     /// Two drivers of one rename (the handler and recovery) both propose

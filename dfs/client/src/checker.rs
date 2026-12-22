@@ -667,10 +667,12 @@ fn check_and_apply(op: &Operation, state: &RegisterState) -> Option<RegisterStat
         },
         OpType::Rename { src, dst } => {
             let src_val = new_state.get(src).cloned().unwrap_or(None);
+            let dst_exists = new_state.get(dst).cloned().unwrap_or(None).is_some();
             match &op.result {
                 OpResult::Ok => {
-                    // Atomic rename: dst gets src's value, src becomes empty
-                    if src_val.is_some() {
+                    // Atomic rename: dst gets src's value, src becomes empty.
+                    // It replaces nothing.
+                    if src_val.is_some() && !dst_exists {
                         new_state.insert(dst.clone(), src_val);
                         new_state.insert(src.clone(), None);
                         Some(new_state)
@@ -678,6 +680,7 @@ fn check_and_apply(op: &Operation, state: &RegisterState) -> Option<RegisterStat
                         None // can't rename if src doesn't exist
                     }
                 }
+                OpResult::Exists => dst_exists.then_some(new_state),
                 OpResult::NotFound => {
                     // Source didn't exist
                     if src_val.is_none() {
@@ -716,6 +719,9 @@ fn apply_op(op: &Operation, state: &RegisterState, applied: bool) -> Option<Regi
         OpType::Rename { src, dst } => {
             let src_val = new_state.get(src).cloned().unwrap_or(None);
             if src_val.is_some() {
+                if new_state.get(dst).cloned().unwrap_or(None).is_some() {
+                    return None; // it would have been refused
+                }
                 new_state.insert(dst.clone(), src_val);
                 new_state.insert(src.clone(), None);
                 Some(new_state)
@@ -1037,6 +1043,41 @@ mod tests {
         ]);
         let result = check_linearizability(&ops);
         assert!(result.is_err(), "value duplication should be detected");
+    }
+
+    /// A rename onto a file that exists is refused; one that says otherwise
+    /// has replaced the file.
+    #[test]
+    fn test_a_rename_does_not_replace_its_destination() {
+        for (result, read_b, linearizable) in [
+            ("exists", "h2", true),
+            ("ok", "h1", false),
+            ("error", "h2", true),
+            ("error", "h1", false),
+        ] {
+            let put = |id: u32, path: &str, hash: &str| {
+                [
+                    format!(
+                        r#"{{"id":{id},"client":"c1","type":"invoke","op":"put","path":"{path}","data_hash":"{hash}","ts_ns":{}}}"#,
+                        id * 100
+                    ),
+                    format!(
+                        r#"{{"id":{id},"client":"c1","type":"return","op":"put","path":"{path}","result":"put_ok:{hash}","ts_ns":{}}}"#,
+                        id * 100 + 50
+                    ),
+                ]
+            };
+            let mut lines: Vec<String> = put(1, "/a", "h1").into();
+            lines.extend(put(2, "/b", "h2"));
+            lines.extend([
+                r#"{"id":3,"client":"c1","type":"invoke","op":"rename","src":"/a","dst":"/b","ts_ns":300}"#.into(),
+                format!(r#"{{"id":3,"client":"c1","type":"return","op":"rename","src":"/a","dst":"/b","result":"{result}","ts_ns":350}}"#),
+                r#"{"id":4,"client":"c1","type":"invoke","op":"get","path":"/b","ts_ns":400}"#.into(),
+                format!(r#"{{"id":4,"client":"c1","type":"return","op":"get","path":"/b","result":"get_ok:{read_b}","ts_ns":450}}"#),
+            ]);
+            let checked = check_lines(&lines);
+            assert_eq!(checked.is_ok(), linearizable, "{result}, then {read_b}");
+        }
     }
 
     /// Rename-linked history helper: a rename touching `/k` and `/r` routes all ops on

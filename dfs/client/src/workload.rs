@@ -316,6 +316,8 @@ async fn do_rename(
                 let msg = format!("{}", e);
                 if msg.contains("not found") || msg.contains("Not found") {
                     "not_found".to_string()
+                } else if msg.contains("already exists") {
+                    "exists".to_string()
                 } else {
                     eprintln!("[workload] op {} error: {:#}", op_id, e);
                     "error".to_string()
