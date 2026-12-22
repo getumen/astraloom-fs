@@ -21,7 +21,10 @@ pub struct KvState {
 impl KvState {
     /// The state now, if this replica leads in `term`.
     fn view_in(&self, term: u64) -> Option<MemView> {
-        (term != 0 && self.leader_term == term).then(|| MemView(self.map.clone()))
+        (term != 0 && self.leader_term == term).then(|| MemView {
+            map: self.map.clone(),
+            floor: 0, // it has no command to raise it
+        })
     }
 }
 

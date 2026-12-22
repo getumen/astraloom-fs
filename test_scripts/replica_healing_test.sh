@@ -138,20 +138,26 @@ pass "each of them now has 3 listed copies, all on disk"
 # With three servers left, every one of them holds every new block. One loses
 # its files and is back at once: the Master must find out by asking, and the
 # server must get its own copies back, since no other server can take them.
-docker stop dfs-chunkserver-extra2 >/dev/null
+# Servers are chosen by their free space, so the first one of a write is most
+# likely the first one of the next writes: stop that one.
+FILE="/replica_healing/order"
+docker exec "$CLIENT" "${CLI[@]}" put /data.bin "$FILE" >/dev/null
+GONE=$(block_line | cut -d' ' -f2 | cut -d, -f1)
+GONE=${GONE%%:*}
+docker stop "$GONE" >/dev/null
 # Nobody has noticed yet. The writes go on, also those whose pipeline begins
 # with the server that is gone.
 first=0
 for i in $(seq 1 12); do
     docker exec "$CLIENT" "${CLI[@]}" put /data.bin "/replica_healing/gone$i" >"$WORK/put.log" 2>&1 ||
-        fail "a write failed after dfs-chunkserver-extra2 stopped: $(cat "$WORK/put.log")"
-    ! grep -q "dfs-chunkserver-extra2:50052 cannot be reached" "$WORK/put.log" || first=$((first + 1))
+        fail "a write failed after $GONE stopped: $(cat "$WORK/put.log")"
+    ! grep -q "$GONE:50052 cannot be reached" "$WORK/put.log" || first=$((first + 1))
 done
 [ "$first" -gt 0 ] || fail "no pipeline began with the stopped server, so nothing was tested"
 pass "12 writes succeeded, $first of them past a stopped first server"
 # The Master of the shard that has /replica_healing.
 for _ in $(seq 1 30); do
-    docker logs --since 40s dfs-master1-shard2 2>&1 | grep -q "ChunkServer dfs-chunkserver-extra2:50052 is dead" && break
+    docker logs --since 40s dfs-master1-shard2 2>&1 | grep -q "ChunkServer $GONE:50052 is dead" && break
     sleep 1
 done
 FILE="/replica_healing/three"
@@ -159,7 +165,8 @@ docker exec "$CLIENT" "${CLI[@]}" put /data.bin "$FILE" >/dev/null
 [ "$(listed_holders "$FILE" | wc -l)" -eq 3 ] || fail "$FILE does not start with 3 copies"
 LINE=$(block_line)
 BLOCK=${LINE%% *}
-LOSER=dfs-chunkserver-extra
+LOCS_NOW=${LINE#* }
+LOSER=${LOCS_NOW%%:*} # any of the three
 docker exec "$LOSER" sh -c 'rm -f /data/*/????????-????-*' # blocks and their hash files
 ! docker exec "$LOSER" sh -c "ls /data/*/$BLOCK" >/dev/null 2>&1 || fail "the block is still there"
 docker restart -t 1 "$LOSER" >/dev/null

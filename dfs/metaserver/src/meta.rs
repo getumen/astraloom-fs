@@ -1,0 +1,731 @@
+//! The metadata of files on a key-value store (docs/multi_raft.md).
+//!
+//! **Not in use yet**: the Master still applies `MasterCommand`s to a
+//! `MasterState`. Here are staging a write, allocating its blocks, publishing
+//! it, also as one version of several parts, aborting it, changing a file's
+//! attributes, deleting it, and renaming it (rename.rs), deleting a bucket
+//! (bucket.rs), what a leader changes by itself (change.rs), and what it does
+//! from time to time (sweep.rs). Each of these is made of steps about one path
+//! (step.rs), which are done by the node that leads its range.
+//!
+//! Everything about a path is under keys that begin with the path, so it
+//! stays in one range. A request names one path, holds the latch of all its
+//! keys, and is evaluated by the leader of the range: a function of a view
+//! gives the writes and the answer. The answer is stored with the writes, and
+//! an attempt that comes later gets it. Answers go when the floor of the range
+//! reaches the stamps of their requests, and an attempt that is not above the
+//! floor and has no answer is refused. No clock needs to be right for this
+//! (formal/tla/RequestRecord.tla).
+
+use crate::dfs::{BlockInfo, BlockReport, ComposeFileRequest, FileMetadata, WritePrecondition};
+use crate::master::{
+    check_precondition, fill_reports, reports_every_block, BAD_BLOCK_REPORTS, INVALID_PART,
+    NO_SUCH_UPLOAD, PATH_LOCKED_ERROR, PRECONDITION_FAILED,
+};
+use crate::sessions::STALE_REQUEST;
+use anyhow::{Context as _, Result};
+use prost::Message;
+use raftstore::kv::{update, Key, Kv, KvError, Latches, View, WriteBatch};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+/// What a key under a path is.
+mod kind {
+    pub const CLOSING: u8 = b'b';
+    pub const DECISION: u8 = b'c';
+    pub const DONE: u8 = b'd';
+    pub const FILE: u8 = b'f';
+    pub const GARBAGE: u8 = b'g';
+    pub const LOCK: u8 = b't';
+    pub const STAGED: u8 = b'w';
+    pub const GRAVE: u8 = b'x';
+}
+
+/// The prefix of all keys of `path`, which is also the name of their latch.
+pub fn path_key(path: &str) -> Key {
+    [path.as_bytes(), &[0]].concat()
+}
+
+fn key(path: &str, kind: u8, rest: &[u8]) -> Key {
+    [path.as_bytes(), &[0, kind], rest].concat()
+}
+
+/// The end of the keys that begin with `prefix`, whose last byte is not 255.
+fn end_of(prefix: &[u8]) -> Key {
+    let mut end = prefix.to_vec();
+    *end.last_mut().expect("a prefix is not empty") += 1;
+    end
+}
+
+/// One request of a client: every attempt of it has the same.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestId {
+    pub client: String,
+    /// Higher than those of the client's earlier requests, and otherwise the
+    /// time in milliseconds by the client's clock.
+    pub stamp: u64,
+}
+
+impl RequestId {
+    fn key(&self, path: &str) -> Key {
+        self.key_as(path, kind::DONE)
+    }
+
+    /// The request in the end of a key (`key_as`).
+    fn of(rest: &[u8]) -> Result<Self> {
+        let (stamp, client) = rest.split_first_chunk::<8>().context("a bad key")?;
+        Ok(RequestId {
+            client: String::from_utf8(client.to_vec())?,
+            stamp: u64::from_be_bytes(*stamp),
+        })
+    }
+
+    /// The key of what this request has at `path`, sorted by stamp.
+    fn key_as(&self, path: &str, kind: u8) -> Key {
+        let rest = [&self.stamp.to_be_bytes()[..], self.client.as_bytes()].concat();
+        key(path, kind, &rest)
+    }
+}
+
+pub type Answer = std::result::Result<Reply, String>;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Reply {
+    Done,
+    /// The block that was allocated.
+    Block {
+        block_id: String,
+        locations: Vec<String>,
+    },
+    /// The version that was published.
+    Version(Box<FileMetadata>),
+}
+
+/// A block whose copies are to be deleted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Garbage {
+    pub since_ms: u64,
+    pub locations: Vec<String>,
+}
+
+/// Discarded blocks, each with its key.
+pub type GarbageList = Vec<(Key, Garbage)>;
+
+/// What to do with a path.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Op {
+    /// Stage a write, invisible to readers. The precondition is checked here to
+    /// fail early, and again when the write is published.
+    Create {
+        writer_id: String,
+        ec: (i32, i32),
+        precondition: Option<WritePrecondition>,
+    },
+    Allocate {
+        writer_id: String,
+        block_id: String,
+        locations: Vec<String>,
+    },
+    /// Publish a staged write in place of the current version.
+    Complete {
+        writer_id: String,
+        size: u64,
+        etag_md5: String,
+        created_at_ms: u64,
+        blocks: Vec<BlockReport>,
+        precondition: Option<WritePrecondition>,
+        attributes: HashMap<String, String>,
+    },
+    /// Finish a staged write without publishing it: it can become a part of a
+    /// composed version. With `part_of`, only while the write with this id is
+    /// there.
+    Seal {
+        writer_id: String,
+        size: u64,
+        etag_md5: String,
+        created_at_ms: u64,
+        blocks: Vec<BlockReport>,
+        attributes: HashMap<String, String>,
+        part_of: String,
+    },
+    /// Publish the blocks of sealed writes as one version. The request's path
+    /// must be the path.
+    Compose(Box<ComposeFileRequest>),
+    /// Discard the staged write, or all whose ids begin with `writer_id`.
+    Abort {
+        writer_id: String,
+        prefix: bool,
+    },
+    /// Replace the attributes of the current version whose names begin with
+    /// `prefix`, if it has the generation `if_generation`, or in any (0).
+    SetAttributes {
+        prefix: String,
+        attributes: HashMap<String, String>,
+        if_generation: u64,
+    },
+    Delete,
+}
+
+/// Checks a path as it enters the metadata: the byte 0 ends it in a key.
+pub fn check_path(path: &str) -> std::result::Result<(), String> {
+    if path.is_empty() || path.bytes().any(|b| b == 0) {
+        return Err("a path must not be empty or contain a zero byte".to_string());
+    }
+    Ok(())
+}
+
+/// Reads the metadata of paths from a view.
+pub struct Reader<'a, V>(pub &'a V);
+
+impl<V: View> Reader<'_, V> {
+    pub fn file(&self, path: &str) -> Result<Option<FileMetadata>> {
+        self.message(&key(path, kind::FILE, b""))
+    }
+
+    pub fn staged(&self, path: &str, writer_id: &str) -> Result<Option<FileMetadata>> {
+        self.message(&key(path, kind::STAGED, writer_id.as_bytes()))
+    }
+
+    /// The staged writes of `path` whose ids begin with `prefix`, by id.
+    pub fn all_staged(&self, path: &str, prefix: &str) -> Result<Vec<FileMetadata>> {
+        let first = key(path, kind::STAGED, prefix.as_bytes());
+        let mut writes = Vec::new();
+        for (_, value) in self.0.scan(&first, Some(&end_of(&first)), usize::MAX)? {
+            writes.push(FileMetadata::decode(&value[..]).context("Corrupted metadata")?);
+        }
+        Ok(writes)
+    }
+
+    fn message(&self, key: &[u8]) -> Result<Option<FileMetadata>> {
+        let bytes = self.0.get(key)?;
+        let message = bytes.map(|b| FileMetadata::decode(&b[..])).transpose();
+        message.context("Corrupted metadata")
+    }
+
+    fn record<T: serde::de::DeserializeOwned>(&self, key: &[u8]) -> Result<Option<T>> {
+        let bytes = self.0.get(key)?;
+        let record = bytes.map(|b| postcard::from_bytes(&b)).transpose();
+        record.context("Corrupted record")
+    }
+
+    /// Whether a rename holds the path. Its file may show at the destination
+    /// already, so a reader must wait, too.
+    pub fn locked(&self, path: &str) -> Result<bool> {
+        self.has(path, kind::LOCK)
+    }
+
+    /// Whether a change of the file at `path` is refused: a rename holds it, or
+    /// it is the marker of a bucket that is being deleted.
+    fn held(&self, path: &str) -> Result<bool> {
+        Ok(self.locked(path)? || self.has(path, kind::CLOSING)?)
+    }
+
+    fn has(&self, path: &str, kind: u8) -> Result<bool> {
+        let first = key(path, kind, b"");
+        Ok(!self.0.scan(&first, Some(&end_of(&first)), 1)?.is_empty())
+    }
+
+    /// The generation of a version that is published at `path` now.
+    fn next_generation(&self, path: &str, now_ms: u64) -> Result<u64> {
+        let grave: Option<u64> = self.record(&key(path, kind::GRAVE, b""))?;
+        let last = self.file(path)?.map_or(0, |f| f.generation);
+        // A deleted version whose record is gone was not above the floor.
+        let last = last.max(grave.unwrap_or(0)).max(self.0.floor());
+        Ok(now_ms.max(last + 1))
+    }
+
+    /// The first `limit` files whose path begins with `prefix` and is after
+    /// `after`, in order, of those in the view (`list`).
+    pub fn list(&self, prefix: &str, after: &str, limit: usize) -> Result<Vec<FileMetadata>> {
+        let mut files = Vec::new();
+        let mut start = prefix.as_bytes().to_vec();
+        if !after.is_empty() {
+            start = start.max(end_of(&path_key(after)));
+        }
+        while files.len() < limit {
+            // From one path to the next, whatever else each has.
+            let Some((found, value)) = self.0.scan(&start, None, 1)?.pop() else {
+                break;
+            };
+            if !found.starts_with(prefix.as_bytes()) {
+                break;
+            }
+            let zero = found.iter().position(|b| *b == 0).context("a bad key")?;
+            let path = std::str::from_utf8(&found[..zero]).context("a bad path")?;
+            if found[zero + 1..] == [kind::FILE] {
+                files.push(FileMetadata::decode(&value[..]).context("Corrupted metadata")?);
+            } else if let Some(file) = self.file(path)? {
+                files.push(file);
+            }
+            start = end_of(&path_key(path));
+        }
+        Ok(files)
+    }
+
+    /// The garbage among the first `limit` keys from `start` on: for each block
+    /// its key and what it is. Also where to go on, if there may be more.
+    pub fn garbage(&self, start: &[u8], limit: usize) -> Result<(GarbageList, Option<Key>)> {
+        let pairs = self.0.scan(start, None, limit)?;
+        let next = match pairs.last() {
+            Some((last, _)) if pairs.len() == limit => Some([&last[..], &[0]].concat()),
+            _ => None,
+        };
+        let mut out = Vec::new();
+        for (key, value) in pairs {
+            let zero = key.iter().position(|b| *b == 0).context("a bad key")?;
+            if key.get(zero + 1) == Some(&kind::GARBAGE) {
+                out.push((key, postcard::from_bytes(&value).context("Bad garbage")?));
+            }
+        }
+        Ok((out, next))
+    }
+}
+
+fn put_record<T: Serialize>(batch: &mut WriteBatch, key: Key, record: &T) -> Result<()> {
+    batch.put(key, postcard::to_stdvec(record)?);
+    Ok(())
+}
+
+/// Evaluates one attempt of a request on `path`: the writes, and the answer.
+/// `now_ms` is the leader's clock.
+pub fn evaluate(
+    view: &impl View,
+    path: &str,
+    id: &RequestId,
+    op: Op,
+    now_ms: u64,
+) -> Result<(WriteBatch, Answer)> {
+    if let Err(e) = check_path(path) {
+        return Ok((WriteBatch::default(), Err(e)));
+    }
+    let reader = Reader(view);
+    if let Some(answer) = reader.record::<Answer>(&id.key(path))? {
+        return Ok((WriteBatch::default(), answer));
+    }
+    if let Some(refusal) = below_floor(view, id) {
+        return Ok((WriteBatch::default(), Err(refusal)));
+    }
+    let (mut batch, answer) = match execute(&reader, path, op, now_ms)? {
+        Ok((batch, reply)) => (batch, Ok(reply)),
+        // A refusal writes nothing but itself.
+        Err(e) => (WriteBatch::default(), Err(e)),
+    };
+    put_record(&mut batch, id.key(path), &answer)?;
+    Ok((batch, answer))
+}
+
+/// The refusal of a request that the floor has reached and that has no
+/// record: it may have had one. It is not recorded, and stays, because floors
+/// only rise.
+fn below_floor(view: &impl View, id: &RequestId) -> Option<String> {
+    let floor = view.floor();
+    (id.stamp <= floor).then(|| {
+        format!(
+            "{STALE_REQUEST}: request {} of {} is not above {floor}; it was not executed now, and \
+             if it was sent before, its outcome is unknown",
+            id.stamp, id.client
+        )
+    })
+}
+
+type Executed = Result<std::result::Result<(WriteBatch, Reply), String>>;
+
+fn execute(reader: &Reader<impl View>, path: &str, op: Op, now_ms: u64) -> Executed {
+    let mut batch = WriteBatch::default();
+    let no_write = |writer_id: &str| Ok(Err(format!("No write {} of {}", writer_id, path)));
+    match op {
+        Op::Create {
+            writer_id,
+            ec,
+            precondition,
+        } => {
+            if reader.staged(path, &writer_id)?.is_some() {
+                return Ok(Ok((batch, Reply::Done)));
+            }
+            if reader.held(path)? {
+                return Ok(Err(PATH_LOCKED_ERROR.to_string()));
+            }
+            let current = reader.file(path)?;
+            if let Err(e) = check_precondition(current.as_ref(), precondition.as_ref()) {
+                return Ok(Err(e));
+            }
+            let write = FileMetadata {
+                path: path.to_string(),
+                ec_data_shards: ec.0,
+                ec_parity_shards: ec.1,
+                writer_id,
+                created_at_ms: now_ms,
+                ..Default::default()
+            };
+            put_staged(&mut batch, &write);
+            Ok(Ok((batch, Reply::Done)))
+        }
+        Op::Allocate {
+            writer_id,
+            block_id,
+            locations,
+        } => {
+            let Some(mut write) = reader.staged(path, &writer_id)? else {
+                return no_write(&writer_id);
+            };
+            write.blocks.push(BlockInfo {
+                block_id: block_id.clone(),
+                locations: locations.clone(),
+                ec_data_shards: write.ec_data_shards,
+                ec_parity_shards: write.ec_parity_shards,
+                ..Default::default()
+            });
+            put_staged(&mut batch, &write);
+            let reply = Reply::Block {
+                block_id,
+                locations,
+            };
+            Ok(Ok((batch, reply)))
+        }
+        Op::Complete {
+            writer_id,
+            size,
+            etag_md5,
+            created_at_ms,
+            blocks,
+            precondition,
+            attributes,
+        } => {
+            let Some(write) = reader.staged(path, &writer_id)? else {
+                return no_write(&writer_id);
+            };
+            if !reports_every_block(&write, &blocks) {
+                return Ok(Err(BAD_BLOCK_REPORTS.to_string()));
+            }
+            let mut version = write.clone();
+            fill_reports(&mut version, &blocks);
+            version.size = size;
+            version.etag_md5 = etag_md5;
+            version.created_at_ms = created_at_ms;
+            version.attributes = attributes;
+            publish(reader, version, precondition.as_ref(), &[write], now_ms)
+        }
+        Op::Seal {
+            writer_id,
+            size,
+            etag_md5,
+            created_at_ms,
+            blocks,
+            attributes,
+            part_of,
+        } => {
+            if !part_of.is_empty() && reader.staged(path, &part_of)?.is_none() {
+                return Ok(Err(format!(
+                    "{}: upload {} was completed or aborted",
+                    NO_SUCH_UPLOAD, part_of
+                )));
+            }
+            let Some(mut write) = reader.staged(path, &writer_id)? else {
+                return no_write(&writer_id);
+            };
+            if !reports_every_block(&write, &blocks) {
+                return Ok(Err(BAD_BLOCK_REPORTS.to_string()));
+            }
+            fill_reports(&mut write, &blocks);
+            write.size = size;
+            write.etag_md5 = etag_md5;
+            write.created_at_ms = created_at_ms;
+            write.attributes = attributes;
+            write.sealed = true;
+            put_staged(&mut batch, &write);
+            Ok(Ok((batch, Reply::Done)))
+        }
+        Op::Compose(request) => compose(reader, path, *request, now_ms),
+        Op::Abort { writer_id, prefix } => {
+            for write in reader.all_staged(path, &writer_id)? {
+                if prefix || write.writer_id == writer_id {
+                    batch.delete(staged_key(&write));
+                    discard(&mut batch, &write, None, now_ms)?;
+                }
+            }
+            Ok(Ok((batch, Reply::Done)))
+        }
+        Op::SetAttributes {
+            prefix,
+            attributes,
+            if_generation,
+        } => {
+            if prefix.is_empty() || attributes.keys().any(|k| !k.starts_with(&prefix)) {
+                let e = format!("Attribute names must start with {:?}", prefix);
+                return Ok(Err(e));
+            }
+            if reader.held(path)? {
+                return Ok(Err(PATH_LOCKED_ERROR.to_string()));
+            }
+            let Some(mut file) = reader.file(path)? else {
+                return Ok(Err("File not found".to_string()));
+            };
+            if if_generation != 0 && file.generation != if_generation {
+                return Ok(Err(format!(
+                    "{}: generation is {}, not {}",
+                    PRECONDITION_FAILED, file.generation, if_generation
+                )));
+            }
+            file.attributes.retain(|k, _| !k.starts_with(&prefix));
+            file.attributes.extend(attributes);
+            batch.put(key(path, kind::FILE, b""), file.encode_to_vec());
+            Ok(Ok((batch, Reply::Done)))
+        }
+        Op::Delete => {
+            let Some(file) = reader.file(path)? else {
+                return Ok(Err("File not found".to_string()));
+            };
+            if reader.held(path)? {
+                return Ok(Err(PATH_LOCKED_ERROR.to_string()));
+            }
+            remove(&mut batch, &file)?;
+            discard(&mut batch, &file, None, now_ms)?;
+            Ok(Ok((batch, Reply::Done)))
+        }
+    }
+}
+
+fn staged_key(write: &FileMetadata) -> Key {
+    key(&write.path, kind::STAGED, write.writer_id.as_bytes())
+}
+
+fn put_staged(batch: &mut WriteBatch, write: &FileMetadata) {
+    batch.put(staged_key(write), write.encode_to_vec());
+}
+
+/// Puts `version` in place of the current one, if the path may change and the
+/// precondition holds, and ends the staged writes that it is made of
+/// (formal/tla/ObjectPut.tla).
+fn publish(
+    reader: &Reader<impl View>,
+    mut version: FileMetadata,
+    precondition: Option<&WritePrecondition>,
+    consumed: &[FileMetadata],
+    now_ms: u64,
+) -> Executed {
+    let mut batch = WriteBatch::default();
+    let path = version.path.clone();
+    if reader.held(&path)? {
+        return Ok(Err(PATH_LOCKED_ERROR.to_string()));
+    }
+    let current = reader.file(&path)?;
+    if let Err(e) = check_precondition(current.as_ref(), precondition) {
+        return Ok(Err(e));
+    }
+    version.sealed = false;
+    version.generation = reader.next_generation(&path, now_ms)?;
+    for write in consumed {
+        batch.delete(staged_key(write));
+        discard(&mut batch, write, Some(&version), now_ms)?;
+    }
+    if let Some(current) = &current {
+        discard(&mut batch, current, Some(&version), now_ms)?;
+    }
+    batch.put(key(&path, kind::FILE, b""), version.encode_to_vec());
+    Ok(Ok((batch, Reply::Version(Box::new(version)))))
+}
+
+/// The attributes of the sealed write `writer_id`, which stands for an upload
+/// in parts; none if there is no id.
+fn upload(
+    reader: &Reader<impl View>,
+    path: &str,
+    writer_id: &str,
+) -> Result<std::result::Result<HashMap<String, String>, String>> {
+    if writer_id.is_empty() {
+        return Ok(Ok(HashMap::new()));
+    }
+    Ok(match reader.staged(path, writer_id)? {
+        Some(write) if write.sealed => Ok(write.attributes),
+        _ => Err(format!(
+            "{}: no write {} of {}",
+            NO_SUCH_UPLOAD, writer_id, path
+        )),
+    })
+}
+
+/// Publishes the blocks of the parts, in order, with the attributes of the
+/// upload, the request's own over them, and the arrays of the parts joined.
+fn compose(
+    reader: &Reader<impl View>,
+    path: &str,
+    request: ComposeFileRequest,
+    now_ms: u64,
+) -> Executed {
+    if request.path != path {
+        return Ok(Err("a composition of another path".to_string()));
+    }
+    let mut attributes = match upload(reader, path, &request.attributes_from)? {
+        Ok(attributes) => attributes,
+        Err(e) => return Ok(Err(e)),
+    };
+    attributes.extend(request.attributes);
+    if request.parts.is_empty() {
+        return Ok(Err("No parts".to_string()));
+    }
+    let mut parts = Vec::new();
+    for part in &request.parts {
+        let mut writes = reader.all_staged(path, &part.writer_id_prefix)?.into_iter();
+        match writes.find(|w| w.sealed && w.etag_md5 == part.etag_md5) {
+            Some(write) => parts.push(write),
+            None => {
+                return Ok(Err(format!(
+                    "{}: no part {} with etag {}",
+                    INVALID_PART, part.writer_id_prefix, part.etag_md5
+                )))
+            }
+        }
+    }
+    for name in &request.concat_attributes {
+        let mut items = Vec::new();
+        for part in &parts {
+            let array = part
+                .attributes
+                .get(name)
+                .map_or("[]", String::as_str)
+                .trim();
+            let inner = array.strip_prefix('[').and_then(|a| a.strip_suffix(']'));
+            let Some(inner) = inner.map(str::trim) else {
+                let e = format!("attribute {} of a part is not a JSON array", name);
+                return Ok(Err(e));
+            };
+            if !inner.is_empty() {
+                items.push(inner);
+            }
+        }
+        attributes.insert(name.clone(), format!("[{}]", items.join(",")));
+    }
+    let version = FileMetadata {
+        path: path.to_string(),
+        writer_id: request.writer_id,
+        size: parts.iter().map(|p| p.size).sum(),
+        blocks: parts.iter().flat_map(|p| p.blocks.clone()).collect(),
+        etag_md5: request.etag_md5,
+        created_at_ms: request.created_at_ms,
+        attributes,
+        ..Default::default()
+    };
+    let mut consumed = parts;
+    if !request.discard_prefix.is_empty() {
+        consumed.extend(reader.all_staged(path, &request.discard_prefix)?);
+    }
+    publish(
+        reader,
+        version,
+        request.precondition.as_ref(),
+        &consumed,
+        now_ms,
+    )
+}
+
+/// Deletes the published version `file`, but not its blocks.
+fn remove(batch: &mut WriteBatch, file: &FileMetadata) -> Result<()> {
+    batch.delete(key(&file.path, kind::FILE, b""));
+    // A file that is created here again needs a higher generation.
+    let grave = key(&file.path, kind::GRAVE, b"");
+    put_record(batch, grave, &file.generation)
+}
+
+/// Records the blocks of `dropped` as garbage, but for those of `kept`.
+fn discard(
+    batch: &mut WriteBatch,
+    dropped: &FileMetadata,
+    kept: Option<&FileMetadata>,
+    now_ms: u64,
+) -> Result<()> {
+    let kept: HashSet<&str> = kept
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .map(|b| b.block_id.as_str())
+        .collect();
+    for block in &dropped.blocks {
+        if !kept.contains(block.block_id.as_str()) {
+            let garbage = Garbage {
+                since_ms: now_ms,
+                locations: block.locations.clone(),
+            };
+            let at = key(&dropped.path, kind::GARBAGE, block.block_id.as_bytes());
+            put_record(batch, at, &garbage)?;
+        }
+    }
+    Ok(())
+}
+
+/// The records of `path` that the floor has reached, to be deleted under its
+/// latch: answers, and the generation of a deleted version.
+pub fn expire(view: &impl View, path: &str) -> Result<WriteBatch> {
+    let mut batch = WriteBatch::default();
+    let floor = view.floor();
+    let done = key(path, kind::DONE, b"");
+    let end = match floor.checked_add(1) {
+        Some(above) => key(path, kind::DONE, &above.to_be_bytes()),
+        None => end_of(&done),
+    };
+    for (key, _) in view.scan(&done, Some(&end), usize::MAX)? {
+        batch.delete(key);
+    }
+    let at = key(path, kind::GRAVE, b"");
+    let grave: Option<u64> = Reader(view).record(&at)?;
+    if grave.is_some_and(|generation| generation <= floor) {
+        batch.delete(at);
+    }
+    Ok(batch)
+}
+
+fn now_ms() -> Result<u64> {
+    let since_epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    Ok(since_epoch.as_millis() as u64)
+}
+
+/// The first `limit` files whose path begins with `prefix` and is after `after`,
+/// in order, in however many ranges they are. A range is read as it is when its
+/// turn comes.
+pub async fn list(
+    steps: &impl Steps,
+    prefix: &str,
+    after: &str,
+    limit: usize,
+) -> std::result::Result<Vec<FileMetadata>, KvError> {
+    let mut files = Vec::new();
+    let mut from = prefix.as_bytes().to_vec();
+    if !after.is_empty() {
+        from = from.max(end_of(&path_key(after)));
+    }
+    while files.len() < limit {
+        let list = Step::List {
+            prefix: prefix.to_string(),
+            after: after.to_string(),
+            from,
+            limit: limit - files.len(),
+        };
+        let Done::Files(found, end) = steps.run(list).await? else {
+            return Err(KvError::Other("not a listing".to_string()));
+        };
+        files.extend(found);
+        match end {
+            Some(end) => from = end,
+            None => break,
+        }
+    }
+    Ok(files)
+}
+
+fn failed(e: anyhow::Error) -> KvError {
+    KvError::Other(format!("{e:#}"))
+}
+
+pub mod bucket;
+pub mod change;
+pub mod rename;
+pub mod step;
+pub mod sweep;
+
+use step::{Done, Step, Steps};
+
+#[cfg(test)]
+mod against_master;
+#[cfg(test)]
+mod conformance;
+#[cfg(test)]
+mod tests;

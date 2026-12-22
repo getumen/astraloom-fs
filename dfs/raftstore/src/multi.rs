@@ -41,7 +41,7 @@ const SNAPSHOT_TICKS: u64 = 50;
 /// Entries in a range's log before it is cut.
 const MAX_LOG: usize = 1_000;
 
-/// An entry of a range's log. Both kinds name the version of the range they
+/// An entry of a range's log. All kinds name the version of the range they
 /// were made for, and do nothing in another one: the keys of a write may
 /// belong to another range by then (formal/tla/RangeSplit.tla).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +55,11 @@ pub enum RangeCommand {
         version: u64,
         at: Vec<u8>,
         right: RangeId,
+    },
+    /// Raises `View::floor`, if it is lower.
+    RaiseFloor {
+        version: u64,
+        floor: u64,
     },
 }
 
@@ -745,6 +750,11 @@ impl Replica {
                     self.disk
                         .apply_split((index, entry.term), at, *right, config)?;
                     made.push((*right, self.core.role == Role::Leader));
+                }
+                Command::App(RangeCommand::RaiseFloor { version, floor })
+                    if *version == current.version =>
+                {
+                    self.disk.apply_floor(index, *floor)?
                 }
                 Command::App(_) => {
                     self.disk.apply(index, None)?;

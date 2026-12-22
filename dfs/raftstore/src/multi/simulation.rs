@@ -5,7 +5,8 @@
 //!
 //! Clients add 1 to a counter, the way `kv::update` does: a read in the range
 //! that has the counter's key, an evaluation on `view_in`, and a proposal,
-//! under a latch of the node. Ranges are split all the while.
+//! under a latch of the node. Ranges are split and their floors raised all the
+//! while.
 //!
 //! Checked after every step:
 //! - an entry that one replica has committed is the one every replica commits
@@ -34,6 +35,8 @@ struct Update {
     range: RangeId,
     /// A split at `key` into this range, not an update.
     split: Option<RangeId>,
+    /// A new floor for the range, not an update.
+    floor: Option<u64>,
     /// The number it wrote, once proposed.
     value: Option<u32>,
     /// The highest number answered for the key when the update began.
@@ -79,6 +82,7 @@ struct Stats {
     snapshots: usize,
     elections: usize,
     splits: usize,
+    floors: usize,
     changed: usize,
 }
 
@@ -86,6 +90,7 @@ struct Stats {
 struct State {
     bounds: Bounds,
     version: u64,
+    floor: u64,
     counters: BTreeMap<Vec<u8>, u32>,
 }
 
@@ -124,9 +129,14 @@ fn after(mut state: State, command: Option<RangeCommand>) -> (State, Option<(Ran
                     end: state.bounds.end.replace(at.clone()),
                 },
                 version: state.version,
+                floor: state.floor,
                 counters: state.counters.split_off(&at),
             };
             (state, Some((right, new)))
+        }
+        Some(RangeCommand::RaiseFloor { version, floor }) if version == state.version => {
+            state.floor = state.floor.max(floor);
+            (state, None)
         }
         _ => (state, None),
     }
@@ -168,6 +178,7 @@ impl Sim {
                     let state = State {
                         bounds: first_bounds(r, ranges),
                         version: 0,
+                        floor: 0,
                         counters: BTreeMap::new(),
                     };
                     ((r, 0), state)
@@ -243,6 +254,8 @@ impl Sim {
                             at: key,
                             right,
                         }
+                    } else if let Some(floor) = update.floor {
+                        RangeCommand::RaiseFloor { version, floor }
                     } else {
                         let now = view.get(&key).unwrap().map_or(0, |v| number(&v));
                         assert!(
@@ -272,6 +285,7 @@ impl Sim {
                     let update = &self.updates[&id];
                     match result {
                         Ok(()) if update.split.is_some() => self.stats.splits += 1,
+                        Ok(()) if update.floor.is_some() => self.stats.floors += 1,
                         Ok(()) => {
                             self.stats.answered += 1;
                             let value = update.value.unwrap();
@@ -301,7 +315,7 @@ impl Sim {
 
     fn end(&mut self, id: u64) {
         let update = self.updates.remove(&id).unwrap();
-        if update.split.is_none() {
+        if update.split.is_none() && update.floor.is_none() {
             self.latches.remove(&(update.node, update.key));
         }
     }
@@ -360,6 +374,7 @@ impl Sim {
             let state = State {
                 bounds: descriptor.bounds.clone(),
                 version: descriptor.version,
+                floor: descriptor.floor,
                 counters: counters.into_iter().map(|(k, v)| (k, number(&v))).collect(),
             };
             assert_eq!(
@@ -411,7 +426,7 @@ impl Sim {
         self.step(m.to, 0, inputs);
     }
 
-    /// Starts an update of a counter, or, rarely, a split.
+    /// Starts an update of a counter, or, rarely, a split or a higher floor.
     fn start_update(&mut self, splits: bool) {
         let key = self.rng.gen_range(0..KEYS);
         // The replicas that have the key, by their nodes' own descriptors.
@@ -441,7 +456,9 @@ impl Sim {
             self.next_range += 1;
             self.next_range - 1
         });
-        if split.is_none() && !self.latches.insert((node, key)) {
+        let raise = splits && split.is_none() && self.rng.gen_bool(0.05);
+        let floor = raise.then(|| self.rng.gen_range(1..1_000));
+        if split.is_none() && floor.is_none() && !self.latches.insert((node, key)) {
             return;
         }
         self.next_id += 1;
@@ -452,6 +469,7 @@ impl Sim {
             key,
             range,
             split,
+            floor,
             value: None,
             seen: answered.and_then(|a| a.iter().max().copied()).unwrap_or(0),
         };
@@ -583,6 +601,7 @@ fn simulate(seeds: std::ops::Range<u64>, ranges: usize, steps: usize) {
                     t.snapshots += stats.snapshots;
                     t.elections += stats.elections;
                     t.splits += stats.splits;
+                    t.floors += stats.floors;
                     t.changed += stats.changed;
                 }
             });
@@ -592,7 +611,7 @@ fn simulate(seeds: std::ops::Range<u64>, ranges: usize, steps: usize) {
     println!("{t:?}");
     // The runs were not idle.
     assert!(t.answered > 0 && t.lost > 0 && t.refused > 0 && t.failures > 0 && t.elections > 0);
-    assert!(t.splits > 0 && t.changed > 0);
+    assert!(t.splits > 0 && t.changed > 0 && t.floors > 0);
 }
 
 /// `CONFORMANCE_FULL=1` (formal/check.sh) runs more seeds.

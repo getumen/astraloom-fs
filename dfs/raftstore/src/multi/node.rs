@@ -134,6 +134,14 @@ impl MultiNode {
         self.propose(basis, command).await
     }
 
+    /// Raises the floor of the range that has `at`.
+    pub async fn raise_floor(&self, at: Key, floor: u64) -> Result<(), KvError> {
+        let (view, basis) = self.view(std::slice::from_ref(&at)).await?;
+        let version = view.descriptor().version;
+        self.propose(basis, RangeCommand::RaiseFloor { version, floor })
+            .await
+    }
+
     async fn propose(&self, basis: Basis, command: RangeCommand) -> Result<(), KvError> {
         self.ask(|reply| Request::Propose {
             range: basis.range,

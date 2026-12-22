@@ -300,12 +300,21 @@ for mode in SendEarly LeaveOut; do
     fi
 done
 
-for model in RangeSplit SplitSnapshots SplitQuorum; do
+for model in RangeSplit SplitSnapshots SplitQuorum RequestRecord RenameLock RenameLock-Opposite BucketClose CopyNames; do
     java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/$model" \
-        -config "$root/formal/tla/$model.cfg" "$root/formal/tla/$model.tla"
+        -config "$root/formal/tla/$model.cfg" "$root/formal/tla/${model%%-*}.tla"
 done
 for variant in "RangeSplit-NoVersion:12:Invariant RightState is violated" "RangeSplit-Overlap:12:Invariant OneOwner is violated" \
     "RangeSplit-NoCreate:13:Temporal properties were violated" "SplitSnapshots-Old:13:Temporal properties were violated" \
+    "RequestRecord-NoRecord:12:Invariant AppliedOnce is violated" "RequestRecord-LeftBehind:12:Invariant AppliedOnce is violated" \
+    "RequestRecord-NoFloor:12:Invariant AppliedOnce is violated" "RequestRecord-FloorLeftBehind:12:Invariant AppliedOnce is violated" \
+    "RequestRecord-DropAbove:12:Invariant AppliedOnce is violated" "RequestRecord-BelowFloor:12:Invariant OwnGeneration is violated" "RequestRecord-NoTombstone:12:Invariant OwnGeneration is violated" \
+    "RenameLock-NoLock:12:Invariant NothingBack is violated" "RenameLock-DropDecision:12:Invariant OnePlace is violated" \
+    "RenameLock-NoFloor:12:Invariant NothingBack is violated" "RenameLock-DeleteFirst:12:Invariant NothingLost is violated" \
+    "BucketClose-CheckFirst:12:Invariant NoOrphans is violated" "BucketClose-KeepStaged:12:Invariant NoOrphans is violated" \
+    "BucketClose-NoIds:12:Invariant NoOrphans is violated" \
+    "CopyNames-AnyCopy:12:Invariant Held is violated" "CopyNames-LastName:12:Invariant Held is violated" \
+    "CopyNames-AnyVersion:12:Invariant Held is violated" \
     "SplitQuorum-Jump:12:Invariant OnAMajority is violated" "SplitQuorum-LastOnly:12:Invariant OnAMajority is violated"; do
     IFS=: read -r mode code message <<< "$variant"
     set +e

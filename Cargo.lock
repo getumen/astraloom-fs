@@ -1049,6 +1049,7 @@ dependencies = [
  "bytes",
  "clap",
  "dfs-common",
+ "postcard",
  "prometheus",
  "proptest",
  "prost",

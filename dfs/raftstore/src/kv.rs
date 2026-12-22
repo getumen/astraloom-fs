@@ -57,8 +57,17 @@ pub trait View: Send {
     fn get(&self, key: &[u8]) -> Result<Option<Value>>;
 
     /// The first `limit` pairs with `start <= key` and, if given, `key < end`,
-    /// in key order.
+    /// in key order, as far as the view goes (`end`).
     fn scan(&self, start: &[u8], end: Option<&[u8]>, limit: usize) -> Result<Vec<(Key, Value)>>;
+
+    /// Where the view ends: the first key after it, or None. A scan stops here,
+    /// and goes on in another view, of that key.
+    fn end(&self) -> Option<Key>;
+
+    /// The floor of the range: a number that only rises, is part of the
+    /// replicated state, and goes to both ranges of a split. What has a number
+    /// up to it is over (formal/tla/RequestRecord.tla).
+    fn floor(&self) -> u64;
 }
 
 /// Why a store did not do what was asked.
@@ -167,8 +176,9 @@ impl Latches {
 
 /// Evaluates a request and writes its outcome. `keys` must name every key
 /// that `evaluate` reads to decide and every key it writes: no other request
-/// changes them between the evaluation and the write. An empty batch is not
-/// written.
+/// changes them between the evaluation and the write. A name can stand for all
+/// keys that begin with it, if every request on one of them uses the same. An
+/// empty batch is not written.
 ///
 /// It runs to its end even if the caller stops waiting: a latch released
 /// with the batch still in the log would let the next request read the
@@ -191,7 +201,10 @@ where
         let (batch, answer) = evaluate(&view).map_err(|e| KvError::Other(format!("{:#}", e)))?;
         drop(view);
         debug_assert!(
-            batch.ops.iter().all(|(key, _)| keys.contains(key)),
+            batch
+                .ops
+                .iter()
+                .all(|(key, _)| keys.iter().any(|name| key.starts_with(name))),
             "a write to a key without its latch"
         );
         if !batch.is_empty() {
@@ -207,27 +220,44 @@ where
 /// tests of the metadata models.
 #[derive(Default)]
 pub struct MemKv {
-    map: Mutex<Arc<BTreeMap<Key, Value>>>,
+    state: Mutex<(Arc<BTreeMap<Key, Value>>, u64)>,
 }
 
-pub struct MemView(pub(crate) Arc<BTreeMap<Key, Value>>);
+pub struct MemView {
+    pub(crate) map: Arc<BTreeMap<Key, Value>>,
+    pub(crate) floor: u64,
+}
 
 impl MemKv {
     /// The state now, without waiting.
     pub fn now(&self) -> MemView {
-        MemView(self.map.lock().expect("Mutex poisoned").clone())
+        let (map, floor) = self.state.lock().expect("Mutex poisoned").clone();
+        MemView { map, floor }
     }
 
     /// Applies a batch at once.
     pub fn apply(&self, batch: WriteBatch) {
-        let mut map = self.map.lock().expect("Mutex poisoned");
-        batch.apply_to(Arc::make_mut(&mut map));
+        let mut state = self.state.lock().expect("Mutex poisoned");
+        batch.apply_to(Arc::make_mut(&mut state.0));
+    }
+
+    pub fn raise_floor(&self, floor: u64) {
+        let mut state = self.state.lock().expect("Mutex poisoned");
+        state.1 = state.1.max(floor);
     }
 }
 
 impl View for MemView {
     fn get(&self, key: &[u8]) -> Result<Option<Value>> {
-        Ok(self.0.get(key).cloned())
+        Ok(self.map.get(key).cloned())
+    }
+
+    fn end(&self) -> Option<Key> {
+        None
+    }
+
+    fn floor(&self) -> u64 {
+        self.floor
     }
 
     fn scan(&self, start: &[u8], end: Option<&[u8]>, limit: usize) -> Result<Vec<(Key, Value)>> {
@@ -236,7 +266,7 @@ impl View for MemView {
         }
         let end = end.map_or(Bound::Unbounded, Bound::Excluded);
         Ok(self
-            .0
+            .map
             .range::<[u8], _>((Bound::Included(start), end))
             .take(limit)
             .map(|(k, v)| (k.clone(), v.clone()))

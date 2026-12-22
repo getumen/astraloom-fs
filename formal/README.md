@@ -12,6 +12,10 @@ How each check is tied to the code:
 | TLA+ `KvPropose` | a conformance test runs the model's steps on three `RaftCore`s and `RaftKv`'s state machine and checks the model's invariant; the state counts differ, because the model has only the leader's log |
 | TLA+ `DiskState` | a conformance test runs the model's steps on `RaftCore`, `RangeDisk` and RocksDB, cuts the write-ahead log for power failures, and reaches exactly as many states as TLC |
 | TLA+ `RoundSync`, `RangeSplit`, `SplitSnapshots`, `SplitQuorum` | a seeded simulation of the driver on real databases, not exhaustive (see their sections) |
+| TLA+ `RenameLock` | `meta::rename::conformance` (`dfs/metaserver/src/meta/rename/conformance.rs`) |
+| TLA+ `CopyNames` | none yet: the design is not implemented |
+| TLA+ `BucketClose` | `meta::bucket::conformance` (`dfs/metaserver/src/meta/bucket/conformance.rs`) |
+| TLA+ `RequestRecord` | `meta::conformance` (`dfs/metaserver/src/meta/conformance.rs`) |
 | TLA+ `RaftLiveness` | none: RaftNode's timing runs on real clocks; the model is kept in step with the code by hand (see its section) |
 | TLA+ `Epoch`, `ShardEpoch` | none: the models are abstractions, kept in step with the code by hand; `shard_term_divergence_test.sh` runs the case of `ShardEpoch-Shared.cfg` on the Docker cluster |
 | TLA+ `ClientDedup`, `ClientSessionExpiry` | none: the models abstract Raft to an ordered log (or to attempts applied in any order); unit tests in `sessions.rs` and `master.rs` replay their cases on the real code |
@@ -330,6 +334,69 @@ A split is an entry in the range's log; a replica that applies it makes its repl
 **The code** runs in the simulation of the section above, which splits ranges all the while and compares every replica with a model of the ranges in the test. It fails for each variant above that the code can have, and if a restart forgets ranges that splits made. That the split is one write is tested by cutting the write-ahead log at every byte of it (`a_split_is_there_entirely_or_not_at_all`): the simulation did not hit that. There is no exhaustive conformance test of the split.
 
 Not modelled: merges, membership changes, and ChunkServers, whose fence of the new range starts at its first term.
+
+## TLC: answers and generations beside a path
+
+```sh
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/RequestRecord.cfg formal/tla/RequestRecord.tla
+```
+
+In the design of `docs/multi_raft.md` the answer to a request is kept beside the path it is about, instead of in a table of clients per shard (`ClientDedup.tla`). It goes once the floor of the range, a replicated number that only rises, has reached the stamp of the request; an attempt that is not above the floor and has no answer is refused. The generation of a deleted file goes in the same way, and a new generation is above the floor. `RequestRecord.tla` models two puts and a delete of one path whose attempts arrive however late and repeatedly, while the floor rises, also between an evaluation and its entry, and the path moves to another range. Stamps, clocks and floors are arbitrary, so no clock is trusted. TLC checks `AppliedOnce` and `OwnGeneration` (no two versions have the same generation) in 63,412 distinct states. Each variant must fail:
+
+- `RequestRecord-NoRecord.cfg`: attempts are executed as they come. `AppliedOnce` fails.
+- `RequestRecord-LeftBehind.cfg`: the records do not move with the path. `AppliedOnce` fails.
+- `RequestRecord-NoFloor.cfg`: attempts below the floor are executed. `AppliedOnce` fails.
+- `RequestRecord-FloorLeftBehind.cfg`: the new range starts with floor 0. `AppliedOnce` fails.
+- `RequestRecord-DropAbove.cfg`: records above the floor are dropped. `AppliedOnce` fails.
+- `RequestRecord-NoTombstone.cfg`: nothing is kept of a deleted file. `OwnGeneration` fails.
+- `RequestRecord-BelowFloor.cfg`: a new generation may be below the floor. `OwnGeneration` fails.
+
+Not modelled: that a refused client learns the floor and goes on above it, and merging ranges, where the higher floor must win. The code is `dfs/metaserver/src/meta.rs`, which the Master does not use yet. `meta::conformance` runs it on an in-memory store through every reachable state and must reach the same number. That replicas agree on the floor and both ranges of a split have it is checked by the simulation of `MultiRaft`.
+
+The steps of a write (`ObjectPut.tla`) and the garbage it leaves (`BlockGc.tla`) are not modelled again for the key-value store. `meta::against_master` runs random requests through `meta.rs` and through the `MasterCommand`s, which conform to those models, and compares each answer and the state after it. It does the same with the changes that a leader makes by itself (`change.rs`). It is not exhaustive: 300 seeds with 150 requests each.
+
+## TLC: renaming between two ranges
+
+```sh
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/RenameLock.cfg formal/tla/RenameLock.tla
+```
+
+In the design of `docs/multi_raft.md` a rename locks its source, is decided by one write at the destination, and then ends at the source. This replaces the two-phase commit of `Rename.tla`, `RenameConcurrent.tla` and `RenameDecision.tla` once the Master uses the key-value store. `RenameLock.tla` models two renames, of one source or (`-Opposite`) in opposite directions, with a put and a delete of their paths. Every step can come again and late, and records go by the floors of `RequestRecord.tla`. TLC checks that no file is lost (`NothingLost`), comes back (`NothingBack`) or shows at both paths (`OnePlace`), that it is placed once, that the client has one answer and it is true, and that a lock does not stay (`Unlocks`, with fairness of the last two steps), in 12,404 and 19,567 distinct states. Each variant must fail:
+
+- `RenameLock-NoLock.cfg`: other changes ignore the lock. `NothingBack` fails.
+- `RenameLock-DropDecision.cfg`: a decision goes although the source is locked. `OnePlace` fails.
+- `RenameLock-NoFloor.cfg`: a late step at the destination is executed although its record is gone. `NothingBack` fails.
+- `RenameLock-DeleteFirst.cfg`: the source is deleted before the decision. `NothingLost` fails.
+
+Not modelled: generations, moves of the paths between ranges, the locations of the blocks, and a listing, which can show a file at both paths while the source is locked. `meta::rename::conformance` runs the steps of `dfs/metaserver/src/meta/rename.rs`, which the Master does not use yet, and must reach the same numbers of states. It checks the invariants, and that the two steps end a lock found in any state, in place of the liveness property.
+
+## TLC: deleting a bucket over many ranges
+
+```sh
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/BucketClose.cfg formal/tla/BucketClose.tla
+```
+
+`BucketDelete.tla` checks that a bucket is empty and deletes it in one step, so all of it must be in one shard. In the design of `docs/multi_raft.md` every step is about one path: a deletion marks the bucket as closing, visits each path, and ends; a writer asks whether the bucket is open after it has staged its write. `BucketClose.tla` models two writers and two deleters, which join each other's deletions, act late on what they found, and start again. TLC checks that a deleted bucket has no objects (`NoOrphans`) and that a deletion ends (`Ends`) in 21,499 distinct states. Each variant must fail with `NoOrphans`:
+
+- `BucketClose-CheckFirst.cfg`: a writer asks before it stages its write.
+- `BucketClose-KeepStaged.cfg`: a visit does not abort staged writes.
+- `BucketClose-NoIds.cfg`: a deletion ends another one.
+
+Not modelled: a listing that goes from range to range while they split (a test on real ranges covers one split), and a rename to a path of the bucket, which asks nothing. `meta::bucket::conformance` runs the steps of `dfs/metaserver/src/meta/bucket.rs`, which the Master does not use yet, and must reach the same number of states. It checks that a new deletion can end the one that it finds in any state, in place of the liveness property.
+
+## TLC: copies with names
+
+```sh
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/CopyNames.cfg formal/tla/CopyNames.tla
+```
+
+`BlockLocations.tla` is safe because one leader remembers the copies and DELETEs that it has sent. With many ranges a block changes its leader when its range is split or its file renamed, and a DELETE of the former one can come late (`MovingBlocks-DestCopies.cfg`). In the design of `docs/multi_raft.md` the locations of a block have a version, a copy has the version it was made for as its name, and a DELETE is for a name. `CopyNames.tla` lets every command that could ever have been sent arrive at any time, and again. TLC checks that every listed server holds a copy that no DELETE is for (`Held`), for three servers and three changes, in 11,128 distinct states. Each variant must fail:
+
+- `CopyNames-AnyCopy.cfg`: a DELETE removes whatever copy is there.
+- `CopyNames-LastName.cfg`: a late command gives a copy a lower name.
+- `CopyNames-AnyVersion.cfg`: a report is recorded in any version.
+
+Not modelled: copies that vanish or go bad, and EC shards. The code does not do this yet, so there is no conformance test.
 
 ## TLC: converting cold blocks to erasure coding
 

@@ -24,6 +24,7 @@ fn conformance_full() -> bool {
     std::env::var("CONFORMANCE_FULL").is_ok_and(|v| v == "1")
 }
 pub mod master;
+pub mod meta;
 #[cfg(test)]
 mod moving_blocks_conformance;
 #[cfg(test)]

@@ -36,6 +36,8 @@ pub struct Descriptor {
     /// The index and term of every split of this range. A replica must not
     /// jump over one that is in its log (formal/tla/SplitQuorum.tla).
     pub splits: Vec<(usize, u64)>,
+    /// See `View::floor`.
+    pub floor: u64,
 }
 
 /// A snapshot of the database that keeps the database open.
@@ -73,6 +75,14 @@ impl DiskView {
 }
 
 impl View for DiskView {
+    fn end(&self) -> Option<Key> {
+        self.descriptor.bounds.end.clone()
+    }
+
+    fn floor(&self) -> u64 {
+        self.descriptor.floor
+    }
+
     fn get(&self, key: &[u8]) -> Result<Option<Value>> {
         ensure!(
             self.descriptor.bounds.contains(key),
@@ -151,6 +161,7 @@ impl RangeDisk {
             bounds,
             version: 0,
             splits: vec![],
+            floor: 0,
         };
         Self {
             log: RangeStore::new(db.clone(), range),
@@ -214,6 +225,22 @@ impl RangeDisk {
         Ok(self.db.write(write)?)
     }
 
+    /// Applies entry `index`, which raises the floor to `floor` if it is lower.
+    pub fn apply_floor(&self, index: usize, floor: u64) -> Result<()> {
+        ensure!(
+            index == self.applied()? + 1,
+            "entry {index} is not the next"
+        );
+        let mut descriptor = self.descriptor();
+        descriptor.floor = descriptor.floor.max(floor);
+        let mut write = rocksdb::WriteBatch::default();
+        write.put(self.log.key(DESCRIPTOR), serde_json::to_vec(&descriptor)?);
+        write.put(self.log.key(APPLIED), (index as u64).to_be_bytes());
+        self.db.write(write)?;
+        *self.descriptor.write().expect("Lock poisoned") = descriptor;
+        Ok(())
+    }
+
     /// Applies the entry of `index` and `term`, which splits the range at
     /// `at`: the keys from there on belong to the new range `right`, whose
     /// replica starts on this node with this write, with the members `config`.
@@ -247,6 +274,7 @@ impl RangeDisk {
             },
             version: left.version,
             splits: vec![],
+            floor: left.floor,
         };
         let (start, term) = SPLIT_START;
         let meta = SnapshotMeta {

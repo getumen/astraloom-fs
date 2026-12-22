@@ -883,7 +883,7 @@ pub const NOT_EMPTY: &str = "NOT_EMPTY";
 /// replicated one: the servers that acknowledged it, not all it was allocated
 /// to. A listed server without the block would count as a copy, and the
 /// healer would not replace it.
-fn fill_reports(write: &mut FileMetadata, reports: &[crate::dfs::BlockReport]) {
+pub(crate) fn fill_reports(write: &mut FileMetadata, reports: &[crate::dfs::BlockReport]) {
     for info in reports {
         if let Some(block) = write
             .blocks
