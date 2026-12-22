@@ -833,6 +833,9 @@ pub const MAX_SUSPECT_COPIES: usize = 10_000;
 pub const BAD_BLOCK_REPORTS: &str =
     "CompleteFile must report every block of the write once, with its BLAKE3 and its copies";
 
+/// No copy is moved to another rack while this many copies are under way.
+const MAX_SPREAD_COPIES: usize = 1_000;
+
 /// The most blocks one CHECK command names.
 const CHECK_BLOCKS: usize = 10_000;
 
@@ -1474,9 +1477,82 @@ impl MasterState {
             .any(|c| c.block_id == block_id && (c.target == server || c.replaces == server))
     }
 
-    /// Whether the copy of `block_id` on `source` may be moved to `target`.
-    fn may_move(&self, block_id: &str, source: &str, target: &str) -> bool {
-        !self.copy_target_blocked(block_id, target) && !self.copy_involves(block_id, source)
+    /// Whether the copy of `block` on `source` may be moved to `target`: no
+    /// other copy or deletion is in the way, and the copies are in as many
+    /// racks after it as before (formal/tla/RackSpread.tla).
+    fn may_move(&self, block: &crate::dfs::BlockInfo, source: &str, target: &str) -> bool {
+        let after = block
+            .locations
+            .iter()
+            .map(|l| if l == source { target } else { l.as_str() });
+        // The rack of a dead server is not known, and its copy is healed first.
+        block
+            .locations
+            .iter()
+            .all(|l| self.chunk_servers.contains_key(l))
+            && !self.copy_target_blocked(&block.block_id, target)
+            && !self.copy_involves(&block.block_id, source)
+            && self.racks(after).len()
+                >= self.racks(block.locations.iter().map(String::as_str)).len()
+    }
+
+    /// The rack of `server`: a server without one, or not known, is a rack
+    /// of its own.
+    fn rack<'a>(&'a self, server: &'a str) -> &'a str {
+        match self.chunk_servers.get(server) {
+            Some(status) if !status.rack_id.is_empty() => &status.rack_id,
+            _ => server,
+        }
+    }
+
+    fn racks<'a>(&'a self, servers: impl Iterator<Item = &'a str>) -> HashSet<&'a str> {
+        servers.map(|s| self.rack(s)).collect()
+    }
+
+    /// The best of `free` for a copy beside those on `held`: in a rack
+    /// without a copy if there is one, then the one with the most space.
+    fn best_target<'a>(&self, free: &[&'a String], held: &[String]) -> Option<&'a String> {
+        let taken = self.racks(held.iter().map(String::as_str));
+        free.iter().copied().max_by_key(|s| {
+            let space = self.chunk_servers.get(*s).map_or(0, |c| c.available_space);
+            (!taken.contains(self.rack(s)), space, std::cmp::Reverse(*s))
+        })
+    }
+
+    /// A move that puts the copies of `block` in more racks, if they could be:
+    /// they gather in one when the others are down as the block is written or
+    /// healed. None while another copy of the block is under way.
+    fn spread_move(&self, block: &crate::dfs::BlockInfo) -> Option<(String, String)> {
+        let locations = &block.locations;
+        let racks = self.racks(locations.iter().map(String::as_str)).len();
+        if racks >= locations.len() || self.pending_copy_count(&block.block_id) > 0 {
+            return None;
+        }
+        // One of two copies in the same rack.
+        let source = locations.iter().enumerate().find_map(|(i, l)| {
+            locations[..i]
+                .iter()
+                .any(|other| self.rack(other) == self.rack(l))
+                .then_some(l)
+        })?;
+        let free: Vec<&String> = self
+            .chunk_servers
+            .keys()
+            .filter(|s| !locations.contains(s) && !self.copy_target_blocked(&block.block_id, s))
+            .collect();
+        let target = self.best_target(&free, locations)?;
+        let taken = self.racks(locations.iter().map(String::as_str));
+        (!taken.contains(self.rack(target))).then(|| (source.clone(), target.clone()))
+    }
+
+    /// The targets of the copies of `block_id` scheduled and not yet recorded.
+    fn pending_targets(&self, block_id: &str) -> Vec<String> {
+        self.copy_tracker
+            .copies
+            .values()
+            .filter(|c| c.block_id == block_id)
+            .map(|c| c.target.clone())
+            .collect()
     }
 
     /// Number of copies of `block_id` scheduled and not yet recorded.
@@ -1867,9 +1943,9 @@ impl MasterState {
                 return Err(format!("{} is not a live ChunkServer", server));
             }
         }
-        if !self.may_move(block_id, source, target) {
+        if !self.may_move(block, source, target) {
             return Err(format!(
-                "a copy to or a deletion on {}, or a copy that involves {}, is still pending for block {}",
+                "a copy to or a deletion on {}, or a copy that involves {}, is still pending for block {}, a server that holds it is dead, or the move would put its copies in fewer racks",
                 target, source, block_id
             ));
         }
@@ -2572,6 +2648,31 @@ pub(crate) fn heal_under_replicated_blocks(state: &mut MasterState) {
                 let needed = REPLICATION_FACTOR
                     .saturating_sub(live_locs.len() + state.pending_copy_count(&block.block_id));
                 if needed == 0 {
+                    // Whole; but not if one loss could take all of it.
+                    // Behind every repair, and some at a time.
+                    if live_locs.len() == block.locations.len()
+                        && state.copy_tracker.copies.len() + copies.len() < MAX_SPREAD_COPIES
+                    {
+                        if let Some((source, target)) = state.spread_move(block) {
+                            tracing::info!(
+                                "Healer: moving a copy of block {} from {} to {}, in another rack",
+                                block.block_id,
+                                source,
+                                target
+                            );
+                            copies.push((
+                                source.clone(),
+                                ChunkServerCommand {
+                                    r#type: 1, // REPLICATE
+                                    block_id: block.block_id.clone(),
+                                    target_chunk_server_address: target,
+                                    replaces_location: source,
+                                    blake3: block.blake3.clone(),
+                                    ..Default::default()
+                                },
+                            ));
+                        }
+                    }
                     continue;
                 }
 
@@ -2586,10 +2687,25 @@ pub(crate) fn heal_under_replicated_blocks(state: &mut MasterState) {
                 let source = &live_locs[0];
                 let free = |s: &&String| !state.copy_target_blocked(&block.block_id, s);
                 let involved = |s: &String| state.copy_involves(&block.block_id, s);
-                let targets: Vec<String> = live_servers
+                // Each in a rack without a copy, while there is one.
+                let mut unlisted: Vec<&String> = live_servers
                     .iter()
                     .filter(|s| !block.locations.contains(s))
                     .filter(free)
+                    .collect();
+                let mut held = live_locs.clone();
+                held.extend(state.pending_targets(&block.block_id));
+                let mut chosen = Vec::new();
+                while chosen.len() < needed {
+                    let Some(target) = state.best_target(&unlisted, &held) else {
+                        break;
+                    };
+                    unlisted.retain(|s| *s != target);
+                    held.push(target.clone());
+                    chosen.push(target);
+                }
+                let targets: Vec<String> = chosen
+                    .into_iter()
                     // With no other server left, one whose copy is corrupt or
                     // gone gets a new one in its place.
                     .chain(
@@ -2900,7 +3016,7 @@ async fn run_block_balancer(state: Arc<Mutex<AppState>>) {
                         if block.ec_data_shards == 0
                             && block.locations.contains(most_full_addr)
                             && !block.locations.contains(least_full_addr)
-                            && state.may_move(&block.block_id, most_full_addr, least_full_addr)
+                            && state.may_move(block, most_full_addr, least_full_addr)
                         {
                             block_to_move = Some((block.block_id.clone(), block.blake3.clone()));
                             break 'outer;
@@ -3293,11 +3409,7 @@ async fn run_data_shuffler(state: Arc<Mutex<AppState>>, raft_tx: mpsc::Sender<Ev
                                 if block.ec_data_shards == 0
                                     && block.locations.contains(most_full_addr)
                                     && !block.locations.contains(least_full_addr)
-                                    && state.may_move(
-                                        &block.block_id,
-                                        most_full_addr,
-                                        least_full_addr,
-                                    )
+                                    && state.may_move(block, most_full_addr, least_full_addr)
                                 {
                                     block_to_shuffle =
                                         Some((block.block_id.clone(), block.blake3.clone()));

@@ -170,6 +170,23 @@ for variant in "NoAudit:13:Temporal properties were violated" "NoInPlace:13:Temp
     fi
 done
 
+java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/rack-spread" \
+    -config "$root/formal/tla/RackSpread.cfg" "$root/formal/tla/RackSpread.tla"
+for variant in "NoRespread:13:Temporal properties were violated" "BlindMoves:13:Temporal properties were violated" \
+    "BlindHeal:13:Action property HealsApart is violated"; do
+    IFS=: read -r mode code message <<< "$variant"
+    set +e
+    java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/rack-spread-$mode" \
+        -config "$root/formal/tla/RackSpread-$mode.cfg" "$root/formal/tla/RackSpread.tla" > "$tmp/rack-spread-$mode.log" 2>&1
+    status=$?
+    set -e
+    cat "$tmp/rack-spread-$mode.log"
+    if [[ $status -ne $code ]] || ! grep -Fq "$message" "$tmp/rack-spread-$mode.log"; then
+        echo "Expected the $mode rack variant to fail: $message (TLC exit $code)." >&2
+        exit 1
+    fi
+done
+
 java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/shard-split" \
     -config "$root/formal/tla/ShardSplit.cfg" "$root/formal/tla/ShardSplit.tla"
 for mode in deleteFirst noFreeze noTombstones lastSentBase; do

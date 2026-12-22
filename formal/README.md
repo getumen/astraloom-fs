@@ -7,7 +7,7 @@ How each check is tied to the code:
 | Check | Tie to the code |
 | :-- | :-- |
 | Verus: read bounds, `epoch.rs`, `fence.rs` | verifies the Rust code itself |
-| TLA+ `ObjectPut`, `ShardSplit`, `BlockLocations`, `Rename`, `RenameConcurrent`, `RenameSource`, `EcConvert`, `BlockGc`, `BucketDelete`, `BlockWrite`, `MovingBlocks`, `BlockAudit` | a conformance test explores the model's actions on the Master's real apply functions and checks the model's invariants (see each section) |
+| TLA+ `ObjectPut`, `ShardSplit`, `BlockLocations`, `Rename`, `RenameConcurrent`, `RenameSource`, `EcConvert`, `BlockGc`, `BucketDelete`, `BlockWrite`, `MovingBlocks`, `BlockAudit`, `RackSpread` | a conformance test explores the model's actions on the Master's real apply functions and checks the model's invariants (see each section) |
 | TLA+ `Raft` | a conformance test explores the model's actions on the Raft decision functions (`RaftCore`) of three nodes, checks the model's invariants, and reaches exactly as many states as TLC |
 | TLA+ `RaftLiveness` | none: RaftNode's timing runs on real clocks; the model is kept in step with the code by hand (see its section) |
 | TLA+ `Epoch`, `ShardEpoch` | none: the models are abstractions, kept in step with the code by hand; `shard_term_divergence_test.sh` runs the case of `ShardEpoch-Shared.cfg` on the Docker cluster |
@@ -186,6 +186,22 @@ java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1
 The liveness assumes that every step that stays possible is taken in the end, and that a copy which keeps being tried is in the end read from a server that has the block. Not modelled: dead servers (`BlockLocations.tla`), racks, erasure-coded blocks, whose shards are not repaired in place, and a server that keeps losing copies.
 
 **Conformance with the code.** `dfs/metaserver/src/block_audit_conformance.rs` runs `audit_copies`, `mark_bad`, `mark_good`, `heal_under_replicated_blocks` and the recording of copies on the Master's code, and must reach TLC's numbers of states for both configurations. From every state it checks that a few rounds of all steps make the block whole. It tries the listed copies in every order, because the healer goes through them in order while the model takes any. `cargo test` allows two lost copies (2,059 and 615 states). The ChunkServer's side has unit tests; `test_scripts/replica_healing_test.sh` empties and corrupts a real server's disk in a cluster of three.
+
+## TLC: copies in different racks
+
+```sh
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/RackSpread.cfg formal/tla/RackSpread.tla
+```
+
+`RackSpread.tla` models which servers hold a block, with five servers in three racks that die (three times at most) and return, a healer, and moves for balance between any two servers. TLC checks, in 368 distinct states, `HealsApart` (a new copy goes at once to a rack without one, if there is such a rack) and the liveness property `StaysApart`: once servers stop dying and returning, there are three copies in as many racks as there are, for good. Each variant must fail:
+
+- `RackSpread-BlindHeal.cfg`: the healer ignores racks. `HealsApart` fails.
+- `RackSpread-NoRespread.cfg`: copies that gathered in one rack while the others were down are left there. `StaysApart` fails.
+- `RackSpread-BlindMoves.cfg`: moves ignore racks. `StaysApart` fails.
+
+A copy is one step here; its protocol is in `BlockLocations.tla` and `BlockAudit.tla`. Not modelled: how many copies the healer schedules at a time, free space, and erasure-coded blocks, whose shards the healer still places without looking at racks.
+
+**Conformance with the code.** `dfs/metaserver/src/rack_spread_conformance.rs` runs `heal_under_replicated_blocks` and `schedule_move` with every server having the most free space in turn, so that the code makes every choice the model has, and must reach the same 368 states. Its first version found that a dead server counted as a rack of its own, which allowed moves that put two copies in one rack; the model knew the rack and did not show it. A block with a dead holder is now not moved, in both.
 
 ## TLC: moving a key range to a new shard
 
