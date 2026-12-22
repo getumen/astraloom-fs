@@ -28,6 +28,8 @@ mod raft_conformance;
 mod rename_conformance;
 #[cfg(test)]
 mod rename_recovery_conformance;
+#[cfg(test)]
+mod rename_source_conformance;
 pub mod sessions;
 pub mod simple_raft;
 pub mod split;

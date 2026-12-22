@@ -3205,6 +3205,12 @@ pub(crate) fn apply_master_command(master_state: &mut MasterState, cmd: &MasterC
                     reason
                 );
                 record.state = TxState::Aborted;
+            } else {
+                // From here on the source is locked. What the transaction
+                // creates is the source as it is now: it may have been
+                // overwritten since the handler read it, and the
+                // transaction will delete that version.
+                record.move_current_sources(&master_state.files);
             }
             master_state
                 .op_outcomes

@@ -130,6 +130,30 @@ impl TransactionRecord {
             .filter(|p| !p.is_empty())
     }
 
+    /// Makes a rename create its destination with the metadata its source has
+    /// in `files`. Nothing changes on a shard without the source.
+    pub fn move_current_sources(&mut self, files: &BTreeMap<String, FileMetadata>) {
+        let TransactionType::Rename {
+            source_path,
+            dest_path,
+        } = &self.tx_type;
+        let deletes_source = self
+            .operations
+            .iter()
+            .any(|op| matches!(&op.op_type, TxOpType::Delete { path } if path == source_path));
+        let Some(source) = files.get(source_path).filter(|_| deletes_source) else {
+            return;
+        };
+        for op in &mut self.operations {
+            if let TxOpType::Create { metadata, .. } = &mut op.op_type {
+                *metadata = FileMetadata {
+                    path: dest_path.clone(),
+                    ..source.clone()
+                };
+            }
+        }
+    }
+
     /// Create a new transaction record for a rename operation
     pub fn new_rename(
         tx_id: String,
@@ -4643,7 +4667,7 @@ impl MasterService for MyMaster {
                     dest_path.clone(),
                     source_shard.clone(),
                     dest_shard.clone(),
-                    dest_metadata.clone(),
+                    dest_metadata,
                 );
 
                 // The request's first application starts this transaction;
@@ -4692,6 +4716,19 @@ impl MasterService for MyMaster {
                 if self.transaction_state(&tx_id) != Some(TxState::Prepared) {
                     return self.answer_recorded(&key).await;
                 }
+
+                // The record holds the source as it was when the record locked
+                // it, which may be newer than what was read above.
+                let dest_metadata = match &*self.state.lock().expect("Mutex poisoned") {
+                    AppState::Master(state) => state
+                        .transaction_records
+                        .get(&tx_id)
+                        .and_then(|r| r.get_created_metadata(&dest_path)),
+                    _ => None,
+                };
+                let Some(dest_metadata) = dest_metadata else {
+                    return self.answer_recorded(&key).await;
+                };
 
                 // Step 3: Send PrepareTransaction RPC to participant
                 let prepare_result = self

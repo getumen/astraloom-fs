@@ -92,6 +92,19 @@ if [[ $status -ne 12 ]] || ! grep -Fq 'Invariant AtMostOneWinner is violated' "$
     exit 1
 fi
 
+java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/rename-source" \
+    -config "$root/formal/tla/RenameSource.cfg" "$root/formal/tla/RenameSource.tla"
+set +e
+java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/rename-source-read" \
+    -config "$root/formal/tla/RenameSource-ContentAtRead.cfg" "$root/formal/tla/RenameSource.tla" > "$tmp/rename-source-counterexample" 2>&1
+status=$?
+set -e
+cat "$tmp/rename-source-counterexample"
+if [[ $status -ne 12 ]] || ! grep -Fq 'Invariant LatestKept is violated' "$tmp/rename-source-counterexample"; then
+    echo 'Expected the rename of the content read to violate LatestKept (TLC exit 12).' >&2
+    exit 1
+fi
+
 java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/block-locations" \
     -config "$root/formal/tla/BlockLocations.cfg" "$root/formal/tla/BlockLocations.tla"
 set +e
