@@ -6441,6 +6441,7 @@ mod tests {
                     crate::master::PendingCopy {
                         block_id: "b".to_string(),
                         target: "cs2:1".to_string(),
+                        replaces: String::new(),
                         scheduled_at_ms: 0,
                     },
                 );
@@ -6846,6 +6847,8 @@ mod tests {
             suspect_copies: Default::default(),
             heal_wanted: false,
             heal_after_checks: None,
+            incarnations: Default::default(),
+            audit_wanted: Default::default(),
             shard_id: "shard-1".to_string(),
             ranges: Box::new(crate::split::RangeState {
                 owned: Some(vec![dfs_common::sharding::KeyRange {

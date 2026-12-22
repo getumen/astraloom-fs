@@ -103,7 +103,8 @@ async fn main() -> anyhow::Result<()> {
         args.cold_storage_dir.clone(),
         args.config_servers.clone(), // Use config_servers as it's defined in Args
         tls.clone(),
-    );
+    )
+    .advertised_as(args.advertise_addr.as_ref().unwrap_or(&args.addr));
 
     // Start HTTP Server for metrics
     let app_state = AppState {
@@ -146,6 +147,8 @@ async fn main() -> anyhow::Result<()> {
     let storage_dir_heartbeat = args.storage_dir.clone();
     let tls_heartbeat = tls.clone();
     let chunk_server_heartbeat = chunk_server.clone();
+    // The Masters check what this server holds when they see a new one.
+    let incarnation = uuid::Uuid::new_v4().to_string();
 
     tokio::spawn(async move {
         // 1. Initial Discovery
@@ -240,6 +243,10 @@ async fn main() -> anyhow::Result<()> {
                             new_replicas: chunk_server_heartbeat.take_replica_reports(&master_url),
                             deleted_blocks: chunk_server_heartbeat.take_deleted_blocks(&master_url),
                             encoded_blocks: chunk_server_heartbeat.take_encode_reports(&master_url),
+                            incarnation: incarnation.clone(),
+                            absent_blocks: chunk_server_heartbeat.take_absent_blocks(&master_url),
+                            verified_blocks: chunk_server_heartbeat
+                                .take_verified_blocks(&master_url),
                             verified_encodes: chunk_server_heartbeat
                                 .take_verify_reports(&master_url),
                         });
@@ -500,17 +507,29 @@ async fn main() -> anyhow::Result<()> {
                                             let server_clone = chunk_server_heartbeat.clone();
                                             let block_id = command.block_id.clone();
                                             let expected = command.blake3.clone();
+                                            let master = master_url.clone();
                                             tokio::spawn(async move {
-                                                if let Err(e) = server_clone
+                                                match server_clone
                                                     .verify_copy(&block_id, &expected)
                                                     .await
                                                 {
-                                                    tracing::warn!(
+                                                    Ok(true) => server_clone
+                                                        .queue_verified_block(&master, block_id),
+                                                    Ok(false) => {} // reported as bad
+                                                    Err(e) => tracing::warn!(
                                                         "VERIFY of block {} failed: {}",
                                                         block_id,
                                                         e
-                                                    );
+                                                    ),
                                                 }
+                                            });
+                                        }
+                                        Ok(CommandType::Check) => {
+                                            let server_clone = chunk_server_heartbeat.clone();
+                                            let master = master_url.clone();
+                                            tokio::task::spawn_blocking(move || {
+                                                server_clone
+                                                    .check_held(&master, &command.check_block_ids)
                                             });
                                         }
                                         Ok(CommandType::Unknown) | Err(_) => {

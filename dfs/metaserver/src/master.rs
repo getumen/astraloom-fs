@@ -563,6 +563,16 @@ pub struct MasterState {
     #[serde(skip)]
     pub heal_after_checks: Option<u32>,
 
+    /// The last incarnation each ChunkServer reported (local, not persisted).
+    #[serde(skip)]
+    pub incarnations: HashMap<String, String>,
+
+    /// Servers whose listed copies the next liveness check asks for
+    /// (`audit_copies`): those that have started, or that this leader has
+    /// not asked yet (local, not persisted).
+    #[serde(skip)]
+    pub audit_wanted: BTreeSet<String>,
+
     /// Outcomes of applied commands that carry an op_id (local, not persisted).
     #[serde(skip)]
     pub op_outcomes: Box<OpOutcomes>,
@@ -628,6 +638,8 @@ pub struct PendingVerify {
 pub struct PendingCopy {
     pub block_id: String,
     pub target: String,
+    /// The server whose copy it replaces, or "".
+    pub replaces: String,
     pub scheduled_at_ms: u64,
 }
 
@@ -820,6 +832,9 @@ pub const MAX_SUSPECT_COPIES: usize = 10_000;
 /// `reports_every_block`.
 pub const BAD_BLOCK_REPORTS: &str =
     "CompleteFile must report every block of the write once, with its BLAKE3 and its copies";
+
+/// The most blocks one CHECK command names.
+const CHECK_BLOCKS: usize = 10_000;
 
 /// Liveness checks (5 s each) between a write with a missing copy and the
 /// healer's run for it: past the 15 s after which a silent server is dead.
@@ -1448,6 +1463,22 @@ impl MasterState {
                 .is_some_and(|s| s.contains(server))
     }
 
+    /// Whether a scheduled copy of `block_id` goes to `server` or replaces the
+    /// copy there. Such a server is left alone until that copy is over: a
+    /// second one could be made in place where the first has the copy deleted
+    /// (Disjoint in formal/tla/BlockAudit.tla).
+    pub fn copy_involves(&self, block_id: &str, server: &str) -> bool {
+        self.copy_tracker
+            .copies
+            .values()
+            .any(|c| c.block_id == block_id && (c.target == server || c.replaces == server))
+    }
+
+    /// Whether the copy of `block_id` on `source` may be moved to `target`.
+    fn may_move(&self, block_id: &str, source: &str, target: &str) -> bool {
+        !self.copy_target_blocked(block_id, target) && !self.copy_involves(block_id, source)
+    }
+
     /// Number of copies of `block_id` scheduled and not yet recorded.
     pub fn pending_copy_count(&self, block_id: &str) -> usize {
         self.copy_tracker
@@ -1472,6 +1503,12 @@ impl MasterState {
         self.suspect_copies.clear();
         self.heal_wanted = term != 0;
         self.heal_after_checks = None;
+        // What the former leader asked is lost with it.
+        self.audit_wanted = if term != 0 {
+            self.chunk_servers.keys().cloned().collect()
+        } else {
+            BTreeSet::new()
+        };
     }
 
     pub fn schedule_copy(&mut self, recipient: &str, mut cmd: ChunkServerCommand) {
@@ -1481,6 +1518,7 @@ impl MasterState {
             PendingCopy {
                 block_id: cmd.block_id.clone(),
                 target: cmd.target_chunk_server_address.clone(),
+                replaces: cmd.replaces_location.clone(),
                 scheduled_at_ms: now_ms(),
             },
         );
@@ -1829,10 +1867,10 @@ impl MasterState {
                 return Err(format!("{} is not a live ChunkServer", server));
             }
         }
-        if self.copy_target_blocked(block_id, target) {
+        if !self.may_move(block_id, source, target) {
             return Err(format!(
-                "a copy to or a deletion on {} is still pending for block {}",
-                target, block_id
+                "a copy to or a deletion on {}, or a copy that involves {}, is still pending for block {}",
+                target, source, block_id
             ));
         }
         let blake3 = block.blake3.clone();
@@ -1855,11 +1893,17 @@ impl MasterState {
     /// of `report.replaces_location`: tell that server, if live, to delete
     /// its copy.
     pub fn replica_recorded(&mut self, report: &crate::dfs::ReplicaReport, replaced: bool) {
+        // The new copy was verified as it was made, whatever was known of an
+        // earlier one on that server.
+        if let Some(bad) = self.bad_block_locations.get_mut(&report.block_id) {
+            bad.remove(&report.location);
+            bad.remove(&report.replaces_location);
+            if bad.is_empty() {
+                self.bad_block_locations.remove(&report.block_id);
+            }
+        }
         if report.replaces_location.is_empty() {
             return;
-        }
-        if let Some(bad) = self.bad_block_locations.get_mut(&report.block_id) {
-            bad.remove(&report.replaces_location);
         }
         if replaced && self.chunk_servers.contains_key(&report.replaces_location) {
             self.schedule_delete(&report.replaces_location, &report.block_id);
@@ -1901,9 +1945,20 @@ impl MasterState {
         if self.suspect_copies.is_empty() {
             return;
         }
-        let suspects = std::mem::take(&mut self.suspect_copies);
+        let suspects: Vec<_> = std::mem::take(&mut self.suspect_copies)
+            .into_iter()
+            .collect();
+        self.verify_copies(&suspects);
+    }
+
+    /// Sends a VERIFY for each of `copies` (block, server) that is listed. The
+    /// server reports it as bad if it fails, and otherwise as verified.
+    fn verify_copies(&mut self, copies: &[(String, String)]) {
+        if copies.is_empty() {
+            return;
+        }
         let mut by_block: HashMap<&str, Vec<&str>> = HashMap::new();
-        for (block_id, location) in &suspects {
+        for (block_id, location) in copies {
             by_block.entry(block_id).or_default().push(location);
         }
         let mut commands = Vec::new();
@@ -1939,6 +1994,85 @@ impl MasterState {
                 .or_default()
                 .push(command);
         }
+    }
+
+    /// A heartbeat of `server`: asks for an audit of it if it has started
+    /// since the last one, maybe with another disk.
+    pub fn observe_incarnation(&mut self, server: &str, incarnation: &str) {
+        if self.incarnations.get(server).map(String::as_str) != Some(incarnation) {
+            self.incarnations
+                .insert(server.to_string(), incarnation.to_string());
+            self.audit_wanted.insert(server.to_string());
+        }
+    }
+
+    /// Asks the live servers of `audit_wanted` which of the copies listed on
+    /// them they do not hold (formal/tla/BlockAudit.tla). Nothing else would
+    /// find such a copy: a server's scrubber checks only what is there.
+    /// One scan of the files for all servers.
+    pub fn audit_copies(&mut self) {
+        let wanted = std::mem::take(&mut self.audit_wanted);
+        // Copies believed bad: the belief may be wrong or out of date, and a
+        // block whose only good copy is marked could not be healed (Recheck).
+        let marked: Vec<(String, String)> = self
+            .bad_block_locations
+            .iter()
+            .flat_map(|(block, servers)| servers.iter().map(move |s| (block.clone(), s.clone())))
+            .filter(|(_, server)| wanted.contains(server))
+            .collect();
+        self.verify_copies(&marked);
+        let mut listed: BTreeMap<&str, Vec<String>> = wanted
+            .iter()
+            .filter(|s| self.chunk_servers.contains_key(*s))
+            .map(|s| (s.as_str(), Vec::new()))
+            .collect();
+        if listed.is_empty() {
+            return;
+        }
+        for block in self.files.values().flat_map(|f| &f.blocks) {
+            for location in &block.locations {
+                if let Some(blocks) = listed.get_mut(location.as_str()) {
+                    blocks.push(block.block_id.clone());
+                }
+            }
+        }
+        for (server, blocks) in listed {
+            let commands = blocks.chunks(CHECK_BLOCKS).map(|ids| ChunkServerCommand {
+                r#type: 8, // CHECK
+                check_block_ids: ids.to_vec(),
+                ..Default::default()
+            });
+            self.pending_commands
+                .entry(server.to_string())
+                .or_default()
+                .extend(commands);
+        }
+    }
+
+    /// The copies of `block_ids` on `server` are corrupt or gone: they no
+    /// longer count, and the next liveness check heals the blocks.
+    pub fn mark_bad(&mut self, server: &str, block_ids: &[String]) {
+        for block_id in block_ids {
+            self.bad_block_locations
+                .entry(block_id.clone())
+                .or_default()
+                .insert(server.to_string());
+        }
+        self.heal_wanted |= !block_ids.is_empty();
+    }
+
+    /// `server` verified its copies of `block_ids` against the recorded
+    /// BLAKE3: they count again if they were believed bad.
+    pub fn mark_good(&mut self, server: &str, block_ids: &[String]) {
+        for block_id in block_ids {
+            if let Some(bad) = self.bad_block_locations.get_mut(block_id) {
+                bad.remove(server);
+                if bad.is_empty() {
+                    self.bad_block_locations.remove(block_id);
+                }
+            }
+        }
+        self.heal_wanted |= !block_ids.is_empty();
     }
 
     /// `server` confirmed deleting these blocks.
@@ -2301,7 +2435,7 @@ fn select_servers_rack_aware(servers: &[(String, ChunkServerStatus)], n: usize) 
 
 /// Schedule replication commands for all blocks with fewer live replicas than REPLICATION_FACTOR.
 /// Considers both dead chunk servers and known-bad block locations.
-fn heal_under_replicated_blocks(state: &mut MasterState) {
+pub(crate) fn heal_under_replicated_blocks(state: &mut MasterState) {
     const REPLICATION_FACTOR: usize = 3;
 
     let live_servers: Vec<String> = state.chunk_servers.keys().cloned().collect();
@@ -2450,20 +2584,34 @@ fn heal_under_replicated_blocks(state: &mut MasterState) {
                 }
 
                 let source = &live_locs[0];
-                // Replicas a new copy should replace (dead server or corrupt copy).
-                let mut lost_locs = block.locations.iter().filter(|l| !live_locs.contains(*l));
-
+                let free = |s: &&String| !state.copy_target_blocked(&block.block_id, s);
+                let involved = |s: &String| state.copy_involves(&block.block_id, s);
                 let targets: Vec<String> = live_servers
                     .iter()
-                    .filter(|s| {
-                        !block.locations.contains(s)
-                            && !state.copy_target_blocked(&block.block_id, s)
-                    })
+                    .filter(|s| !block.locations.contains(s))
+                    .filter(free)
+                    // With no other server left, one whose copy is corrupt or
+                    // gone gets a new one in its place.
+                    .chain(
+                        block
+                            .locations
+                            .iter()
+                            .filter(|s| state.chunk_servers.contains_key(*s) && bad_on.contains(*s))
+                            .filter(|s| !involved(s))
+                            .filter(free),
+                    )
                     .take(needed)
                     .cloned()
                     .collect();
 
+                // Replicas a new copy should replace (dead server or corrupt copy).
+                let mut lost_locs = block
+                    .locations
+                    .iter()
+                    .filter(|l| !live_locs.contains(*l) && !targets.contains(*l) && !involved(l));
+
                 for target in &targets {
+                    let in_place = block.locations.contains(target);
                     copies.push((
                         source.clone(),
                         ChunkServerCommand {
@@ -2476,7 +2624,11 @@ fn heal_under_replicated_blocks(state: &mut MasterState) {
                             ec_shard_sources: vec![],
                             original_block_size: 0,
                             master_term: 0, // Term set by heartbeat response
-                            replaces_location: lost_locs.next().cloned().unwrap_or_default(),
+                            replaces_location: if in_place {
+                                String::new()
+                            } else {
+                                lost_locs.next().cloned().unwrap_or_default()
+                            },
                             blake3: block.blake3.clone(),
                             command_id: String::new(), // set by schedule_copy
                             ..Default::default()
@@ -2636,6 +2788,13 @@ async fn run_term_updater(raft_tx: mpsc::Sender<Event>, current_term: Arc<Atomic
 }
 
 async fn run_liveness_checker(state: Arc<Mutex<AppState>>) {
+    let audit_every = Duration::from_secs(
+        std::env::var("BLOCK_AUDIT_INTERVAL_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3600),
+    );
+    let mut audited = Instant::now();
     let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(5));
     loop {
         interval.tick().await;
@@ -2668,6 +2827,11 @@ async fn run_liveness_checker(state: Arc<Mutex<AppState>>) {
             state.expire_pending_encodes(now, PENDING_COPY_TTL_MS);
 
             state.verify_suspects();
+            if audited.elapsed() >= audit_every {
+                audited = Instant::now();
+                state.audit_wanted = state.chunk_servers.keys().cloned().collect();
+            }
+            state.audit_copies();
             state.count_down_heal();
             // Heal after a dead server is removed or a bad copy is reported.
             if !dead_servers.is_empty() || std::mem::take(&mut state.heal_wanted) {
@@ -2736,7 +2900,7 @@ async fn run_block_balancer(state: Arc<Mutex<AppState>>) {
                         if block.ec_data_shards == 0
                             && block.locations.contains(most_full_addr)
                             && !block.locations.contains(least_full_addr)
-                            && !state.copy_target_blocked(&block.block_id, least_full_addr)
+                            && state.may_move(&block.block_id, most_full_addr, least_full_addr)
                         {
                             block_to_move = Some((block.block_id.clone(), block.blake3.clone()));
                             break 'outer;
@@ -3129,7 +3293,11 @@ async fn run_data_shuffler(state: Arc<Mutex<AppState>>, raft_tx: mpsc::Sender<Ev
                                 if block.ec_data_shards == 0
                                     && block.locations.contains(most_full_addr)
                                     && !block.locations.contains(least_full_addr)
-                                    && !state.copy_target_blocked(&block.block_id, least_full_addr)
+                                    && state.may_move(
+                                        &block.block_id,
+                                        most_full_addr,
+                                        least_full_addr,
+                                    )
                                 {
                                     block_to_shuffle =
                                         Some((block.block_id.clone(), block.blake3.clone()));
@@ -4070,15 +4238,18 @@ impl MyMaster {
                         req.bad_blocks.len(),
                         req.chunk_server_address
                     );
-                    for block_id in &req.bad_blocks {
-                        state
-                            .bad_block_locations
-                            .entry(block_id.clone())
-                            .or_default()
-                            .insert(req.chunk_server_address.clone());
-                    }
                     // The liveness checker heals, outside the heartbeat.
-                    state.heal_wanted = true;
+                    state.mark_bad(&req.chunk_server_address, &req.bad_blocks);
+                }
+                state.mark_good(&req.chunk_server_address, &req.verified_blocks);
+                state.observe_incarnation(&req.chunk_server_address, &req.incarnation);
+                if !req.absent_blocks.is_empty() {
+                    tracing::warn!(
+                        "Heartbeat: {} does not hold {} block(s) listed on it",
+                        req.chunk_server_address,
+                        req.absent_blocks.len()
+                    );
+                    state.mark_bad(&req.chunk_server_address, &req.absent_blocks);
                 }
 
                 // Retrieve pending commands
@@ -6372,10 +6543,19 @@ mod tests {
             .entry("block-bad".to_string())
             .or_default()
             .insert("cs2:50056".to_string());
-        // 3 servers in metadata but cs2 is bad → 2 effective, need 1 more
-        // but all 3 servers are already in block.locations so no unused target exists
+        // Two good copies, and no server that does not hold the block: the bad
+        // copy is made again where it is, and replaces nothing.
         heal_under_replicated_blocks(&mut state);
-        assert!(state.pending_commands.is_empty());
+        let commands: Vec<_> = state.pending_commands.iter().collect();
+        assert_eq!(commands.len(), 1);
+        let (source, copies) = commands[0];
+        assert_ne!(source, "cs2:50056", "copied from the bad copy");
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].target_chunk_server_address, "cs2:50056");
+        assert_eq!(copies[0].replaces_location, "");
+        // Once is enough while it is under way.
+        heal_under_replicated_blocks(&mut state);
+        assert_eq!(state.pending_copy_count("block-bad"), 1);
     }
 
     /// A reader's report of a copy failing verification only makes it a

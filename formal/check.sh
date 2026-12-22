@@ -151,6 +151,25 @@ for mode in RecordWhileLocked DestCopies; do
     fi
 done
 
+for mode in "" -Three; do
+    java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/block-audit$mode" \
+        -config "$root/formal/tla/BlockAudit$mode.cfg" "$root/formal/tla/BlockAudit.tla"
+done
+for variant in "NoAudit:13:Temporal properties were violated" "NoInPlace:13:Temporal properties were violated" \
+    "NoRecheck:13:Temporal properties were violated" "Overlap:12:Invariant NoDeleteOfListed is violated"; do
+    IFS=: read -r mode code message <<< "$variant"
+    set +e
+    java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/block-audit-$mode" \
+        -config "$root/formal/tla/BlockAudit-$mode.cfg" "$root/formal/tla/BlockAudit.tla" > "$tmp/block-audit-$mode.log" 2>&1
+    status=$?
+    set -e
+    cat "$tmp/block-audit-$mode.log"
+    if [[ $status -ne $code ]] || ! grep -Fq "$message" "$tmp/block-audit-$mode.log"; then
+        echo "Expected the $mode block audit variant to fail: $message (TLC exit $code)." >&2
+        exit 1
+    fi
+done
+
 java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/shard-split" \
     -config "$root/formal/tla/ShardSplit.cfg" "$root/formal/tla/ShardSplit.tla"
 for mode in deleteFirst noFreeze noTombstones lastSentBase; do

@@ -50,7 +50,9 @@ The Master's healer looks for blocks with copies on dead servers and schedules n
 - about 25 seconds after a write that not every allocated server acknowledged, which is long enough to notice that the server is dead;
 - every 5 minutes, starting 60 seconds after the Master starts.
 
-For a replicated block it tells a live holder to copy the block to a live server that does not hold it. For an EC block it tells a server to rebuild each missing shard from the others; this needs at least K live shards.
+For a replicated block it tells a live holder to copy the block to a live server that does not hold it. If every live server is listed, as in a cluster of three, one whose copy is corrupt or gone gets a new copy in its place. For an EC block it tells a server to rebuild each missing shard from the others; this needs at least K live shards.
+
+A copy can disappear without its server dying: a disk is replaced, or files are lost. The leader therefore asks each ChunkServer which of the copies listed on it are gone (`CHECK`), when the server has started, when it becomes leader itself, and every `BLOCK_AUDIT_INTERVAL_SECS` (default 3600). Copies it believes to be bad are verified again. This is modelled in `formal/tla/BlockAudit.tla`.
 
 Copies, moves and deletions follow one protocol, modelled in `formal/tla/BlockLocations.tla`:
 

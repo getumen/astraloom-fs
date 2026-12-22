@@ -64,6 +64,13 @@ pub struct MyChunkServer {
     /// Blocks deleted for each Master's DELETE commands, to confirm in the
     /// next heartbeat to that Master.
     pub pending_deleted_blocks: Arc<Mutex<std::collections::HashMap<String, Vec<String>>>>,
+    /// Blocks each Master asked for (CHECK) that this server does not hold,
+    /// to say so in the next heartbeat to that Master.
+    pending_absent_blocks: Arc<Mutex<std::collections::HashMap<String, Vec<String>>>>,
+    /// Blocks that passed each Master's VERIFY.
+    pending_verified_blocks: Arc<Mutex<std::collections::HashMap<String, Vec<String>>>>,
+    /// The address the Masters know this server by.
+    advertise_addr: String,
     /// Taken (the one for the block's id) by every change to an existing
     /// block: a repair, a REPLICATE's restore, DELETE and MOVE_TO_COLD, so
     /// that, e.g., a repair cannot bring back a block a DELETE removed.
@@ -141,6 +148,9 @@ impl MyChunkServer {
             pending_bad_blocks: Arc::new(Mutex::new(Vec::new())),
             pending_replica_reports: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pending_deleted_blocks: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            pending_absent_blocks: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            pending_verified_blocks: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            advertise_addr: String::new(),
             block_locks: Arc::new((0..BLOCK_LOCKS).map(|_| Default::default()).collect()),
             pending_encode_reports: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pending_verify_reports: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -150,6 +160,13 @@ impl MyChunkServer {
             #[cfg(test)]
             write_queued: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Sets the address the Masters know this server by, so that it does not
+    /// look for a good copy of a block on itself.
+    pub fn advertised_as(mut self, addr: &str) -> Self {
+        self.advertise_addr = addr.to_string();
+        self
     }
 
     /// Signalled when a request waits for a term the Masters have not told
@@ -291,6 +308,54 @@ impl MyChunkServer {
     /// Takes the deletion confirmations queued for `master`.
     pub fn take_deleted_blocks(&self, master: &str) -> Vec<String> {
         self.pending_deleted_blocks
+            .lock()
+            .expect("Mutex poisoned")
+            .remove(master)
+            .unwrap_or_default()
+    }
+
+    /// CHECK: notes which of `block_ids`, listed on this server by `master`,
+    /// it does not hold.
+    pub fn check_held(&self, master: &str, block_ids: &[String]) {
+        let absent: Vec<String> = block_ids
+            .iter()
+            .filter(|id| ids::is_block_id(id) && !self.holds(id))
+            .cloned()
+            .collect();
+        if absent.is_empty() {
+            return;
+        }
+        tracing::warn!("{} block(s) listed here are gone", absent.len());
+        self.pending_absent_blocks
+            .lock()
+            .expect("Mutex poisoned")
+            .entry(master.to_string())
+            .or_default()
+            .extend(absent);
+    }
+
+    /// Takes the blocks found absent for `master`.
+    pub fn take_absent_blocks(&self, master: &str) -> Vec<String> {
+        self.pending_absent_blocks
+            .lock()
+            .expect("Mutex poisoned")
+            .remove(master)
+            .unwrap_or_default()
+    }
+
+    /// Queues for `master` that the copy of `block_id` passed its VERIFY.
+    pub fn queue_verified_block(&self, master: &str, block_id: String) {
+        self.pending_verified_blocks
+            .lock()
+            .expect("Mutex poisoned")
+            .entry(master.to_string())
+            .or_default()
+            .push(block_id);
+    }
+
+    /// Takes the blocks that passed `master`'s VERIFY.
+    pub fn take_verified_blocks(&self, master: &str) -> Vec<String> {
+        self.pending_verified_blocks
             .lock()
             .expect("Mutex poisoned")
             .remove(master)
@@ -878,6 +943,14 @@ impl MyChunkServer {
         }
     }
 
+    /// Where to look for a good copy of a block listed on `locations`.
+    fn repair_sources(&self, locations: Vec<String>) -> Vec<String> {
+        locations
+            .into_iter()
+            .filter(|l| *l != self.advertise_addr)
+            .collect()
+    }
+
     async fn recover_block(&self, block_id: &str) -> Result<(), String> {
         ids::check_block_id(block_id)?;
         tracing::info!(
@@ -936,12 +1009,7 @@ impl MyChunkServer {
         };
 
         // 2. Try to fetch from each replica (excluding ourselves)
-        let my_addr = std::env::var("CHUNK_SERVER_ADDR").unwrap_or_default();
-        for location in locations {
-            if location.contains(&my_addr) {
-                continue; // Skip ourselves
-            }
-
+        for location in self.repair_sources(locations) {
             tracing::info!("Trying to fetch block {} from {}", block_id, location);
 
             match self.connect_endpoint(&location, Role::ChunkServer).await {
@@ -2687,6 +2755,40 @@ mod tests {
             .into_inner();
         assert!(resp.success && resp.downstream.is_empty());
         assert_eq!(resp.replicas_written, 1);
+    }
+
+    /// A server that repairs its copy asks every other listed server, and
+    /// not itself, also when one address is the start of another.
+    #[tokio::test]
+    async fn a_repair_asks_the_other_servers() {
+        let dir = tempdir().unwrap();
+        let server = make_test_server(dir.path()).advertised_as("cs1:50052");
+        let listed = ["cs1:50052", "cs11:50052", "cs2:50052"].map(String::from);
+        assert_eq!(
+            server.repair_sources(listed.to_vec()),
+            ["cs11:50052", "cs2:50052"]
+        );
+    }
+
+    /// CHECK names the blocks that are not there, in either tier, once, to
+    /// the Master that asked.
+    #[tokio::test]
+    async fn a_check_names_the_blocks_that_are_gone() {
+        let (hot, cold) = (tempdir().unwrap(), tempdir().unwrap());
+        let server = MyChunkServer::new(
+            hot.path().into(),
+            Some(cold.path().into()),
+            vec![],
+            test_tls(),
+        );
+        let id = |n: u32| format!("00000000-0000-4000-8000-0000000003{n:02}");
+        write_local(&server, &id(1), b"hot").await;
+        write_local(&server, &id(2), b"cold").await;
+        server.move_block_to_cold(&id(2)).await.unwrap();
+        server.check_held("m1", &[id(1), id(2), id(3), "../x".into()]);
+        assert!(server.take_absent_blocks("m2").is_empty());
+        assert_eq!(server.take_absent_blocks("m1"), [id(3)]);
+        assert!(server.take_absent_blocks("m1").is_empty());
     }
 
     /// What becomes of a forwarded block at one server (BlockWrite.tla).

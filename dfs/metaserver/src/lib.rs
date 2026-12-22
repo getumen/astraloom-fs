@@ -3,6 +3,8 @@ pub mod dfs {
 }
 
 #[cfg(test)]
+mod block_audit_conformance;
+#[cfg(test)]
 mod block_gc_conformance;
 #[cfg(test)]
 mod block_locations_conformance;

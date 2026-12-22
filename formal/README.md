@@ -7,7 +7,7 @@ How each check is tied to the code:
 | Check | Tie to the code |
 | :-- | :-- |
 | Verus: read bounds, `epoch.rs`, `fence.rs` | verifies the Rust code itself |
-| TLA+ `ObjectPut`, `ShardSplit`, `BlockLocations`, `Rename`, `RenameConcurrent`, `RenameSource`, `EcConvert`, `BlockGc`, `BucketDelete`, `BlockWrite`, `MovingBlocks` | a conformance test explores the model's actions on the Master's real apply functions and checks the model's invariants (see each section) |
+| TLA+ `ObjectPut`, `ShardSplit`, `BlockLocations`, `Rename`, `RenameConcurrent`, `RenameSource`, `EcConvert`, `BlockGc`, `BucketDelete`, `BlockWrite`, `MovingBlocks`, `BlockAudit` | a conformance test explores the model's actions on the Master's real apply functions and checks the model's invariants (see each section) |
 | TLA+ `Raft` | a conformance test explores the model's actions on the Raft decision functions (`RaftCore`) of three nodes, checks the model's invariants, and reaches exactly as many states as TLC |
 | TLA+ `RaftLiveness` | none: RaftNode's timing runs on real clocks; the model is kept in step with the code by hand (see its section) |
 | TLA+ `Epoch`, `ShardEpoch` | none: the models are abstractions, kept in step with the code by hand; `shard_term_divergence_test.sh` runs the case of `ShardEpoch-Shared.cfg` on the Docker cluster |
@@ -164,11 +164,28 @@ java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1
 `MovingBlocks.tla` models the copies of one block while its file moves to another shard, by a cross-shard rename or with a split range. The source shard locks the file, hands over its metadata as it was then, and may still get reports of copies it scheduled. The move can be given up while it is locked. TLC checks `Held` (every server that either shard lists, or that the metadata on its way lists, holds the block) for four servers and three copies in 1,176 distinct states. Two variants must violate it:
 
 - `MovingBlocks-RecordWhileLocked.cfg`: a report is recorded while the file is locked and the replaced copy deleted, as the former code did.
-- `MovingBlocks-DestCopies.cfg`: **a known gap in the code.** The destination shard may place a copy on a server where a DELETE that the source shard sent before the lock has not run yet. The DELETE then removes the new copy. When this is fixed, this configuration must pass, and `check.sh` will say so.
+- `MovingBlocks-DestCopies.cfg`: **a known gap in the code.** The destination shard may place a copy on a server where a DELETE that the source shard sent before the lock has not run yet. The DELETE then removes the new copy. The block audit (`BlockAudit.tla`) finds and replaces it later. When this is fixed, this configuration must pass, and `check.sh` will say so.
 
 Not modelled: lost commands and reports, dead servers and expiry (`BlockLocations.tla` has them for one shard), several blocks, and leader changes. A new leader starts without the former one's record of unconfirmed DELETEs; the ChunkServer refuses those once it has heard the new term.
 
 **Conformance with the code.** `dfs/metaserver/src/moving_blocks_conformance.rs` runs the model's steps on two Masters, once for a rename and once for a split, and must reach TLC's 1,176 states each time. Without the check for a rename's lock the first fails, without the check for a frozen range the second. The split's transfer is taken when the range freezes.
+
+## TLC: finding and replacing lost copies
+
+```sh
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/BlockAudit.cfg formal/tla/BlockAudit.tla
+```
+
+`BlockAudit.tla` models one block with three listed copies that can vanish, on four servers or on three. An audit asks listed servers whether they hold the block and has copies the Master believes bad verified; answers can be old when they are recorded. The healer replaces a bad copy on a free server or, if there is none, in place; two copies can be under way, and any can be lost. With at most three lost copies, never the last one, TLC checks `Readable`, `NoDeleteOfListed` and the liveness property `HealsForGood`: in the end every listed server holds the block, three are listed, and it stays so. `BlockAudit.cfg` (four servers) has 32,453 distinct states, `BlockAudit-Three.cfg` 3,755. Each variant must fail:
+
+- `BlockAudit-NoAudit.cfg`: nothing asks the servers what they hold, as in the former code. `HealsForGood` fails.
+- `BlockAudit-NoInPlace.cfg`: the healer copies to unlisted servers only, as the former code did. `HealsForGood` fails with three servers.
+- `BlockAudit-NoRecheck.cfg`: a copy once believed bad stays so. An old answer can mark a good copy, and if the others are lost, nothing is left to heal from. `HealsForGood` fails.
+- `BlockAudit-Overlap.cfg`: two copies may be about the same server, one made in place there while the other has it deleted. `NoDeleteOfListed` fails.
+
+The liveness assumes that every step that stays possible is taken in the end, and that a copy which keeps being tried is in the end read from a server that has the block. Not modelled: dead servers (`BlockLocations.tla`), racks, erasure-coded blocks, whose shards are not repaired in place, and a server that keeps losing copies.
+
+**Conformance with the code.** `dfs/metaserver/src/block_audit_conformance.rs` runs `audit_copies`, `mark_bad`, `mark_good`, `heal_under_replicated_blocks` and the recording of copies on the Master's code, and must reach TLC's numbers of states for both configurations. From every state it checks that a few rounds of all steps make the block whole. It tries the listed copies in every order, because the healer goes through them in order while the model takes any. `cargo test` allows two lost copies (2,059 and 615 states). The ChunkServer's side has unit tests; `test_scripts/replica_healing_test.sh` empties and corrupts a real server's disk in a cluster of three.
 
 ## TLC: moving a key range to a new shard
 

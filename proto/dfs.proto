@@ -83,6 +83,14 @@ message HeartbeatRequest {
   // VERIFY_EC commands of the Master it heartbeats to that this ChunkServer
   // completed since its last heartbeat.
   repeated EcVerifyReport verified_encodes = 10;
+  // Changes every time the ChunkServer starts: it may have come back with
+  // another disk, so the Master checks what it holds (CHECK).
+  string incarnation = 11;
+  // Blocks of CHECK commands of the Master it heartbeats to that this
+  // ChunkServer does not hold.
+  repeated string absent_blocks = 12;
+  // Blocks whose copy passed a VERIFY command of the Master it heartbeats to.
+  repeated string verified_blocks = 13;
 }
 
 // The outcome of a VERIFY_EC command: whether every shard of ec_block_id had
@@ -137,7 +145,8 @@ message ChunkServerCommand {
     ENCODE_EC = 5;
     // Verify the local copy of block_id against blake3 (the Master's record
     // for it, or for this server's EC shard) and report it as a bad block
-    // if it fails. Sent for a copy a reader reported.
+    // if it fails, or as verified (verified_blocks). Sent for a copy a
+    // reader reported, and for one the Master believes to be bad.
     VERIFY = 6;
     // Check the shards an ENCODE_EC wrote, before the Master records the EC
     // block and deletes the source replicas. Sent to a server other than the
@@ -147,6 +156,10 @@ message ChunkServerCommand {
     // encoding that data gives every ec_shard_blake3. Report the outcome
     // (EcVerifyReport).
     VERIFY_EC = 7;
+    // Say which blocks of check_block_ids this server does not hold
+    // (HeartbeatRequest.absent_blocks). Looks for the files only; whether
+    // they are intact is the scrubber's to find.
+    CHECK = 8;
   }
   CommandType type = 1;
   string block_id = 2;
@@ -178,6 +191,8 @@ message ChunkServerCommand {
   // entries), as the Master recorded it (or, for VERIFY_EC, as the encoder
   // reported it). Every shard read is checked against it.
   repeated bytes ec_shard_blake3 = 15;
+  // For CHECK: blocks the Master lists this server for.
+  repeated string check_block_ids = 16;
 }
 
 service ChunkServerService {

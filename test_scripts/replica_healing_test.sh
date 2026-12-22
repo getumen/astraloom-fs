@@ -135,4 +135,50 @@ for f in "${SHORT[@]}"; do
 done
 pass "each of them now has 3 listed copies, all on disk"
 
+# With three servers left, every one of them holds every new block. One loses
+# its files and is back at once: the Master must find out by asking, and the
+# server must get its own copies back, since no other server can take them.
+docker stop dfs-chunkserver-extra2 >/dev/null
+for _ in $(seq 1 30); do
+    docker logs --since 40s "$CLIENT" 2>&1 | grep -q "ChunkServer dfs-chunkserver-extra2:50052 is dead" && break
+    sleep 1
+done
+FILE="/replica_healing/three"
+docker exec "$CLIENT" "${CLI[@]}" put /data.bin "$FILE" >/dev/null
+[ "$(listed_holders "$FILE" | wc -l)" -eq 3 ] || fail "$FILE does not start with 3 copies"
+LINE=$(block_line)
+BLOCK=${LINE%% *}
+LOSER=dfs-chunkserver-extra
+docker exec "$LOSER" sh -c 'rm -f /data/*/????????-????-*' # blocks and their hash files
+! docker exec "$LOSER" sh -c "ls /data/*/$BLOCK" >/dev/null 2>&1 || fail "the block is still there"
+docker restart -t 1 "$LOSER" >/dev/null
+back=""
+for _ in $(seq 1 90); do
+    if docker exec "$LOSER" sh -c "ls /data/*/$BLOCK" >/dev/null 2>&1; then
+        back=1
+        break
+    fi
+    sleep 1
+done
+[ -n "$back" ] || fail "$LOSER lost block $BLOCK and did not get it back"
+[ "$(listed_holders "$FILE" | wc -l)" -eq 3 ] || fail "$FILE does not have 3 copies again"
+pass "$LOSER lost its blocks, was asked, and has them again"
+
+# A copy whose bytes changed on disk is repaired where it is. A reader finds
+# it: the client reads from the first listed server first.
+LOSER=$(block_line | cut -d' ' -f2 | cut -d, -f1)
+LOSER=${LOSER%%:*}
+docker exec "$LOSER" sh -c "f=\$(ls /data/*/$BLOCK | head -1); printf X | dd of=\$f bs=1 seek=1000 conv=notrunc status=none"
+good=$(sha256sum <"$WORK/data.bin")
+[ "$(docker exec "$LOSER" sh -c "cat /data/*/$BLOCK" | sha256sum)" != "$good" ] || fail "the copy was not corrupted"
+docker restart -t 1 "$LOSER" >/dev/null # its block cache may hold the good bytes
+for _ in $(seq 1 90); do
+    docker exec "$CLIENT" "${CLI[@]}" get "$FILE" /data.out.bin >/dev/null 2>&1 || true
+    now=$(docker exec "$LOSER" sh -c "cat /data/*/$BLOCK" 2>/dev/null | sha256sum)
+    [ "$now" = "$good" ] && break
+    sleep 1
+done
+[ "$now" = "$good" ] || fail "the corrupt copy on $LOSER was not repaired"
+pass "a corrupt copy on $LOSER was repaired in place"
+
 echo "✅ Replica healing test passed"
