@@ -72,6 +72,12 @@ struct Args {
     #[arg(long)]
     auto_split: bool,
 
+    /// The fewest ChunkServers that must have acknowledged each replicated
+    /// block for a write to succeed; the healer adds the copies up to 3. With
+    /// 1, losing one disk can lose an acknowledged write.
+    #[arg(long, default_value = "2", value_parser = clap::value_parser!(u8).range(1..=3))]
+    min_write_replicas: u8,
+
     #[command(flatten)]
     tls: TlsArgs,
 
@@ -235,6 +241,7 @@ async fn main() -> anyhow::Result<()> {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(86400),
+            min_write_replicas: args.min_write_replicas.into(),
             gc_grace_secs: std::env::var("GC_GRACE_SECS")
                 .ok()
                 .and_then(|v| v.parse().ok())

@@ -82,4 +82,57 @@ docker cp "$CLIENT:/data.out.bin" "$WORK/data.out.bin"
 cmp -s "$WORK/data.bin" "$WORK/data.out.bin" || fail "file content differs after healing"
 pass "file reads back intact with $VICTIM down"
 
+# A server that is down for a moment misses a write. The Master must not list
+# it as a holder, and must get the block back to 3 copies: with the server
+# listed, the block would stay one copy short for good, since the server is
+# soon alive again.
+docker start "$VICTIM" >/dev/null
+SHORT=()
+for attempt in 1 2 3 4 5; do
+    sleep 12 # let every server heartbeat in
+    # The next writes most likely go to the same servers as this one: stop
+    # the second of its pipeline.
+    docker exec "$CLIENT" "${CLI[@]}" put /data.bin "/replica_healing/probe$attempt" >/dev/null
+    FILE="/replica_healing/probe$attempt"
+    VICTIM_ADDR=$(block_line | cut -d' ' -f2 | cut -d, -f2)
+    VICTIM=${VICTIM_ADDR%%:*}
+    docker kill "$VICTIM" >/dev/null
+    for i in 1 2 3; do
+        F="/replica_healing/short$attempt-$i"
+        if docker exec "$CLIENT" "${CLI[@]}" put /data.bin "$F" >"$WORK/put.log" 2>&1 &&
+            grep -q "written to [12]/3 replicas" "$WORK/put.log"; then
+            SHORT+=("$F")
+        fi
+    done
+    docker start "$VICTIM" >/dev/null
+    [ ${#SHORT[@]} -eq 0 ] || break
+done
+[ ${#SHORT[@]} -gt 0 ] || fail "no write missed a copy, so nothing was tested"
+pass "${#SHORT[@]} writes succeeded without a copy on $VICTIM, which is back up"
+
+# Prints the holders of $1 on disk that are also listed, and fails if a listed
+# server does not have the block.
+listed_holders() {
+    local line id locs loc
+    line=$(docker exec "$CLIENT" "${CLI[@]}" inspect "$1" 2>/dev/null |
+        sed -n 's/.*ID=\([^,]*\),.*Locations=\[\(.*\)\].*/\1 \2/p' | head -1 | tr -d '",')
+    id=${line%% *}
+    locs=${line#* }
+    [ -n "$id" ] || return 1
+    for loc in $locs; do
+        docker exec "${loc%%:*}" sh -c "ls /data/*/$id" >/dev/null 2>&1 || return 1
+        echo "$loc"
+    done
+}
+for f in "${SHORT[@]}"; do
+    n=0
+    for _ in $(seq 1 90); do
+        n=$(listed_holders "$f" | wc -l) || n=0
+        [ "$n" -eq 3 ] && break
+        sleep 1
+    done
+    [ "$n" -eq 3 ] || fail "$f did not get back to 3 listed copies on disk"
+done
+pass "each of them now has 3 listed copies, all on disk"
+
 echo "✅ Replica healing test passed"

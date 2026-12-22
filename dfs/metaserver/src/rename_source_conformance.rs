@@ -87,6 +87,7 @@ fn write(a: &mut MasterState, v: u64) -> bool {
                 blake3: vec![1; 32],
                 shard_blake3: vec![],
                 actual_size: 1,
+                locations: vec!["cs1:1".into()],
             }],
             writer_id: writer.clone(),
             precondition: None,

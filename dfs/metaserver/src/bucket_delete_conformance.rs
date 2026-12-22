@@ -61,6 +61,7 @@ fn complete(path: &str, writer_id: &str, block: &str, container: &str) -> Master
             blake3: vec![1; 32],
             shard_blake3: vec![],
             actual_size: 1,
+            locations: vec!["cs1".into()],
         }],
         writer_id: writer_id.into(),
         precondition: None,

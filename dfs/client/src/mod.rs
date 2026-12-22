@@ -229,15 +229,16 @@ where
     }
 }
 
-/// Checks that every server that wrote a block acknowledged the BLAKE3 the
-/// writer computed of it.
-fn check_acknowledged(
+/// The servers that hold a block written to `servers`, after checking that
+/// each of them acknowledged the BLAKE3 the writer computed of it.
+fn acknowledged(
     block_id: &str,
+    servers: &[String],
     resp: &crate::dfs::WriteBlockResponse,
     expected: &Hash,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<String>> {
     if resp.replica_blake3.len() != resp.replicas_written as usize
-        || resp.replica_blake3.is_empty()
+        || resp.replica_blake3.len() != resp.downstream.len() + 1
         || resp.replica_blake3.iter().any(|h| h[..] != expected[..])
     {
         bail!(
@@ -245,7 +246,9 @@ fn check_acknowledged(
             block_id
         );
     }
-    Ok(())
+    let mut holders = vec![servers[0].clone()];
+    holders.extend(resp.downstream.iter().cloned());
+    Ok(holders)
 }
 
 /// Writes the shards of an EC block, shard i to `servers[i]`, each with its
@@ -285,7 +288,7 @@ async fn write_ec_shards(
             if !resp.success {
                 bail!("Shard {} write failed: {}", shard_idx, resp.error_message);
             }
-            check_acknowledged(block_id, &resp, hash)
+            acknowledged(block_id, std::slice::from_ref(cs_addr), &resp, hash)
         });
     futures_util::future::try_join_all(writes).await?;
     Ok(hashes.iter().map(|h| h.to_vec()).collect())
@@ -900,6 +903,7 @@ impl Client {
                 blake3: integrity::hash(&buffer).to_vec(),
                 actual_size: buffer.len() as u64,
                 shard_blake3,
+                locations: vec![],
             });
         }
 
@@ -933,12 +937,12 @@ impl Client {
             bail!("Failed to write block: {}", write_resp.error_message);
         }
         // Every replica computed the BLAKE3 of what it received.
-        check_acknowledged(&block.block_id, &write_resp, &blake3)?;
-        if write_resp.replicas_written < chunk_servers.len() as i32 {
+        let locations = acknowledged(&block.block_id, &chunk_servers, &write_resp, &blake3)?;
+        if locations.len() < chunk_servers.len() {
             tracing::warn!(
                 "Block {} written to {}/{} replicas",
                 block.block_id,
-                write_resp.replicas_written,
+                locations.len(),
                 chunk_servers.len()
             );
         }
@@ -947,6 +951,7 @@ impl Client {
             blake3: blake3.to_vec(),
             actual_size,
             shard_blake3: vec![],
+            locations,
         })
     }
 
@@ -1123,6 +1128,7 @@ impl Client {
             blake3: integrity::hash(&buffer).to_vec(),
             actual_size: original_size,
             shard_blake3,
+            locations: vec![],
         };
         let m = self.session.begin();
         let (complete_resp, _) = self
@@ -2304,6 +2310,7 @@ mod tests {
                 error_message: String::new(),
                 replicas_written: 1,
                 replica_blake3: vec![integrity::hash(b"data").to_vec()],
+                downstream: vec![],
             }))
         }
 

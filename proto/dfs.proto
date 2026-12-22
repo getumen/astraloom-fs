@@ -263,8 +263,9 @@ message AllocateBlockResponse {
 }
 
 // CompleteFile must report every block of the write (blocks), each once with
-// its BLAKE3 (see BlockReport); otherwise nothing is published and success is
-// false.
+// its BLAKE3 and the servers that acknowledged it (see BlockReport), at least
+// the Master's --min-write-replicas of them for a replicated block; otherwise
+// nothing is published and success is false.
 message CompleteFileRequest {
   string path = 1;
   uint64 size = 2;
@@ -339,6 +340,10 @@ message BlockReport {
   // EC block: the BLAKE3 of each shard (k+m entries of 32 bytes), in shard
   // order. Empty for a replicated block.
   repeated bytes shard_blake3 = 4;
+  // Replicated block: the allocated servers that acknowledged their copy.
+  // The Master records these as the block's locations. Empty for an EC
+  // block, whose write needs every shard.
+  repeated string locations = 5;
 }
 
 message CompleteFileResponse {
@@ -472,6 +477,10 @@ message WriteBlockResponse {
   // The BLAKE3 each server that wrote the block computed of the bytes it
   // received, in pipeline order (replicas_written entries).
   repeated bytes replica_blake3 = 4;
+  // The addresses, out of next_servers, of the servers after the first in
+  // replica_blake3 (replicas_written - 1 entries). A server that could not
+  // be reached or refused the block is skipped, and is not among them.
+  repeated string downstream = 5;
 }
 
 message ReadBlockRequest {
@@ -554,6 +563,7 @@ message ReplicateBlockResponse {
   string error_message = 2;
   int32 replicas_written = 3;
   repeated bytes replica_blake3 = 4; // see WriteBlockResponse
+  repeated string downstream = 5;    // see WriteBlockResponse
 }
 
 message GetBlockLocationsRequest {

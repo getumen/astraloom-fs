@@ -2,7 +2,7 @@
 # (off by default) and add a standby shard for a split to move a range to.
 services:
   master:
-    command: /app/master --addr 0.0.0.0:50051 --id 1 --peers "" --raft-url https://master:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master-test:50051 --shard-id shard-1 --config-servers config-server:50050 --split-threshold-rps 2.0 --split-cooldown-secs 10 --auto-split --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
+    command: /app/master --addr 0.0.0.0:50051 --id 1 --peers "" --raft-url https://master:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master-test:50051 --shard-id shard-1 --config-servers config-server:50050 --split-threshold-rps 2.0 --split-cooldown-secs 10 --auto-split --min-write-replicas 1 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
 
   standby-master:
     build:
@@ -10,7 +10,7 @@ services:
       secrets:
         - ca_cert
     container_name: dfs-standby-master-test
-    command: /app/master --addr 0.0.0.0:50051 --id 1 --peers "" --raft-url https://standby-master:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-standby-master-test:50051 --shard-id shard-2 --config-servers config-server:50050 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
+    command: /app/master --addr 0.0.0.0:50051 --id 1 --peers "" --raft-url https://standby-master:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-standby-master-test:50051 --shard-id shard-2 --config-servers config-server:50050 --min-write-replicas 1 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
     environment:
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
       - DFS_CA_CERT=/certs/ca.crt

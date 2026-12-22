@@ -556,6 +556,13 @@ pub struct MasterState {
     #[serde(skip)]
     pub heal_wanted: bool,
 
+    /// Liveness checks left until the healer runs for a write that not every
+    /// allocated server acknowledged (local, not persisted). Longer than it
+    /// takes to notice a dead server, so the healer does not send the missing
+    /// copy to the server that just failed.
+    #[serde(skip)]
+    pub heal_after_checks: Option<u32>,
+
     /// Outcomes of applied commands that carry an op_id (local, not persisted).
     #[serde(skip)]
     pub op_outcomes: Box<OpOutcomes>,
@@ -777,7 +784,9 @@ pub fn check_precondition(
 
 /// Whether block reports name exactly the blocks of `write`, each once,
 /// each with its BLAKE3: of the block's bytes for a replicated block, of
-/// each of its k+m shards for an EC block.
+/// each of its k+m shards for an EC block. A replicated block also needs the
+/// servers that acknowledged a copy: at least one, each once, each one the
+/// block was allocated to.
 pub fn reports_every_block(write: &FileMetadata, reports: &[crate::dfs::BlockReport]) -> bool {
     let is_hash = |h: &Vec<u8>| h.len() == dfs_common::integrity::HASH_LEN;
     let reported: HashMap<&str, &crate::dfs::BlockReport> =
@@ -790,8 +799,14 @@ pub fn reports_every_block(write: &FileMetadata, reports: &[crate::dfs::BlockRep
                     is_hash(&r.blake3)
                         && r.shard_blake3.len() == (b.ec_data_shards + b.ec_parity_shards) as usize
                         && r.shard_blake3.iter().all(is_hash)
+                        && r.locations.is_empty()
                 } else {
-                    is_hash(&r.blake3) && r.shard_blake3.is_empty()
+                    let holders: HashSet<&String> = r.locations.iter().collect();
+                    is_hash(&r.blake3)
+                        && r.shard_blake3.is_empty()
+                        && !holders.is_empty()
+                        && holders.len() == r.locations.len()
+                        && holders.iter().all(|l| b.locations.contains(l))
                 }
             })
         })
@@ -804,7 +819,36 @@ pub const MAX_SUSPECT_COPIES: usize = 10_000;
 /// The refusal of a CompleteFile whose reports do not pass
 /// `reports_every_block`.
 pub const BAD_BLOCK_REPORTS: &str =
-    "CompleteFile must report every block of the write once, with its BLAKE3";
+    "CompleteFile must report every block of the write once, with its BLAKE3 and its copies";
+
+/// Liveness checks (5 s each) between a write with a missing copy and the
+/// healer's run for it: past the 15 s after which a silent server is dead.
+const SHORT_WRITE_HEAL_CHECKS: u32 = 5;
+
+/// Prefix of the error for a write with a block that too few servers
+/// acknowledged (`MasterConfig::min_write_replicas`).
+pub const TOO_FEW_REPLICAS: &str = "TOO_FEW_REPLICAS";
+
+/// Refuses reports of a replicated block with fewer than `min` copies: the
+/// loss of one server could lose the block before the healer copies it.
+pub(crate) fn check_min_replicas(
+    reports: &[crate::dfs::BlockReport],
+    min: usize,
+) -> Result<(), String> {
+    match reports
+        .iter()
+        .find(|r| r.shard_blake3.is_empty() && r.locations.len() < min)
+    {
+        Some(r) => Err(format!(
+            "{}: block {} has {} copies, a write needs {}",
+            TOO_FEW_REPLICAS,
+            r.block_id,
+            r.locations.len(),
+            min
+        )),
+        None => Ok(()),
+    }
+}
 
 /// Prefix of the error for a ComposeFile part that is not a sealed write.
 pub const INVALID_PART: &str = "INVALID_PART";
@@ -817,7 +861,10 @@ pub const NO_SUCH_CONTAINER: &str = "NO_SUCH_CONTAINER";
 /// holds other files.
 pub const NOT_EMPTY: &str = "NOT_EMPTY";
 
-/// Sets the BLAKE3 and size of each reported block.
+/// Sets the BLAKE3 and size of each reported block, and the locations of a
+/// replicated one: the servers that acknowledged it, not all it was allocated
+/// to. A listed server without the block would count as a copy, and the
+/// healer would not replace it.
 fn fill_reports(write: &mut FileMetadata, reports: &[crate::dfs::BlockReport]) {
     for info in reports {
         if let Some(block) = write
@@ -829,6 +876,9 @@ fn fill_reports(write: &mut FileMetadata, reports: &[crate::dfs::BlockReport]) {
             block.shard_blake3 = info.shard_blake3.clone();
             block.size = info.actual_size;
             block.original_size = info.actual_size;
+            if block.ec_data_shards == 0 {
+                block.locations = info.locations.clone();
+            }
         }
     }
 }
@@ -1063,6 +1113,19 @@ impl MasterState {
         }
     }
 
+    /// One liveness check: asks for the healer's run once the checks a write
+    /// with a missing copy waits for have passed.
+    fn count_down_heal(&mut self) {
+        match self.heal_after_checks {
+            Some(n) if n > 1 => self.heal_after_checks = Some(n - 1),
+            Some(_) => {
+                self.heal_after_checks = None;
+                self.heal_wanted = true;
+            }
+            None => {}
+        }
+    }
+
     /// The commit step of ObjectPut.tla: check the precondition against the
     /// current version and replace it, then drop the staged writes `consumed`.
     fn install(
@@ -1093,6 +1156,18 @@ impl MasterState {
             .next_generation
             .max(current.map_or(0, |f| f.generation + 1))
             .max(1);
+        // A copy was not acknowledged: heal soon, not at the next periodic
+        // scan.
+        let wanted = DEFAULT_REPLICATION_FACTOR.min(self.chunk_servers.len());
+        if self.leader_term != 0
+            && version
+                .blocks
+                .iter()
+                .any(|b| b.ec_data_shards == 0 && b.locations.len() < wanted)
+        {
+            self.heal_after_checks
+                .get_or_insert(SHORT_WRITE_HEAL_CHECKS);
+        }
         version.writer_id = writer_id.to_string();
         version.etag_md5 = p.etag_md5.clone().unwrap_or_default();
         version.created_at_ms = p.created_at_ms.unwrap_or_default();
@@ -1396,6 +1471,7 @@ impl MasterState {
         *self.copy_tracker = CopyTracker::default();
         self.suspect_copies.clear();
         self.heal_wanted = term != 0;
+        self.heal_after_checks = None;
     }
 
     pub fn schedule_copy(&mut self, recipient: &str, mut cmd: ChunkServerCommand) {
@@ -2500,6 +2576,9 @@ pub struct MasterConfig {
     /// How long a staged write that is not part of a multipart upload may
     /// stay uncompleted before it is aborted.
     pub staged_write_ttl_secs: u64,
+    /// The fewest servers that must have acknowledged each replicated block
+    /// of a write for the write to succeed.
+    pub min_write_replicas: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -2571,6 +2650,7 @@ async fn run_liveness_checker(state: Arc<Mutex<AppState>>) {
             state.expire_pending_encodes(now, PENDING_COPY_TTL_MS);
 
             state.verify_suspects();
+            state.count_down_heal();
             // Heal after a dead server is removed or a bad copy is reported.
             if !dead_servers.is_empty() || std::mem::take(&mut state.heal_wanted) {
                 heal_under_replicated_blocks(state);
@@ -4293,6 +4373,14 @@ impl MasterService for MyMaster {
                         }
                         total
                     } else {
+                        let min = self.config.min_write_replicas;
+                        if candidates.len() < min {
+                            return Err(Status::unavailable(format!(
+                                "Need {} chunk servers for a write, only {} available",
+                                min,
+                                candidates.len()
+                            )));
+                        }
                         // Replication: use as many replicas as possible up to DEFAULT_REPLICATION_FACTOR
                         std::cmp::min(DEFAULT_REPLICATION_FACTOR, candidates.len())
                     };
@@ -4340,6 +4428,15 @@ impl MasterService for MyMaster {
                 return Err(Status::invalid_argument("writer_id is required"));
             }
             self.check_shard_ownership(&req.path)?;
+            if let Err(error_message) =
+                check_min_replicas(&req.blocks, self.config.min_write_replicas)
+            {
+                return Ok(Response::new(CompleteFileResponse {
+                    success: false,
+                    error_message,
+                    metadata: None,
+                }));
+            }
             let response = self
                 .propose_session(
                     req.session.as_ref(),
@@ -5601,6 +5698,7 @@ mod tests {
             ec_conversion: (6, 3),
             gc_grace_secs: 3600,
             staged_write_ttl_secs: 86400,
+            min_write_replicas: 1,
         }
     }
 
@@ -6783,6 +6881,7 @@ mod tests {
             ec_conversion: (6, 3),
             gc_grace_secs: 3600,
             staged_write_ttl_secs: 86400,
+            min_write_replicas: 1,
         };
 
         let master = MyMaster::new(
@@ -6821,6 +6920,7 @@ mod tests {
                 ec_conversion: (6, 3),
                 gc_grace_secs: 3600,
                 staged_write_ttl_secs: 86400,
+                min_write_replicas: 1,
             },
         );
         let heartbeat = || {
@@ -7124,6 +7224,7 @@ mod tests {
                 writer_id: writer.to_string(),
                 blocks: vec![crate::dfs::BlockInfo {
                     block_id: format!("{}-b", writer),
+                    locations: vec!["cs1:1".into()],
                     ..Default::default()
                 }],
                 ..Default::default()
@@ -7134,6 +7235,7 @@ mod tests {
             blake3: vec![7; 32],
             shard_blake3: vec![],
             actual_size: 3,
+            locations: vec!["cs1:1".into()],
         }]
     }
 
@@ -7287,6 +7389,7 @@ mod tests {
             .blocks
             .push(crate::dfs::BlockInfo {
                 block_id: "extra".into(),
+                locations: vec!["cs1:1".into()],
                 ..Default::default()
             });
         assert!(publish(&mut state, "/k", "w1", &reports, None).is_err());
@@ -7295,6 +7398,7 @@ mod tests {
         // Reported without its BLAKE3: still refused.
         reports.push(crate::dfs::BlockReport {
             block_id: "extra".into(),
+            locations: vec!["cs1:1".into()],
             ..Default::default()
         });
         assert_eq!(
@@ -7305,6 +7409,74 @@ mod tests {
         reports.last_mut().unwrap().blake3 = vec![2; 32];
         publish(&mut state, "/k", "w1", &reports, None).unwrap();
         assert!(publish(&mut state, "/k", "nobody", &reports, None).is_err());
+    }
+
+    /// The Master lists only the servers that acknowledged a copy, so the
+    /// healer sees a missing one: with every allocated server listed, the
+    /// block would keep one copy for as long as those servers live.
+    #[test]
+    fn test_an_unacknowledged_copy_is_not_listed_and_is_healed() {
+        let mut state = MasterState::default();
+        state.set_leadership(1);
+        state.heal_wanted = false;
+        for i in 1..=3 {
+            state.chunk_servers.insert(
+                format!("cs{i}:1"),
+                ChunkServerStatus {
+                    last_heartbeat: u64::MAX,
+                    used_space: 0,
+                    available_space: 1,
+                    chunk_count: 0,
+                    rack_id: String::new(),
+                },
+            );
+        }
+        let all: Vec<String> = (1..=3).map(|i| format!("cs{i}:1")).collect();
+        let mut reports = stage(&mut state, "/k", "w1");
+        state.writes.get_mut("w1").unwrap().blocks[0].locations = all.clone();
+        reports[0].locations = vec!["cs1:1".into(), "cs3:1".into()];
+        publish(&mut state, "/k", "w1", &reports, None).unwrap();
+        assert_eq!(
+            state.files["/k"].blocks[0].locations,
+            ["cs1:1", "cs3:1"],
+            "cs2 did not acknowledge its copy"
+        );
+
+        for _ in 1..SHORT_WRITE_HEAL_CHECKS {
+            state.count_down_heal();
+            assert!(!state.heal_wanted, "a dead cs2 may not be known yet");
+        }
+        state.count_down_heal();
+        assert!(state.heal_wanted);
+        heal_under_replicated_blocks(&mut state);
+        let copies: Vec<_> = state.pending_commands.values().flatten().collect();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].target_chunk_server_address, "cs2:1");
+
+        // A write with every copy asks for nothing.
+        let mut reports = stage(&mut state, "/full", "w2");
+        state.writes.get_mut("w2").unwrap().blocks[0].locations = all.clone();
+        reports[0].locations = all;
+        publish(&mut state, "/full", "w2", &reports, None).unwrap();
+        assert_eq!(state.heal_after_checks, None);
+    }
+
+    #[test]
+    fn test_a_write_needs_the_minimum_of_copies() {
+        let report = |copies: usize| crate::dfs::BlockReport {
+            locations: (0..copies).map(|i| i.to_string()).collect(),
+            ..Default::default()
+        };
+        let err = check_min_replicas(&[report(3), report(1)], 2).unwrap_err();
+        assert!(err.starts_with(TOO_FEW_REPLICAS), "{err}");
+        assert_eq!(check_min_replicas(&[report(3), report(2)], 2), Ok(()));
+        assert_eq!(check_min_replicas(&[], 2), Ok(()), "an empty file");
+        // An EC write fails unless every shard was written.
+        let ec = crate::dfs::BlockReport {
+            shard_blake3: vec![vec![1; 32]; 3],
+            ..Default::default()
+        };
+        assert_eq!(check_min_replicas(&[ec], 2), Ok(()));
     }
 
     fn seal(state: &mut MasterState, path: &str, writer: &str, segments: &str) {

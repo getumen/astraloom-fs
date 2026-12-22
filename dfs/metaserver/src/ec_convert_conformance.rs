@@ -141,6 +141,7 @@ impl World {
                     blake3: vec![1; 32],
                     shard_blake3: vec![],
                     actual_size: 10,
+                    locations: REP_LOCS.map(String::from).to_vec(),
                 }],
                 writer_id: writer_id.clone(),
                 precondition: None,

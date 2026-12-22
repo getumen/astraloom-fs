@@ -62,7 +62,7 @@ wait_port 50050
 
 # Start Master
 echo "Starting Master (TLS)..."
-RUST_LOG=info ./target/debug/master \
+RUST_LOG=info ./target/debug/master --min-write-replicas 1 \
     --id 1 \
     --addr 127.0.0.1:50051 \
     --http-port 8081 \

@@ -118,6 +118,23 @@ if [[ $status -ne 12 ]] || ! grep -Fq 'Invariant LocationsHeld is violated' "$tm
     exit 1
 fi
 
+java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/block-write" \
+    -config "$root/formal/tla/BlockWrite.cfg" "$root/formal/tla/BlockWrite.tla"
+for variant in RecordAllocated:LocationsHeld OneCopy:Durable; do
+    mode=${variant%%:*}
+    invariant=${variant#*:}
+    set +e
+    java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/block-write-$mode" \
+        -config "$root/formal/tla/BlockWrite-$mode.cfg" "$root/formal/tla/BlockWrite.tla" > "$tmp/block-write-$mode.log" 2>&1
+    status=$?
+    set -e
+    cat "$tmp/block-write-$mode.log"
+    if [[ $status -ne 12 ]] || ! grep -Fq "Invariant $invariant is violated" "$tmp/block-write-$mode.log"; then
+        echo "Expected the $mode block write variant to violate $invariant (TLC exit 12)." >&2
+        exit 1
+    fi
+done
+
 java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/shard-split" \
     -config "$root/formal/tla/ShardSplit.cfg" "$root/formal/tla/ShardSplit.tla"
 for mode in deleteFirst noFreeze noTombstones lastSentBase; do

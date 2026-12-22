@@ -6329,6 +6329,7 @@ mod tests {
     fn test_complete_file_must_report_every_block() {
         let block = |id: &str| crate::dfs::BlockInfo {
             block_id: id.into(),
+            locations: vec!["cs1".into(), "cs2".into(), "cs3".into()],
             ..Default::default()
         };
         let report = |id: &str| crate::dfs::BlockReport {
@@ -6336,6 +6337,7 @@ mod tests {
             blake3: vec![1; 32],
             shard_blake3: vec![],
             actual_size: 1,
+            locations: vec!["cs1".into(), "cs3".into()],
         };
         let file = crate::dfs::FileMetadata {
             blocks: vec![block("a"), block("b")],
@@ -6357,6 +6359,19 @@ mod tests {
         );
         let empty = crate::dfs::FileMetadata::default();
         assert!(reports_every_block(&empty, &[]), "empty file");
+
+        // A replicated block comes with the servers that hold it, all of
+        // them servers it was allocated to.
+        for locations in [vec![], vec!["cs1", "cs1"], vec!["cs1", "cs9"]] {
+            let bad = crate::dfs::BlockReport {
+                locations: locations.iter().map(|l| l.to_string()).collect(),
+                ..report("b")
+            };
+            assert!(
+                !reports_every_block(&file, &[report("a"), bad]),
+                "{locations:?}"
+            );
+        }
 
         // Every block must come with its BLAKE3.
         let unhashed = |id: &str| crate::dfs::BlockReport {
@@ -6387,6 +6402,7 @@ mod tests {
             actual_size: 1,
             blake3: vec![2; 32],
             shard_blake3: vec![vec![1; 32]; shards],
+            locations: vec![],
         };
         assert!(reports_every_block(&ec_file, &[ec_report(3)]));
         assert!(
@@ -6829,6 +6845,7 @@ mod tests {
             bad_block_locations: std::collections::HashMap::new(),
             suspect_copies: Default::default(),
             heal_wanted: false,
+            heal_after_checks: None,
             shard_id: "shard-1".to_string(),
             ranges: Box::new(crate::split::RangeState {
                 owned: Some(vec![dfs_common::sharding::KeyRange {
@@ -6883,6 +6900,7 @@ mod tests {
                     blake3: vec![1; 32],
                     shard_blake3: vec![],
                     actual_size: 10,
+                    locations: vec!["cs1".into()],
                 }],
                 writer_id,
                 precondition: None,

@@ -60,7 +60,8 @@ Every connection inside the cluster uses mutual TLS with certificates of a clust
 | `configserver.replicaCount` | `1` | Config Server Raft group size; use an odd number |
 | `metaserver.replicaCount` | `1` | shard-1 Raft group size; use an odd number |
 | `metaserverShard2.replicaCount` | `1` | keep at 1, see below |
-| `chunkserver.replicaCount` | `1` | blocks get min(3, ChunkServers) copies |
+| `chunkserver.replicaCount` | `3` | blocks get min(3, ChunkServers) copies |
+| `metaserver.minWriteReplicas` | `2` | copies a write needs to succeed; needs at least as many ChunkServers |
 | `s3server.replicaCount` | `1` | the gateway is stateless |
 | `<component>.storage.size` | `1Gi` (`chunkserver`: `2Gi`) | PVC size |
 | `<component>.storage.storageClassName` | `""` (cluster default) | e.g. `local-path` on Rancher Desktop |

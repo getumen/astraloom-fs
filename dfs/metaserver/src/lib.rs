@@ -7,6 +7,8 @@ mod block_gc_conformance;
 #[cfg(test)]
 mod block_locations_conformance;
 #[cfg(test)]
+mod block_write_conformance;
+#[cfg(test)]
 mod bucket_delete_conformance;
 pub mod config_server;
 #[cfg(test)]

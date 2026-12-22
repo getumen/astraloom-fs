@@ -18,6 +18,18 @@ use std::sync::{Arc, Mutex};
 
 pub const MAX_GRPC_MESSAGE_SIZE: usize = 100 * 1024 * 1024;
 
+/// Limit for connecting to the next server of a write's pipeline: past it
+/// the server is skipped.
+const FORWARD_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The servers that wrote a block of a pipeline, from this one on.
+struct Stored {
+    /// The BLAKE3 each computed, this server's first.
+    hashes: Vec<Vec<u8>>,
+    /// The addresses of those after this server.
+    downstream: Vec<String>,
+}
+
 /// Cached block data with metadata
 #[derive(Clone, Debug)]
 struct CachedBlock {
@@ -661,7 +673,8 @@ impl MyChunkServer {
 
     /// Writes a block of a WriteBlock or ReplicateBlock locally and forwards
     /// it to the rest of the pipeline. Returns the error that failed the
-    /// local write, or the BLAKE3 computed by each server that wrote it.
+    /// local write, or which servers wrote it. A next server that cannot be
+    /// reached or refuses the block is skipped.
     #[allow(clippy::too_many_arguments)]
     async fn store_and_forward(
         &self,
@@ -673,7 +686,7 @@ impl MyChunkServer {
         expected: Vec<u8>,
         next_servers: Vec<String>,
         restore: bool,
-    ) -> Result<Result<Vec<Vec<u8>>, String>, Status> {
+    ) -> Result<Result<Stored, String>, Status> {
         let (outcome, actual) = self
             .write_fenced(&shard_id, master_term, &block_id, &data, &expected, restore)
             .await?;
@@ -693,49 +706,63 @@ impl MyChunkServer {
             }
             WriteOutcome::IoError(error) => return Ok(Err(error.to_string())),
         }
-        let mut hashes = vec![actual.to_vec()];
-        let Some((next_server, rest)) = next_servers.split_first() else {
-            return Ok(Ok(hashes));
+        let mut stored = Stored {
+            hashes: vec![actual.to_vec()],
+            downstream: vec![],
         };
-        match self.connect_endpoint(next_server, Role::ChunkServer).await {
-            Ok(channel) => {
-                let mut client = crate::dfs::chunk_server_service_client::ChunkServerServiceClient::with_interceptor(
-                    channel,
-                    dfs_common::telemetry::propagation_interceptor(request_id),
-                )
-                .max_decoding_message_size(MAX_GRPC_MESSAGE_SIZE);
-                let replicate_req = crate::dfs::ReplicateBlockRequest {
-                    block_id,
-                    data,
-                    next_servers: rest.to_vec(),
-                    expected_blake3: expected,
-                    master_term,
-                    shard_id,
-                    restore: false,
-                };
-                match client.replicate_block(replicate_req).await {
-                    Ok(resp) => {
-                        let inner = resp.into_inner();
-                        if inner.success {
-                            hashes.extend(inner.replica_blake3);
-                        } else {
-                            tracing::error!(
-                                "Downstream replication failed at {}: {}",
-                                next_server,
-                                inner.error_message
-                            );
-                        }
-                    }
-                    Err(e) => tracing::error!("Failed to replicate to {}: {}", next_server, e),
+        let mut rest = &next_servers[..];
+        while let Some((next_server, after)) = rest.split_first() {
+            rest = after;
+            let replicate_req = crate::dfs::ReplicateBlockRequest {
+                block_id: block_id.clone(),
+                data: data.clone(),
+                next_servers: rest.to_vec(),
+                expected_blake3: expected.clone(),
+                master_term,
+                shard_id: shard_id.clone(),
+                restore: false,
+            };
+            match self
+                .forward_block(&request_id, next_server, replicate_req)
+                .await
+            {
+                // It has forwarded the block to the rest.
+                Ok(resp) => {
+                    stored.hashes.extend(resp.replica_blake3);
+                    stored.downstream.push(next_server.clone());
+                    stored.downstream.extend(resp.downstream);
+                    break;
                 }
+                // Without it the block still gets the copies after it.
+                Err(e) => tracing::error!("Failed to replicate to {}: {:#}", next_server, e),
             }
-            Err(e) => tracing::error!(
-                "Failed to connect to {} for replication: {}",
-                next_server,
-                e
-            ),
         }
-        Ok(Ok(hashes))
+        Ok(Ok(stored))
+    }
+
+    /// Sends a block to the next server of its pipeline; an error if that
+    /// server did not acknowledge its copy.
+    async fn forward_block(
+        &self,
+        request_id: &str,
+        server: &str,
+        request: crate::dfs::ReplicateBlockRequest,
+    ) -> anyhow::Result<crate::dfs::ReplicateBlockResponse> {
+        let channel = self
+            .tls
+            .grpc_endpoint(server, Role::ChunkServer)?
+            .connect_timeout(FORWARD_CONNECT_TIMEOUT)
+            .connect()
+            .await?;
+        let mut client =
+            crate::dfs::chunk_server_service_client::ChunkServerServiceClient::with_interceptor(
+                channel,
+                dfs_common::telemetry::propagation_interceptor(request_id.to_string()),
+            )
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_SIZE);
+        let resp = client.replicate_block(request).await?.into_inner();
+        anyhow::ensure!(resp.success, "refused: {}", resp.error_message);
+        Ok(resp)
     }
 
     async fn read_block_async(
@@ -1624,11 +1651,12 @@ impl ChunkServerService for MyChunkServer {
                 )
                 .await?;
             Ok(Response::new(match stored {
-                Ok(hashes) => WriteBlockResponse {
+                Ok(stored) => WriteBlockResponse {
                     success: true,
                     error_message: String::new(),
-                    replicas_written: hashes.len() as i32,
-                    replica_blake3: hashes,
+                    replicas_written: stored.hashes.len() as i32,
+                    replica_blake3: stored.hashes,
+                    downstream: stored.downstream,
                 },
                 Err(error_message) => WriteBlockResponse {
                     success: false,
@@ -1779,11 +1807,12 @@ impl ChunkServerService for MyChunkServer {
                 )
                 .await?;
             Ok(Response::new(match stored {
-                Ok(hashes) => crate::dfs::ReplicateBlockResponse {
+                Ok(stored) => crate::dfs::ReplicateBlockResponse {
                     success: true,
                     error_message: String::new(),
-                    replicas_written: hashes.len() as i32,
-                    replica_blake3: hashes,
+                    replicas_written: stored.hashes.len() as i32,
+                    replica_blake3: stored.hashes,
+                    downstream: stored.downstream,
                 },
                 Err(error_message) => crate::dfs::ReplicateBlockResponse {
                     success: false,
@@ -2593,6 +2622,71 @@ mod tests {
                 "00000000-0000-4000-8000-000000000109"
             ]
         );
+    }
+
+    /// A write skips a server of its pipeline that is down, still writes the
+    /// copies after it, and names the servers that have one.
+    #[tokio::test]
+    async fn a_write_skips_a_server_that_is_down() {
+        use dfs_common::security::test_certs::TestPki;
+        let pki = TestPki::new();
+        let tls = || pki.tls(&[Role::ChunkServer]);
+        let dirs: Vec<_> = (0..3).map(|_| tempdir().unwrap()).collect();
+        let mut servers = Vec::new();
+        for dir in &dirs {
+            let server = MyChunkServer::new(dir.path().to_path_buf(), None, vec![], tls());
+            server.observe_master_term("shard-1", 2).await;
+            servers.push(server);
+        }
+        let last = serve_on_tls(servers.pop().unwrap(), tls()).await;
+        let middle = serve_on_tls(servers.pop().unwrap(), tls()).await;
+        let first = servers.pop().unwrap();
+        // A port nothing listens on.
+        let down = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().to_string()
+        };
+        let data = b"data".to_vec();
+        let mut write = WriteBlockRequest {
+            block_id: "00000000-0000-4000-8000-000000000201".into(),
+            data: data.clone(),
+            next_servers: vec![down.clone(), last.clone()],
+            expected_blake3: blake(&data),
+            master_term: 2,
+            shard_id: "shard-1".into(),
+            ..Default::default()
+        };
+        let resp = first
+            .write_block(Request::new(write.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(resp.success);
+        assert_eq!(resp.downstream, std::slice::from_ref(&last));
+        assert_eq!(resp.replica_blake3, vec![blake(&data); 2]);
+        assert!(dirs[2].path().join(&write.block_id).exists());
+
+        // Every server's copy is reported through the pipeline.
+        write.block_id = "00000000-0000-4000-8000-000000000202".into();
+        write.next_servers = vec![middle.clone(), last.clone()];
+        let resp = first
+            .write_block(Request::new(write.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.downstream, [middle, last]);
+        assert_eq!(resp.replica_blake3, vec![blake(&data); 3]);
+
+        // None of them can be reached: only the first server has a copy.
+        write.block_id = "00000000-0000-4000-8000-000000000203".into();
+        write.next_servers = vec![down];
+        let resp = first
+            .write_block(Request::new(write))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(resp.success && resp.downstream.is_empty());
+        assert_eq!(resp.replicas_written, 1);
     }
 
     /// Blocks are write-once: neither a client's WriteBlock nor a

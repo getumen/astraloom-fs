@@ -140,6 +140,7 @@ impl World {
                     blake3: vec![1; 32],
                     shard_blake3: vec![],
                     actual_size: 1,
+                    locations: vec![SERVER.into()],
                 }],
                 writer_id: b.into(),
                 precondition: None,

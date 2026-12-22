@@ -4,7 +4,7 @@ How the DFS stores copies of blocks, writes them, keeps them at the target count
 
 ## Block placement
 
-- A replicated block gets 3 copies, or one per live ChunkServer if there are fewer than 3. The factor is fixed (`DEFAULT_REPLICATION_FACTOR` in `dfs/metaserver/src/master.rs`).
+- A replicated block gets 3 copies, or one per live ChunkServer if there are fewer than 3. The factor is fixed (`DEFAULT_REPLICATION_FACTOR` in `dfs/metaserver/src/master.rs`). A write needs at least 2 acknowledged copies to succeed (`master --min-write-replicas`, 1 to 3; use the same value on every Master).
 - ChunkServers form one pool shared by all shards. Each ChunkServer fetches the ShardMap from the Config Servers and heartbeats every Master in it every 5 seconds. A Master considers a ChunkServer dead after 15 seconds without a heartbeat.
 - `AllocateBlock` prefers servers with the most free space and takes one server per rack in each round, so copies spread across racks. Set a server's rack with `chunkserver --rack-id <rack>`; each server without a rack counts as its own rack.
 - A file written with erasure coding (`dfs_cli put --ec-data K --ec-parity M`) gets one server per shard instead. Allocation fails if fewer than K+M ChunkServers are live.
@@ -17,9 +17,13 @@ Client --WriteBlock(next=[CS2,CS3])--> CS1 --ReplicateBlock(next=[CS3])--> CS2 -
 
 1. The client sends the block, its BLAKE3 and the list of remaining servers to the first ChunkServer.
 2. Each ChunkServer computes the block's BLAKE3, refuses it if it differs, creates the block on disk (blocks are write-once), forwards it to the next server and waits for that server's reply.
-3. Each reply carries `replicas_written` and the BLAKE3 each server computed (`replica_blake3`), for this server and every server after it. The first server's reply covers the whole pipeline, and the client checks every hash against its own.
+3. Each reply carries `replicas_written` and the BLAKE3 each server computed (`replica_blake3`), for this server and every server after it that wrote the block, and those servers' addresses (`downstream`). The first server's reply covers the whole pipeline, and the client checks every hash against its own.
 
-A failure further down does not fail the write. The first server still returns success with a lower `replicas_written`, and the client logs `Block <id> written to N/3 replicas`. The healer adds the missing copies later.
+4. At CompleteFile the client reports which servers acknowledged each block. The Master records only those as the block's locations.
+
+A server that cannot be reached (within 3 seconds) or refuses the block is skipped, and the block still goes to the servers after it. With fewer than `--min-write-replicas` copies the write fails (`TOO_FEW_REPLICAS`) and nothing is published. With fewer than 3 it succeeds, the client logs `Block <id> written to N/3 replicas`, and the healer adds the missing copies about 25 seconds later. The minimum counts servers, not racks: if only one rack is live, all copies can be in it.
+
+A server whose acknowledgement was lost keeps a copy the Master does not list. It takes space, and is not deleted with the block, unless the healer happens to choose that server for a new copy.
 
 EC blocks are not pipelined: the client encodes the block and writes each shard to its own server in parallel. The write fails if any shard write fails.
 
@@ -43,6 +47,7 @@ Every block write carries the Raft term of the Master leader that allocated it (
 The Master's healer looks for blocks with copies on dead servers and schedules new copies:
 
 - right after the liveness check removes a dead ChunkServer;
+- about 25 seconds after a write that not every allocated server acknowledged, which is long enough to notice that the server is dead;
 - every 5 minutes, starting 60 seconds after the Master starts.
 
 For a replicated block it tells a live holder to copy the block to a live server that does not hold it. For an EC block it tells a server to rebuild each missing shard from the others; this needs at least K live shards.

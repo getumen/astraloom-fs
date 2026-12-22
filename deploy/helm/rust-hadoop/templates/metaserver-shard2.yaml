@@ -79,6 +79,7 @@ spec:
                 --storage-dir /data/raft \
                 --http-port {{ .Values.metaserverShard2.httpPort }} \
                 --shard-id {{ .Values.metaserverShard2.shardId }} \
+                --min-write-replicas {{ $.Values.metaserver.minWriteReplicas }} \
                 --config-servers {{ include "rust-hadoop.configServers" . }}
           ports:
             - containerPort: {{ .Values.metaserverShard2.port }}

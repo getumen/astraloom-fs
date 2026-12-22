@@ -7,7 +7,7 @@ How each check is tied to the code:
 | Check | Tie to the code |
 | :-- | :-- |
 | Verus: read bounds, `epoch.rs`, `fence.rs` | verifies the Rust code itself |
-| TLA+ `ObjectPut`, `ShardSplit`, `BlockLocations`, `Rename`, `RenameConcurrent`, `RenameSource`, `EcConvert`, `BlockGc`, `BucketDelete` | a conformance test explores the model's actions on the Master's real apply functions and checks the model's invariants (see each section) |
+| TLA+ `ObjectPut`, `ShardSplit`, `BlockLocations`, `Rename`, `RenameConcurrent`, `RenameSource`, `EcConvert`, `BlockGc`, `BucketDelete`, `BlockWrite` | a conformance test explores the model's actions on the Master's real apply functions and checks the model's invariants (see each section) |
 | TLA+ `Raft` | a conformance test explores the model's actions on the Raft decision functions (`RaftCore`) of three nodes, checks the model's invariants, and reaches exactly as many states as TLC |
 | TLA+ `RaftLiveness` | none: RaftNode's timing runs on real clocks; the model is kept in step with the code by hand (see its section) |
 | TLA+ `Epoch`, `ShardEpoch` | none: the models are abstractions, kept in step with the code by hand; `shard_term_divergence_test.sh` runs the case of `ShardEpoch-Shared.cfg` on the Docker cluster |
@@ -199,6 +199,21 @@ Where the code and the model differ:
 - `If-Match` compares ETags, and an S3 ETag is the content's MD5, so two versions with the same content are indistinguishable. The model's match compares versions; the conformance test runs it both as `etag_match`, giving each write its own ETag, and as `generation_match` (GCS `ifGenerationMatch`, the gateway's `x-goog-if-generation-match`), which compares versions as the model does. Amazon S3 has the ETag limit.
 
 Not modelled: block allocation and replication, compose, multiple keys, path locks, staged writes moving in a split, and leader changes. A shard remembers its last `RECENT_COMMITS` (65,536) published writes in its Raft state, so a retry, on any leader, is answered from that record; a retry that arrives after that many later commits reports a failure.
+
+## TLC: what a write records of its copies
+
+```sh
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/BlockWrite.cfg formal/tla/BlockWrite.tla
+```
+
+`BlockWrite.tla` models one replicated block written to three servers. Each server stores and acknowledges its copy, stores it but the acknowledgement is lost, or does not store it and is skipped. The Master publishes the write with the acknowledged servers as its locations, or refuses it with fewer than two. TLC checks `LocationsHeld` (every listed server holds the block, which `BlockLocations.tla` assumes of its initial state) and `Durable` (a published block has two copies) in 67 distinct states. Each variant must fail:
+
+- `BlockWrite-RecordAllocated.cfg`: the Master lists every server the block was allocated to, as the former code did. `LocationsHeld` fails.
+- `BlockWrite-OneCopy.cfg`: one acknowledged copy is enough. `Durable` fails.
+
+Not modelled: racks, losing a copy after it was acknowledged, the healer, and removing the copies whose acknowledgement was lost.
+
+**Conformance with the code.** `dfs/metaserver/src/block_write_conformance.rs` completes each outcome of the pipeline with the Master's code: the CompleteFile handler's `check_min_replicas`, then `apply_master_command` for AllocateBlock and CompleteFile. It must reach TLC's 67 states. The pipeline is the model's; `a_write_skips_a_server_that_is_down` in `chunkserver.rs` tests the ChunkServer's.
 
 ## TLC: converting cold blocks to erasure coding
 
