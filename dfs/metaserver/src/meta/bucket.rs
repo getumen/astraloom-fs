@@ -32,20 +32,28 @@ pub fn is_open(view: &impl View, marker: &str) -> Result<bool> {
     Ok(Reader(view).file(marker)?.is_some() && closing(view, marker)?.is_none())
 }
 
-/// The request that is deleting the bucket, and the prefix of its objects.
-pub fn closing(view: &impl View, marker: &str) -> Result<Option<(RequestId, String)>> {
+/// What a deletion that is under way has to know to be ended.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Closing {
+    pub prefix: String,
+    pub with: Vec<String>,
+}
+
+/// The request that is deleting the bucket, and what it deletes.
+pub fn closing(view: &impl View, marker: &str) -> Result<Option<(RequestId, Closing)>> {
     let first = key(marker, kind::CLOSING, b"");
-    let Some((at, prefix)) = view.scan(&first, Some(&end_of(&first)), 1)?.pop() else {
+    let Some((at, value)) = view.scan(&first, Some(&end_of(&first)), 1)?.pop() else {
         return Ok(None);
     };
     let id = RequestId::of(&at[first.len()..])?;
-    Ok(Some((id, String::from_utf8(prefix)?)))
+    let closing = postcard::from_bytes(&value).context("Corrupted closing")?;
+    Ok(Some((id, closing)))
 }
 
 pub fn close(
     view: &impl View,
     marker: &str,
-    prefix: &str,
+    closing_as: &Closing,
     id: &RequestId,
 ) -> Result<(WriteBatch, Closed)> {
     let reader = Reader(view);
@@ -64,7 +72,7 @@ pub fn close(
     } else if reader.held(marker)? {
         PATH_LOCKED_ERROR
     } else {
-        batch.put(id.key_as(marker, kind::CLOSING), prefix);
+        put_record(&mut batch, id.key_as(marker, kind::CLOSING), closing_as)?;
         return Ok((batch, Closed::Closing(id.clone())));
     };
     let answer = Err(refusal.to_string());
@@ -108,7 +116,7 @@ pub fn end(
         None => {
             let file = reader.file(marker)?.context("a closing bucket")?;
             remove(&mut batch, &file)?;
-            discard(&mut batch, &file, None, now_ms)?;
+            keep(&mut batch, &file, now_ms)?;
             Ok(Reply::Done)
         }
     };
@@ -117,12 +125,12 @@ pub fn end(
     Ok((batch, answer))
 }
 
-/// The first path of the view that begins with `prefix`, is not `marker`, is
+/// The first path of the view that begins with `prefix`, is none of `except`, is
 /// at or after the key `from`, and has an object or a staged write.
 pub fn occupied(
     view: &impl View,
     prefix: &str,
-    marker: &str,
+    except: &[String],
     from: &[u8],
 ) -> Result<Option<String>> {
     let mut from = from.to_vec();
@@ -133,7 +141,7 @@ pub fn occupied(
         let zero = found.iter().position(|b| *b == 0).context("a bad key")?;
         let path = std::str::from_utf8(&found[..zero]).context("a bad path")?;
         let there = Reader(view).file(path)?.is_some() || Reader(view).has(path, kind::STAGED)?;
-        if there && path != marker {
+        if there && !except.iter().any(|e| e == path) {
             return Ok(Some(path.to_string()));
         }
         from = end_of(&path_key(path));
@@ -143,20 +151,27 @@ pub fn occupied(
 
 /// Deletes the bucket with the marker `marker`, whose objects' paths begin with
 /// `prefix`, if there are none. Ends a deletion that was left half way.
+///
+/// The files `with` belong to the bucket and are no objects. They are deleted
+/// before the marker, so that a new bucket never has those of an old one. Only
+/// if the bucket is opened again at that very moment, by another deletion that
+/// had found an object, can it lose them.
 pub async fn delete(
     steps: &impl Steps,
     marker: &str,
     prefix: &str,
+    with: &[String],
     id: RequestId,
 ) -> std::result::Result<Answer, KvError> {
     let close = Step::Close {
         marker: marker.to_string(),
         prefix: prefix.to_string(),
+        with: with.to_vec(),
         id,
     };
     match steps.run(close).await? {
         Done::Closed(Closed::Answered(answer)) => Ok(answer),
-        Done::Closed(Closed::Closing(id)) => resume(steps, marker, prefix, id).await,
+        Done::Closed(Closed::Closing(id)) => resume(steps, marker, prefix, with, id).await,
         other => Err(step::unexpected(other)),
     }
 }
@@ -166,14 +181,17 @@ pub async fn resume(
     steps: &impl Steps,
     marker: &str,
     prefix: &str,
+    with: &[String],
     id: RequestId,
 ) -> std::result::Result<Answer, KvError> {
+    let mut except = with.to_vec();
+    except.push(marker.to_string());
     let mut from = prefix.as_bytes().to_vec();
     let mut object = None;
     while object.is_none() {
         let occupied = Step::Occupied {
             prefix: prefix.to_string(),
-            marker: marker.to_string(),
+            except: except.clone(),
             from,
         };
         let path = match steps.run(occupied).await? {
@@ -190,6 +208,12 @@ pub async fn resume(
             Done::Yes(false) => {}
             Done::Yes(true) => object = Some(path),
             other => return Err(step::unexpected(other)),
+        }
+    }
+    if object.is_none() {
+        for path in with {
+            // Again with every attempt, and nothing if it is gone.
+            steps.run(Step::Remove { path: path.clone() }).await?;
         }
     }
     let marker = marker.to_string();

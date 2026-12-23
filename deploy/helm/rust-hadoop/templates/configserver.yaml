@@ -77,7 +77,7 @@ spec:
                 --peers "${PEERS}" \
                 --storage-dir /data/config-raft \
                 --http-port {{ .Values.configserver.httpPort }} \
-                --initial-layout "{{ .Values.configserver.initialLayout | default (printf "=%s,/m=%s" .Values.metaserver.shardId .Values.metaserverShard2.shardId) }}"
+                --initial-layout "={{ .Values.metaserver.shardId }}"
           ports:
             - containerPort: {{ .Values.configserver.port }}
               name: api

@@ -1,12 +1,12 @@
-//! Runs three nodes with several ranges each under a simulated clock and
+//! Runs four nodes with several ranges, each on three of them, under a simulated clock and
 //! network, from a seed: messages are lost, repeated and overtake each other,
 //! nodes are cut off, and lose power at any byte of what was not synced
 //! (power_failure.rs). The same seed gives the same run.
 //!
 //! Clients add 1 to a counter, the way `kv::update` does: a read in the range
 //! that has the counter's key, an evaluation on `view_in`, and a proposal,
-//! under a latch of the node. Ranges are split and their floors raised all the
-//! while.
+//! under a latch of the node. Ranges are split, their floors raised, their
+//! members changed and their leaders asked to hand over all the while.
 //!
 //! Checked after every step:
 //! - an entry that one replica has committed is the one every replica commits
@@ -27,7 +27,7 @@ use crate::kv::View;
 use crate::power_failure::{copy_cut, open, synced_len, wal_len};
 use std::path::PathBuf;
 
-const NODES: usize = 3;
+const NODES: usize = 4;
 
 struct Update {
     node: NodeId,
@@ -43,12 +43,17 @@ struct Update {
     seen: u32,
 }
 
+/// A replica: its node, its state, and the members it knows.
+type Found = (NodeId, Descriptor, usize, Vec<NodeId>);
+
 struct Sim {
     root: tempfile::TempDir,
     rng: StdRng,
     /// Ranges at the start; the next id for a new one.
     first: usize,
     next_range: RangeId,
+    /// The members that a range is to have, if they were changed.
+    wanted: HashMap<RangeId, Vec<NodeId>>,
     /// None while a node is off.
     nodes: Vec<Option<MultiRaft>>,
     dirs: Vec<PathBuf>,
@@ -65,7 +70,7 @@ struct Sim {
     latches: HashSet<(NodeId, u8)>,
     next_id: u64,
     /// By range and index: the term and the batch committed there.
-    committed: HashMap<(RangeId, usize), (u64, Option<RangeCommand>)>,
+    committed: HashMap<(RangeId, usize), (u64, Committed)>,
     /// By range and index: what the entries up to there make of the range.
     states: HashMap<(RangeId, usize), State>,
     leaders: HashMap<(RangeId, u64), NodeId>,
@@ -83,11 +88,23 @@ struct Stats {
     elections: usize,
     splits: usize,
     floors: usize,
+    moves: usize,
+    deleted: usize,
     changed: usize,
 }
 
 #[derive(Clone, PartialEq, Debug)]
+enum Committed {
+    Nothing,
+    Command(RangeCommand),
+    /// A configuration, and whether it is a joint one.
+    Members(bool),
+}
+
+#[derive(Clone, PartialEq, Debug)]
 struct State {
+    /// The members are being changed: the range cannot be split.
+    joint: bool,
     bounds: Bounds,
     version: u64,
     floor: u64,
@@ -108,22 +125,29 @@ fn first_bounds(r: RangeId, first: usize) -> Bounds {
 }
 
 /// What a committed command makes of a range, and the range it splits off.
-fn after(mut state: State, command: Option<RangeCommand>) -> (State, Option<(RangeId, State)>) {
+fn after(mut state: State, entry: Committed) -> (State, Option<(RangeId, State)>) {
+    let command = match entry {
+        Committed::Command(command) => command,
+        Committed::Members(joint) => return (State { joint, ..state }, None),
+        Committed::Nothing => return (state, None),
+    };
     match command {
-        Some(RangeCommand::Write { version, batch }) if version == state.version => {
+        RangeCommand::Write { version, batch } if version == state.version => {
             for (key, value) in batch.ops {
                 assert!(state.bounds.contains(&key));
                 state.counters.insert(key, number(&value.unwrap()));
             }
             (state, None)
         }
-        Some(RangeCommand::Split { version, at, right })
+        RangeCommand::Split { version, at, right }
             if version == state.version
+                && !state.joint
                 && at > state.bounds.start
                 && state.bounds.contains(&at) =>
         {
             state.version += 1;
             let new = State {
+                joint: false,
                 bounds: Bounds {
                     start: at.clone(),
                     end: state.bounds.end.replace(at.clone()),
@@ -134,7 +158,7 @@ fn after(mut state: State, command: Option<RangeCommand>) -> (State, Option<(Ran
             };
             (state, Some((right, new)))
         }
-        Some(RangeCommand::RaiseFloor { version, floor }) if version == state.version => {
+        RangeCommand::RaiseFloor { version, floor } if version == state.version => {
             state.floor = state.floor.max(floor);
             (state, None)
         }
@@ -162,6 +186,7 @@ impl Sim {
             rng: StdRng::seed_from_u64(seed),
             first: ranges,
             next_range: ranges as u64 + 1,
+            wanted: HashMap::new(),
             nodes: (0..NODES).map(|_| None).collect(),
             restarts: 0,
             network: vec![],
@@ -176,6 +201,7 @@ impl Sim {
             states: (1..=ranges as u64)
                 .map(|r| {
                     let state = State {
+                        joint: false,
                         bounds: first_bounds(r, ranges),
                         version: 0,
                         floor: 0,
@@ -197,7 +223,8 @@ impl Sim {
     fn start(&mut self, n: NodeId) {
         let db = Arc::new(open(&self.dirs[n - 1]));
         let mut node = MultiRaft::new(n, db, self.rng.gen());
-        for range in 1..=self.first as u64 {
+        // The last node has nothing at first.
+        for range in (1..=self.first as u64).filter(|_| n < NODES) {
             let bounds = first_bounds(range, self.first);
             node.open(range, bounds, &[1, 2, 3]).unwrap();
         }
@@ -226,7 +253,10 @@ impl Sim {
         let Some(node) = &mut self.nodes[n - 1] else {
             return;
         };
+        let before: Vec<RangeId> = node.ranges.keys().copied().collect();
         let outputs = node.step(ticks, inputs).unwrap();
+        let gone = before.iter().filter(|r| !node.ranges.contains_key(r));
+        self.stats.deleted += gone.count();
         for output in outputs {
             match output {
                 Output::Send(m) => {
@@ -344,8 +374,12 @@ impl Sim {
                     break;
                 }
                 let command = match &entry.command {
-                    Command::App(command) => Some(command.clone()),
-                    _ => None,
+                    Command::App(command) => Committed::Command(command.clone()),
+                    Command::Membership(change) => {
+                        let joint = matches!(change.config(), ClusterConfiguration::Joint { .. });
+                        Committed::Members(joint)
+                    }
+                    Command::NoOp => Committed::Nothing,
                 };
                 let entry = (entry.term, command);
                 let known = self
@@ -371,7 +405,9 @@ impl Sim {
             let view = replica.disk.view();
             let descriptor = view.descriptor();
             let counters = view.scan(b"", None, usize::MAX).unwrap();
+            let config = replica.core.config_at(replica.applied);
             let state = State {
+                joint: matches!(config, ClusterConfiguration::Joint { .. }),
                 bounds: descriptor.bounds.clone(),
                 version: descriptor.version,
                 floor: descriptor.floor,
@@ -426,6 +462,18 @@ impl Sim {
         self.step(m.to, 0, inputs);
     }
 
+    /// Until nobody has anything to say, without any time passing. Nodes that
+    /// answer each other for ever would keep a real cluster busy, too.
+    fn deliver_all(&mut self) {
+        for _ in 0..20_000 {
+            if self.network.is_empty() {
+                return;
+            }
+            self.deliver();
+        }
+        panic!("the messages never end: {:#?}", self.network);
+    }
+
     /// Starts an update of a counter, or, rarely, a split or a higher floor.
     fn start_update(&mut self, splits: bool) {
         let key = self.rng.gen_range(0..KEYS);
@@ -477,11 +525,59 @@ impl Sim {
         self.step(node, 0, vec![Input::Read { id, range }]);
     }
 
+    /// Has a range get other members, or repeats what it is to have, or asks a
+    /// leader to hand over.
+    fn change_members(&mut self) {
+        let n = self.rng.gen_range(1..=NODES);
+        let Some(node) = &self.nodes[n - 1] else {
+            return;
+        };
+        let ranges: Vec<RangeId> = node.ranges.keys().copied().collect();
+        if ranges.is_empty() {
+            return;
+        }
+        let range = ranges[self.rng.gen_range(0..ranges.len())];
+        let to = self.rng.gen_range(1..=NODES);
+        if self.rng.gen_bool(0.1) {
+            self.step(n, 0, vec![Input::Transfer { range, to }]);
+        }
+        if self.rng.gen_bool(0.05) {
+            let without = self.rng.gen_range(1..=NODES);
+            let members = (1..=NODES).filter(|n| *n != without).collect();
+            self.wanted.insert(range, members);
+            self.stats.moves += 1;
+        }
+        self.want_members(n);
+    }
+
+    /// Every range is to have three members. One that was split off while its
+    /// members changed can have four.
+    fn want_three(&mut self) {
+        let nodes = self.nodes.iter().flatten();
+        let ranges: Vec<RangeId> = nodes.flat_map(|n| n.ranges.keys().copied()).collect();
+        for range in ranges {
+            self.wanted.entry(range).or_insert(vec![1, 2, 3]);
+        }
+        (1..=NODES).for_each(|n| self.want_members(n));
+    }
+
+    /// Tells node `n` which members its ranges are to have.
+    fn want_members(&mut self, n: NodeId) {
+        let wanted = self.wanted.iter();
+        let inputs = wanted.map(|(range, members)| Input::Members {
+            range: *range,
+            members: members.clone(),
+        });
+        let inputs = inputs.collect();
+        self.step(n, 0, inputs);
+    }
+
     fn run(&mut self, steps: usize, faults: bool) {
         for _ in 0..steps {
             self.steps += 1;
             match self.rng.gen_range(0..1000) {
-                0..=599 => self.deliver(),
+                0..=589 => self.deliver(),
+                590..=599 => self.change_members(),
                 600..=699 => self.start_update(true),
                 700..=759 => self.propose(false),
                 760..=969 => {
@@ -531,9 +627,8 @@ impl Sim {
             for n in 1..=NODES {
                 self.step(n, 1, vec![]);
             }
-            while !self.network.is_empty() {
-                self.deliver();
-            }
+            self.deliver_all();
+            self.want_three();
             self.start_update(false);
             self.propose(true);
         }
@@ -542,36 +637,53 @@ impl Sim {
         while !self.evaluated.is_empty() {
             self.propose(true);
         }
-        // A snapshot that came too early for a node is sent again much later.
-        for _ in 0..4 * SNAPSHOT_TICKS {
+        // A snapshot that came too early for a node is sent again much later,
+        // adding a member that did not catch up begins again, and replicas that
+        // were removed are deleted.
+        for _ in 0..4 * SNAPSHOT_TICKS + 2 * CATCH_UP_TICKS + 2 * REMOVED_TICKS {
             for n in 1..=NODES {
                 self.step(n, 1, vec![]);
             }
-            while !self.network.is_empty() {
-                self.deliver();
+            self.want_three();
+            self.deliver_all();
+        }
+        // By where they start: each range, and who has a replica of it.
+        let mut ranges: BTreeMap<Vec<u8>, Vec<Found>> = BTreeMap::new();
+        for node in self.nodes.iter().flatten() {
+            for replica in node.ranges.values() {
+                let descriptor = replica.disk.descriptor();
+                let members = replica.core.cluster_config.all_members();
+                let mut members: Vec<NodeId> = members.into_keys().collect();
+                members.sort();
+                let start = descriptor.bounds.start.clone();
+                let found = (node.id, descriptor, replica.applied, members);
+                ranges.entry(start).or_default().push(found);
             }
         }
-        let replicas = |n: &MultiRaft| -> Vec<(Descriptor, usize)> {
-            let mut all: Vec<_> = n
-                .ranges
-                .values()
-                .map(|r| (r.disk.descriptor(), r.applied))
-                .collect();
-            all.sort_by(|a, b| a.0.bounds.start.cmp(&b.0.bounds.start));
-            all
-        };
-        let all: Vec<_> = self.nodes.iter().flatten().map(replicas).collect();
-        assert!(
-            all.windows(2).all(|w| w[0] == w[1]),
-            "the nodes differ: {all:#?}"
-        );
-        // Their states were checked; together they have every key.
         let mut next = Some(vec![]);
-        for (descriptor, _) in &all[0] {
-            assert_eq!(Some(&descriptor.bounds.start), next.as_ref(), "{all:#?}");
+        for (start, replicas) in &ranges {
+            let (_, descriptor, applied, members) = &replicas[0];
+            let on: Vec<NodeId> = replicas.iter().map(|r| r.0).collect();
+            assert_eq!(
+                &on, members,
+                "replicas are where the members are: {replicas:#?}"
+            );
+            assert_eq!(members.len(), 3);
+            let wanted = self.wanted.get(&descriptor.range);
+            assert!(
+                wanted.is_none_or(|w| w == members),
+                "not moved: {replicas:#?}"
+            );
+            let same = |r: &Found| (&r.1, &r.2, &r.3) == (descriptor, applied, members);
+            assert!(
+                replicas.iter().all(same),
+                "the replicas differ: {replicas:#?}"
+            );
+            // Their states were checked; together they have every key.
+            assert_eq!(Some(start), next.as_ref(), "{ranges:#?}");
             next = descriptor.bounds.end.clone();
         }
-        assert_eq!(next, None, "{all:#?}");
+        assert_eq!(next, None, "{ranges:#?}");
     }
 }
 
@@ -580,9 +692,10 @@ fn simulate(seeds: std::ops::Range<u64>, ranges: usize, steps: usize) {
         .map_or(1, usize::from)
         .min(8) as u64;
     let total = std::sync::Mutex::new(Stats::default());
+    let failed = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for w in 0..workers {
-            let (total, seeds) = (&total, seeds.clone());
+            let (total, failed, seeds) = (&total, &failed, seeds.clone());
             scope.spawn(move || {
                 for seed in seeds.filter(|s| s % workers == w) {
                     let run = std::panic::AssertUnwindSafe(|| {
@@ -591,8 +704,11 @@ fn simulate(seeds: std::ops::Range<u64>, ranges: usize, steps: usize) {
                         sim.settle();
                         sim.stats
                     });
-                    let stats = std::panic::catch_unwind(run)
-                        .unwrap_or_else(|_| panic!("the run of seed {seed} failed"));
+                    let Ok(stats) = std::panic::catch_unwind(run) else {
+                        println!("the run of seed {seed} failed");
+                        failed.lock().unwrap().push(seed);
+                        continue;
+                    };
                     let mut t = total.lock().unwrap();
                     t.answered += stats.answered;
                     t.lost += stats.lost;
@@ -602,21 +718,76 @@ fn simulate(seeds: std::ops::Range<u64>, ranges: usize, steps: usize) {
                     t.elections += stats.elections;
                     t.splits += stats.splits;
                     t.floors += stats.floors;
+                    t.moves += stats.moves;
+                    t.deleted += stats.deleted;
                     t.changed += stats.changed;
                 }
             });
         }
     });
+    let failed = failed.into_inner().unwrap();
+    assert!(failed.is_empty(), "seeds {failed:?} failed");
     let t = total.into_inner().unwrap();
     println!("{t:?}");
     // The runs were not idle.
     assert!(t.answered > 0 && t.lost > 0 && t.refused > 0 && t.failures > 0 && t.elections > 0);
     assert!(t.splits > 0 && t.changed > 0 && t.floors > 0);
+    assert!(t.moves > 0 && t.deleted > 0);
+}
+
+#[test]
+fn a_node_knows_the_disks_of_others_after_a_power_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, after) = (dir.path().join("a"), dir.path().join("b"));
+    {
+        let db = Arc::new(open(&path));
+        assert!(MultiRaft::meet(&db, 2, 20).unwrap());
+        assert!(MultiRaft::meet(&db, 3, 30).unwrap());
+        copy_cut(&path, &after, synced_len(&path));
+    }
+    let db = Arc::new(open(&after));
+    assert!(MultiRaft::meet(&db, 2, 20).unwrap(), "the same one");
+    assert!(!MultiRaft::meet(&db, 2, 21).unwrap(), "another one");
+    assert!(!MultiRaft::meet(&db, 3, 20).unwrap());
+    assert!(MultiRaft::is_empty(&db).unwrap(), "it is no replica");
+}
+
+/// Members change while no log was ever cut, as in a cluster that has just been
+/// set up: a new member has to get a snapshot although the leader still has
+/// every entry.
+#[test]
+fn a_young_range_moves_to_another_node() {
+    for seed in 0..10 {
+        let mut sim = Sim::new(seed, 2);
+        sim.run(1_000, false);
+        for range in 1..=2 {
+            sim.wanted.insert(range, vec![1, 3, 4]);
+        }
+        sim.settle();
+    }
 }
 
 /// `CONFORMANCE_FULL=1` (formal/check.sh) runs more seeds.
 #[test]
 fn many_ranges_survive_a_bad_network_and_power_failures_conformance() {
     let full = std::env::var("CONFORMANCE_FULL").is_ok_and(|v| v == "1");
-    simulate(0..if full { 2_000 } else { 40 }, 2, 12_000);
+    // "FIRST..END", to run some again.
+    let seeds = std::env::var("SEEDS").ok().map(|s| {
+        let (first, end) = s.split_once("..").expect("FIRST..END");
+        first.parse().unwrap()..end.parse().unwrap()
+    });
+    simulate(seeds.unwrap_or(0..if full { 2_000 } else { 40 }), 2, 12_000);
+}
+
+/// 114: a removed node knew only members that did not lead, and was never told.
+/// 532: one had an entry that adds it, which was never committed.
+/// 862: one deleted its replica with a split in its log, not applied yet, and the
+/// new range was left without a majority.
+/// The others: a member that was being added deleted its replica again, and the
+/// leader went on as if it had it, for ever.
+#[test]
+fn replicas_end_up_where_the_members_are() {
+    for seed in [114, 445, 490, 532, 862] {
+        simulate(seed..seed + 1, 2, 12_000);
+    }
 }

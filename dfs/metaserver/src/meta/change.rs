@@ -69,6 +69,22 @@ pub fn change(
         return Ok((batch, Changed::Yes));
     }
     let nothing = Ok((WriteBatch::default(), Changed::No));
+    // Old versions that are kept need their copies as well.
+    if let Change::Copied { block_id, .. } = &change {
+        let has = |f: &FileMetadata| f.blocks.iter().any(|b| b.block_id == *block_id);
+        if !reader.file(path)?.as_ref().is_some_and(has) {
+            let old = reader.old(path)?.into_iter().find(|v| has(&v.version));
+            let Some(mut old) = old else {
+                return nothing;
+            };
+            let changed = copied(&mut old.version, change);
+            if changed != Changed::No {
+                let at = old_key(path, old.version.generation);
+                put_record(&mut batch, at, &old)?;
+            }
+            return Ok((batch, changed));
+        }
+    }
     let Some(mut file) = reader.file(path)? else {
         return nothing;
     };
@@ -77,39 +93,11 @@ pub fn change(
     }
     let mut done = Changed::Yes;
     match change {
-        Change::Copied {
-            block_id,
-            version,
-            location,
-            replaces,
-        } => {
-            let Some(block) = file.blocks.iter_mut().find(|b| b.block_id == block_id) else {
-                return nothing;
-            };
-            if block.locations_version != version {
+        Change::Copied { .. } => {
+            done = copied(&mut file, change);
+            if done == Changed::No {
                 return nothing;
             }
-            block.copy_names.resize(block.locations.len(), 0);
-            let at = |server: &str| block.locations.iter().position(|l| l == server);
-            match (at(&replaces), at(&location)) {
-                // Two copies on one server would be one.
-                (replaced, Some(listed)) if replaced != Some(listed) => return nothing,
-                (Some(i), listed) => {
-                    if listed.is_none() {
-                        done = Changed::Replaced {
-                            server: std::mem::replace(&mut block.locations[i], location),
-                            name: block.copy_names[i],
-                        };
-                    }
-                    block.copy_names[i] = version + 1;
-                }
-                (None, _) if replaces.is_empty() && block.ec_data_shards == 0 => {
-                    block.locations.push(location);
-                    block.copy_names.push(version + 1);
-                }
-                (None, _) => return nothing,
-            }
-            block.locations_version = version + 1;
         }
         Change::Encoded {
             generation,
@@ -149,6 +137,48 @@ pub fn change(
     }
     batch.put(key(path, kind::FILE, b""), file.encode_to_vec());
     Ok((batch, done))
+}
+
+/// Records a new copy in the version that has the block.
+fn copied(file: &mut FileMetadata, change: Change) -> Changed {
+    let Change::Copied {
+        block_id,
+        version,
+        location,
+        replaces,
+    } = change
+    else {
+        return Changed::No;
+    };
+    let mut done = Changed::Yes;
+    let Some(block) = file.blocks.iter_mut().find(|b| b.block_id == block_id) else {
+        return Changed::No;
+    };
+    if block.locations_version != version {
+        return Changed::No;
+    }
+    block.copy_names.resize(block.locations.len(), 0);
+    let at = |server: &str| block.locations.iter().position(|l| l == server);
+    match (at(&replaces), at(&location)) {
+        // Two copies on one server would be one.
+        (replaced, Some(listed)) if replaced != Some(listed) => return Changed::No,
+        (Some(i), listed) => {
+            if listed.is_none() {
+                done = Changed::Replaced {
+                    server: std::mem::replace(&mut block.locations[i], location),
+                    name: block.copy_names[i],
+                };
+            }
+            block.copy_names[i] = version + 1;
+        }
+        (None, _) if replaces.is_empty() && block.ec_data_shards == 0 => {
+            block.locations.push(location);
+            block.copy_names.push(version + 1);
+        }
+        (None, _) => return Changed::No,
+    }
+    block.locations_version = version + 1;
+    done
 }
 
 #[cfg(test)]

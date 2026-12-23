@@ -14,9 +14,9 @@ source "$(dirname "$0")/lib/tls.sh"
 # Configuration for sharded cluster
 COMPOSE_FILE="docker-compose.yml"
 NETWORK="rust-hadoop_dfs-sharded-network"
-MASTER_CONTAINER="dfs-master1-shard1"
+MASTER_CONTAINER="dfs-master1"
 CHUNKSERVERS=("chunkserver1-shard1" "chunkserver1-shard2")
-MASTERS=("master1-shard1" "master1-shard2")
+MASTERS=("master1" "master2")
 
 TEST_FILE="chaos_test_data.txt"
 DFS_PATH="/chaos_test.txt"
@@ -187,18 +187,18 @@ main() {
     echo ""
     echo "Test 3: Shard 1 Master failure"
     echo "------------------------------"
-    docker compose -f $COMPOSE_FILE stop master1-shard1
-    echo "✓ master1-shard1 stopped"
+    docker compose -f $COMPOSE_FILE stop master1
+    echo "✓ master1 stopped"
     cluster_status
 
     # Try to access via Shard 2
     echo "Attempting to list files via Shard 2..."
-    docker exec dfs-master1-shard2 /app/dfs_cli --config-servers config-server:50050 ls || true
+    docker exec dfs-master2 /app/dfs_cli --config-servers config-server:50050 ls || true
 
     # Restart Master
-    docker compose -f $COMPOSE_FILE start master1-shard1
+    docker compose -f $COMPOSE_FILE start master1
     sleep 10
-    echo "✓ master1-shard1 restarted"
+    echo "✓ master1 restarted"
     cluster_status
 
     echo ""

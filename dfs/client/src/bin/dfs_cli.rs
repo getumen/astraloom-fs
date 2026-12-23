@@ -115,6 +115,25 @@ enum Commands {
         /// Live ChunkServer that does not hold the block
         target: String,
     },
+    /// List the versions of a file that were replaced or deleted and are kept
+    Versions {
+        path: String,
+    },
+    /// Make an old version of a file the current one again
+    Restore {
+        path: String,
+        /// See `versions`
+        generation: u64,
+    },
+    /// List the Masters and how many ranges each has
+    Nodes,
+    /// Move all ranges off a Master, so that it can be taken away
+    Drain {
+        id: u64,
+        /// Let it have ranges again
+        #[arg(long)]
+        undo: bool,
+    },
     /// Run performance benchmarks
     Benchmark {
         #[command(subcommand)]
@@ -388,6 +407,44 @@ async fn main() -> anyhow::Result<()> {
                 split.end.as_deref().unwrap_or("end"),
                 split.source_shard,
                 split.target_shard
+            );
+        }
+        Commands::Versions { path } => {
+            for old in client.list_versions(&path).await? {
+                let version = old.metadata.unwrap_or_default();
+                println!(
+                    "{}\t{} bytes\tETag {}\tuntil {} ms",
+                    version.generation, version.size, version.etag_md5, old.since_ms
+                );
+            }
+        }
+        Commands::Restore { path, generation } => {
+            client.restore_version(&path, generation).await?;
+            println!("Restored {path} to version {generation}");
+        }
+        Commands::Nodes => {
+            for node in client.list_nodes().await? {
+                println!(
+                    "{}\t{}\track {:?}\t{} ranges\tleads {}\tseen at {} ms{}",
+                    node.id,
+                    node.url,
+                    node.rack,
+                    node.replicas,
+                    node.leads,
+                    node.last_seen_ms,
+                    if node.draining { "\tdraining" } else { "" }
+                );
+            }
+        }
+        Commands::Drain { id, undo } => {
+            client.drain_node(id, !undo).await?;
+            println!(
+                "Node {id} is {}",
+                if undo {
+                    "in use again"
+                } else {
+                    "being emptied"
+                }
             );
         }
         Commands::MoveBlock {

@@ -18,7 +18,7 @@ source test_scripts/lib/common.sh
 pass() { echo "✅ $1"; }
 fail() { echo -e "❌ FAIL: $1"; exit 1; }
 
-COMPOSE="docker compose -f docker-compose.yml"
+COMPOSE="docker compose -f docker-compose.shards.yml"
 CLI=(/app/dfs_cli --config-servers config-server:50050)
 CLIENT=dfs-master1-shard1   # any container with dfs_cli; routing uses the ShardMap
 WORK=$(mktemp -d)
@@ -32,7 +32,7 @@ trap cleanup EXIT
 echo "=== Shard split data shuffling test ==="
 $COMPOSE down -v >/dev/null 2>&1 || true
 $COMPOSE up -d --no-build --force-recreate
-wait_default_cluster
+wait_shards_cluster
 
 PREFIX="/data_shuffling_test/"
 FILE="${PREFIX}bigfile.bin"

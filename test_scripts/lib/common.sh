@@ -15,8 +15,26 @@ wait_raft_leader() {
     exit 1
 }
 
-# Wait until both shards are registered in the Config Server and both shard masters lead.
+# Wait until the Masters have a leader and the ChunkServers have reported.
 wait_default_cluster() {
+    local i port state
+    for i in $(seq 1 90); do
+        for port in 8081 8091 8101; do
+            state=$(curl -fsS -m 2 "https://localhost:$port/raft/state" 2>/dev/null) || continue
+            if [[ "$state" == *'"leads":true'* ]]; then
+                sleep 6 # a heartbeat comes every 5 seconds
+                return 0
+            fi
+        done
+        sleep 1
+    done
+    echo "Error: no Master leads after 90s" >&2
+    exit 1
+}
+
+# With docker-compose.shards.yml: wait until both shards are registered in the
+# Config Server and both shard masters lead.
+wait_shards_cluster() {
     local i n
     for i in $(seq 1 60); do
         n=$(curl -fsS https://localhost:8080/shards 2>/dev/null | jq '.shards | length' 2>/dev/null || echo 0)

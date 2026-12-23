@@ -1,22 +1,21 @@
 # Deploying on Kubernetes
 
-The Helm chart in `deploy/helm/rust-hadoop` deploys a two-shard cluster. For a local cluster on Rancher Desktop, see [RANCHER_DESKTOP_QUICKSTART.md](RANCHER_DESKTOP_QUICKSTART.md).
+The Helm chart in `deploy/helm/rust-hadoop` deploys a cluster of three Masters. For a local cluster on Rancher Desktop, see [RANCHER_DESKTOP_QUICKSTART.md](RANCHER_DESKTOP_QUICKSTART.md).
 
 ## What the chart creates
 
 | Component | Kind | Binary | Ports (gRPC / HTTP) |
 |-----------|------|--------|--------------------|
 | `configserver` | StatefulSet + headless Service | `config_server` | 50050 / 8080 |
-| `metaserver` (shard `shard-1`, paths before `/m`) | StatefulSet + headless Service | `master` | 50051 / 8080 |
-| `metaserver-shard2` (shard `shard-2`, paths from `/m`) | StatefulSet + headless Service | `master` | 50061 / 8090 |
+| `metaserver` (three Masters, metadata in ranges) | StatefulSet + headless Service | `master` | 50051 / 8080 |
 | `chunkserver` | StatefulSet + Service | `chunkserver` | 50053 / 8080 |
 | `s3server` | Deployment + ClusterIP Service | `s3-server` | 9000 |
 
 - Every StatefulSet gets a `ReadWriteOnce` PersistentVolumeClaim per pod, mounted at `/data`.
-- The Config Server starts with `--initial-layout "=shard-1,/m=shard-2"`, so the cluster serves requests only once both shards have registered.
+- The cluster takes requests once all first Masters are up and have a leader.
 - Each StatefulSet has a PodDisruptionBudget with `maxUnavailable: 1`.
 - Pods of each StatefulSet prefer different nodes (soft anti-affinity).
-- When `monitoring.enabled` is true (the default), the chart also creates ServiceMonitors (shard-1 Masters, ChunkServers, S3 gateway), PrometheusRules and a Grafana dashboard ConfigMap. These need the Prometheus Operator CRDs; without them, install with `--set monitoring.enabled=false`.
+- When `monitoring.enabled` is true (the default), the chart also creates ServiceMonitors (Masters, ChunkServers, S3 gateway), PrometheusRules and a Grafana dashboard ConfigMap. These need the Prometheus Operator CRDs; without them, install with `--set monitoring.enabled=false`.
 
 Resource names start with the release's full name: the release name, followed by `-rust-hadoop` unless the release name already contains `rust-hadoop`. The commands below use the release name `rust-hadoop`, so the S3 Service is `rust-hadoop-s3server`.
 
@@ -58,8 +57,10 @@ Every connection inside the cluster uses mutual TLS with certificates of a clust
 | Value | Default | Notes |
 |-------|---------|-------|
 | `configserver.replicaCount` | `1` | Config Server Raft group size; use an odd number |
-| `metaserver.replicaCount` | `1` | shard-1 Raft group size; use an odd number |
-| `metaserverShard2.replicaCount` | `1` | keep at 1, see below |
+| `metaserver.replicaCount` | `3` | Masters; more than `firstMembers` can be added at any time, and get ranges by themselves |
+| `metaserver.firstMembers` | `3` | the Masters that the cluster begins with; all have to be up for that. Never change it |
+| `metaserver.newIds` | `{}` | new ids for Masters whose volume was lost, by pod number |
+| `metaserver.versionKeepSeconds` | `604800` | how long replaced and deleted versions can be restored |
 | `chunkserver.replicaCount` | `3` | blocks get min(3, ChunkServers) copies |
 | `metaserver.minWriteReplicas` | `2` | copies a write needs to succeed; needs at least as many ChunkServers |
 | `s3server.replicaCount` | `1` | the gateway is stateless |
@@ -77,10 +78,15 @@ Every connection inside the cluster uses mutual TLS with certificates of a clust
 
 Known limitations of the chart:
 
-- **Shard 2 cannot have more than one replica.** Raft peers are passed as bare URLs, and a node's ID is derived from `metaserver-N` or `configserver-N` in the pod name. The shard-2 pod names (`...-metaserver-shard2-N`) do not match, so a shard-2 `master` given peers panics at startup.
 - **No cold tier.** ChunkServers run without `--cold-storage-dir`, so blocks are not moved to a cold directory. Files still become eligible for EC conversion, which with the default EC(6,3) needs at least 9 ChunkServers.
-- **`sharding.enabled=false` does not work.** It removes the shard-2 StatefulSet, but the Config Server's initial layout still names `shard-2`, so the layout is never set.
-- **Raft membership is fixed at install.** Peers come from `replicaCount`; changing it on a running release does not run a membership change. See [MASTER_HA.md](../MASTER_HA.md#membership-changes).
+- **The Config Servers' Raft membership is fixed at install.** See [MASTER_HA.md](../MASTER_HA.md#membership-changes).
+
+### Masters
+
+- **Adding one:** raise `metaserver.replicaCount`.
+- **Taking one away:** `dfs_cli drain <id>` (the id is the pod number plus 1), wait until `dfs_cli nodes` shows 0 ranges on it, and lower `replicaCount`. Only the last pod can go this way, and not below `firstMembers`.
+- **One is down:** after five minutes its ranges go to other Masters, if there are more than three.
+- **One has lost its volume:** its pod logs `a node that lost its disk needs a new id`, and does not start. Give it one: `--set metaserver.newIds.2=7` for the third pod. It must be higher than every id used before.
 
 ## S3 access
 
@@ -105,10 +111,10 @@ The chart stores it in a Secret (`<release>-s3server-sse`, key `master-key`) and
 ## Operating
 
 ```bash
-# Raft state and health of a shard-1 Master
+# The ranges of a Master, and which it leads
 kubectl port-forward pod/rust-hadoop-metaserver-0 8080:8080
 curl -s --cacert certs/ca.crt --connect-to master.dfs.internal:8080:localhost:8080 \
-  https://master.dfs.internal:8080/raft/state | jq '{role, current_term, commit_index}'
+  https://master.dfs.internal:8080/raft/state | jq .ranges
 
 # ShardMap as the Config Server sees it
 kubectl port-forward pod/rust-hadoop-configserver-0 8081:8080

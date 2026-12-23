@@ -79,13 +79,14 @@ Send(t) ==
     /\ UNCHANGED <<file, lock, floor, asked, decision, told, answer, final, placed, gone, put, del>>
 
 \* An attempt of the client's request at the source. One that has an answer,
-\* is not above the floor, or finds its own lock changes nothing.
+\* is not above the floor, or finds a lock changes nothing. If the lock is of
+\* another rename, that one is ended first, and the attempt comes again.
 Prepare(t) ==
     LET s == Src(t) IN
     /\ stamp[t] > floor[s]
     /\ answer[t] = "none"
-    /\ lock[s].tx # t
-    /\ IF file[s] = "none" \/ lock[s] # Free
+    /\ lock[s] = Free
+    /\ IF file[s] = "none"
        THEN /\ answer' = [answer EXCEPT ![t] = "no"]
             /\ final' = [final EXCEPT ![t] = @ \cup {"no"}]
             /\ UNCHANGED <<file, lock, asked>>

@@ -193,6 +193,23 @@ impl RangeDisk {
             .write_batch(vec![(DESCRIPTOR.to_vec(), descriptor)], vec![])
     }
 
+    /// Deletes the replica: its state, its log, and what it voted. The caller
+    /// makes sure that nobody counts on it.
+    pub fn destroy(&self) -> Result<()> {
+        let bounds = self.descriptor().bounds;
+        let mut write = rocksdb::WriteBatch::default();
+        let end = bounds
+            .end
+            .as_deref()
+            .map_or(vec![STATE_KEYS + 1], state_key);
+        write.delete_range(state_key(&bounds.start), end);
+        let (first, last) = self.log.span();
+        write.delete_range(first, last);
+        let mut synced = rocksdb::WriteOptions::default();
+        synced.set_sync(true);
+        Ok(self.db.write_opt(write, &synced)?)
+    }
+
     pub fn descriptor(&self) -> Descriptor {
         self.descriptor.read().expect("Lock poisoned").clone()
     }

@@ -60,7 +60,9 @@ impl Store {
         Reader(&self.kv.now()).file(path).unwrap()
     }
 
+    /// What is garbage once no old version is kept.
     fn garbage(&self) -> Vec<String> {
+        forget_old(&self.kv, "/f");
         // A few keys at a time, as a leader goes through its range.
         let (view, mut garbage, mut start) = (self.kv.now(), vec![], Some(vec![]));
         while let Some(from) = start {
@@ -73,6 +75,16 @@ impl Store {
             .iter()
             .map(|(k, _)| String::from_utf8(block(k)).unwrap())
             .collect()
+    }
+}
+
+/// As a sweep does when old versions need not be kept any longer.
+pub(super) fn forget_old(kv: &MemKv, path: &str) {
+    for old in Reader(&kv.now()).old(path).unwrap() {
+        let (path, generation) = (path.to_string(), old.version.generation);
+        let forget = Step::Forget { path, generation };
+        let (batch, _) = forget.evaluate(&kv.now(), 0).unwrap();
+        kv.apply(batch);
     }
 }
 
@@ -113,8 +125,10 @@ fn a_write_shows_when_it_is_published_and_replaces_the_version_before() {
     let second = s.file("/f").unwrap();
     assert!(second.generation > first.generation);
     assert_eq!(s.garbage(), ["w1-block"]);
-    // Published writes are not staged any more.
-    assert!(s.run("/f", complete("w1", "w1-block", None)).is_err());
+    // To complete it again, in another request, changes nothing.
+    let again = s.run("/f", complete("w1", "w1-block", None));
+    assert_eq!(again, Ok(Reply::Version(Box::new(first))));
+    assert_eq!(s.file("/f"), Some(second.clone()));
 
     s.run("/f", Op::Delete).unwrap();
     assert_eq!(s.file("/f"), None);
@@ -123,6 +137,53 @@ fn a_write_shows_when_it_is_published_and_replaces_the_version_before() {
     // The clock stands still, yet the new version has a higher generation.
     s.put("/f", "w3", None).unwrap();
     assert!(s.file("/f").unwrap().generation > second.generation);
+}
+
+#[test]
+fn versions_that_were_replaced_or_deleted_can_be_restored() {
+    let mut s = Store::default();
+    for writer in ["w1", "w2"] {
+        s.now_ms += 10;
+        s.put("/f", writer, None).unwrap();
+    }
+    s.run("/f", Op::Delete).unwrap();
+    let old = |s: &Store| {
+        let old = Reader(&s.kv.now()).old("/f").unwrap();
+        old.into_iter()
+            .map(|v| (v.version.etag_md5, v.version.generation))
+            .collect::<Vec<_>>()
+    };
+    let kept = old(&s);
+    let etags: Vec<_> = kept.iter().map(|v| v.0.as_str()).collect();
+    assert_eq!(etags, ["etag-w1", "etag-w2"]);
+    // Their blocks are no garbage, and new copies of them are recorded.
+    let nothing = Reader(&s.kv.now()).garbage(b"", 99).unwrap().0;
+    assert!(nothing.is_empty());
+    let copied = change::Change::Copied {
+        block_id: "w1-block".into(),
+        version: 0,
+        location: "cs9".into(),
+        replaces: "cs1".into(),
+    };
+    let (batch, changed) = change::change(&s.kv.now(), "/f", copied, 0).unwrap();
+    assert!(matches!(changed, change::Changed::Replaced { .. }));
+    s.kv.apply(batch);
+
+    let restore = |generation| Op::Restore { generation };
+    assert!(s.run("/f", restore(7)).is_err());
+    s.run("/f", restore(kept[0].1)).unwrap();
+    let file = s.file("/f").unwrap();
+    assert_eq!(
+        (file.etag_md5.as_str(), file.blocks[0].locations[0].as_str()),
+        ("etag-w1", "cs9")
+    );
+    assert!(file.generation > kept[1].1, "it is a new version");
+    assert_eq!(old(&s), kept[1..]);
+    // What it replaces is kept in turn.
+    s.run("/f", restore(kept[1].1)).unwrap();
+    assert_eq!(s.file("/f").unwrap().etag_md5, "etag-w2");
+    assert_eq!(old(&s), [("etag-w1".to_string(), file.generation)]);
+    assert_eq!(s.garbage(), ["w1-block"], "once it is not kept any more");
 }
 
 #[test]
@@ -245,9 +306,10 @@ fn the_floor_ends_requests_and_their_records() {
     let records = |s: &Store| expire(&s.kv.now(), "/f").unwrap().ops.len();
     assert_eq!(records(&s), 0);
     // Create, allocate and complete, of the stamps 1 to 3, and the deletion's
-    // generation, which is 1. The deletion has the stamp 4.
+    // generation, which is 1, and that w1 was published. The deletion has the
+    // stamp 4.
     s.kv.raise_floor(3);
-    assert_eq!(records(&s), 4);
+    assert_eq!(records(&s), 5);
     let gone = expire(&s.kv.now(), "/f").unwrap();
     s.kv.apply(gone);
     assert_eq!(records(&s), 0);
@@ -284,6 +346,7 @@ async fn a_sweep_gives_out_garbage_and_spares_uploads_in_parts() {
     let sweep = |garbage_ms, staged_ms| {
         let limits = sweep::Limits {
             staged_ms,
+            keep_ms: garbage_ms,
             garbage_ms,
             keys: 100,
         };
@@ -296,6 +359,8 @@ async fn a_sweep_gives_out_garbage_and_spares_uploads_in_parts() {
     };
     assert_eq!(sweep(u64::MAX, u64::MAX).await, sweep::Swept::default());
     assert_eq!(writers(), ["lost", "mpu:1"]);
+    // The first one lets go of the old version.
+    assert_eq!(sweep(1000, 1000).await, sweep::Swept::default());
     for _ in 0..2 {
         let swept = sweep(1000, 1000).await;
         let blocks: Vec<_> = swept.garbage.iter().map(|g| g.block_id.as_str()).collect();
@@ -432,7 +497,7 @@ async fn files_live_in_the_ranges_of_a_node() {
     run("/k/1", 31, Op::Delete).await.unwrap();
     run("/n/1", 32, Op::Delete).await.unwrap();
     run("/n/2", 33, create("late")).await.unwrap();
-    let delete = |stamp| bucket::delete(&local, "/k/.keep", "/", id(stamp));
+    let delete = |stamp| bucket::delete(&local, "/k/.keep", "/", &[], id(stamp));
     let refused = delete(40).await.unwrap().unwrap_err();
     assert!(refused.contains("/q/1"), "{refused}");
     assert_eq!(delete(40).await.unwrap(), Err(refused), "the same request");
@@ -468,13 +533,23 @@ async fn files_live_in_the_ranges_of_a_node() {
         latches,
         keys,
         move |view: &raftstore::range_disk::DiskView| {
-            bucket::close(view, "/b2/.keep", "/b2/", &id(57))
+            let prefix = "/b2/".to_string();
+            bucket::close(
+                view,
+                "/b2/.keep",
+                &bucket::Closing {
+                    prefix,
+                    with: vec![],
+                },
+                &id(57),
+            )
         },
     );
     assert!(matches!(begun.await, Ok(bucket::Closed::Closing(_))));
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     let limits = sweep::Limits {
         staged_ms: 0,
+        keep_ms: 0,
         garbage_ms: 0,
         keys: 3,
     };
@@ -491,6 +566,29 @@ async fn files_live_in_the_ranges_of_a_node() {
         pieces
     };
     assert!(sweep_all().await > 4, "a few keys at a time");
+    // A listing ends a rename, too, whose file it would show twice.
+    let keys = vec![path_key("/z")];
+    let id_of = id(58);
+    let begun = update(
+        &kv,
+        latches,
+        keys,
+        move |view: &raftstore::range_disk::DiskView| rename::prepare(view, "/z", "/a2", &id_of),
+    );
+    let Ok(rename::Prepared::Locked(moving)) = begun.await else {
+        panic!("not locked");
+    };
+    let place = Step::Place {
+        from: "/z".into(),
+        id: id(58),
+        moving,
+    };
+    local.run(place).await.unwrap();
+    assert_eq!(list("/", "", 9).await, ["/a2"]);
+    rename::rename(&local, "/a2", "/z", &id(59))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(list("/", "", 9).await, ["/z"]);
     for path in ["/c", "/y"] {
         let (view, _) = kv.view(&[path_key(path)]).await.unwrap();

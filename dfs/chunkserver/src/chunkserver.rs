@@ -663,11 +663,21 @@ impl MyChunkServer {
     /// lock it checks that it still does, so it cannot bring back a block a
     /// DELETE removed (DELETE takes the same lock) or create one.
     async fn repair(&self, block_id: &str, data: Vec<u8>, expected: &Hash) -> Result<(), String> {
+        let _block = self.block_lock(block_id).lock().await;
+        self.replace_block(block_id, data, expected).await
+    }
+
+    /// `repair`, by a caller that holds the block's lock.
+    async fn replace_block(
+        &self,
+        block_id: &str,
+        data: Vec<u8>,
+        expected: &Hash,
+    ) -> Result<(), String> {
         let (actual, hashes) = Self::hash_file(&data);
         if &actual != expected {
             return Err(hash_mismatch(expected, &actual));
         }
-        let _block = self.block_lock(block_id).lock().await;
         if !self.holds(block_id) {
             return Err(format!(
                 "block {} is gone (deleted): not repaired",
@@ -1529,12 +1539,24 @@ impl MyChunkServer {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Shard {} still None after reconstruct", shard_index))?;
         let _block = self.block_lock(&block_id).lock().await;
-        if !self.holds(&block_id) {
-            self.name_copy(&block_id, copy_name, false).await?;
+        let held = self.holds(&block_id);
+        self.name_copy(&block_id, copy_name, held).await?;
+        let expected = shard_hashes[shard_index];
+        let good = held && {
+            let (server, id) = (self.clone(), block_id.clone());
+            let read = tokio::task::spawn_blocking(move || server.read_verified(&id)).await?;
+            matches!(read, Ok((_, hash)) if hash == expected)
+        };
+        if !good {
+            let written = if held {
+                // What is here is corrupt, or another shard.
+                self.replace_block(&block_id, shard_data.clone(), &expected)
+                    .await
+            } else {
+                self.create_unfenced(&block_id, shard_data, expected).await
+            };
+            written.map_err(|e| anyhow::anyhow!("Failed to write reconstructed shard: {}", e))?;
         }
-        self.create_unfenced(&block_id, shard_data, shard_hashes[shard_index])
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to write reconstructed shard: {}", e))?;
 
         tracing::info!(
             "EC reconstruct: wrote shard {} of block {} ({} bytes)",
@@ -3781,10 +3803,25 @@ mod tests {
         assert!(err.to_string().contains("does not decode"), "{}", err);
         assert!(!target.holds(id));
         target
-            .reconstruct_ec_shard(id.into(), 0, 2, 1, sources, record(&data), 0)
+            .reconstruct_ec_shard(id.into(), 0, 2, 1, sources.clone(), record(&data), 0)
             .await
             .unwrap();
-        assert_eq!(std::fs::read(dir.path().join(id)).unwrap(), shards[0]);
+        let path = dir.path().join(id);
+        assert_eq!(std::fs::read(&path).unwrap(), shards[0]);
+
+        // In place: a shard that is corrupt is replaced, a good one gets the
+        // name, and an older command does nothing.
+        let again = |name| {
+            let sources = sources.clone();
+            target.reconstruct_ec_shard(id.into(), 0, 2, 1, sources, record(&data), name)
+        };
+        std::fs::write(&path, b"not the shard").unwrap();
+        again(3).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), shards[0]);
+        assert_eq!(copy_name::read(dir.path(), id).unwrap(), 3);
+        again(4).await.unwrap();
+        assert_eq!(copy_name::read(dir.path(), id).unwrap(), 4);
+        assert!(again(2).await.is_err());
     }
 
     /// A Config Server that answers FetchShardMap as the leader, or refuses

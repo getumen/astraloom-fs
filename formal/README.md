@@ -13,6 +13,8 @@ How each check is tied to the code:
 | TLA+ `DiskState` | a conformance test runs the model's steps on `RaftCore`, `RangeDisk` and RocksDB, cuts the write-ahead log for power failures, and reaches exactly as many states as TLC |
 | TLA+ `RoundSync`, `RangeSplit`, `SplitSnapshots`, `SplitQuorum` | a seeded simulation of the driver on real databases, not exhaustive (see their sections) |
 | TLA+ `RenameLock` | `meta::rename::conformance` (`dfs/metaserver/src/meta/rename/conformance.rs`) |
+| TLA+ `RangeMerge` | nothing yet: the code is not written |
+| TLA+ `RaftRemoval`, `DiskId` | the simulation of `MultiRaft`, and `ranges_test.sh`; not exhaustive |
 | TLA+ `CopyNames` | `meta::change::conformance` (`dfs/metaserver/src/meta/change/conformance.rs`), for the metadata's part |
 | TLA+ `BucketClose` | `meta::bucket::conformance` (`dfs/metaserver/src/meta/bucket/conformance.rs`) |
 | TLA+ `RequestRecord` | `meta::conformance` (`dfs/metaserver/src/meta/conformance.rs`) |
@@ -327,7 +329,7 @@ A split is an entry in the range's log; a replica that applies it makes its repl
 
 - `RangeSplit.tla` follows one key that moves to the new range, over the logs of both ranges and snapshots of either. TLC checks `NoLostUpdate`, `OneOwner` (a key belongs to at most one replica on a node), `RightState`, and `AllCreated` (every node gets its replica of the new range) in 4,221 distinct states. Variants that must fail: `-NoVersion` (a write evaluated before the split is applied after it), `-Overlap` (a snapshot makes the new range's replica beside an old one that has its keys), `-NoCreate` (only the split entry makes it).
 - `SplitSnapshots.tla` has two splits in a row and one node that is behind. TLC checks `CatchesUp` in 37 distinct states. `-Old` must fail: a snapshot from before the second split overlaps the range that split made, and is refused for ever.
-- `SplitQuorum.tla` has the majorities. A replica that installs a snapshot from after a split jumps over it and loses its copy of the moved keys. TLC checks `OnAMajority` (once a split is committed, a majority has the new range's replica, or the entry that makes it) in 51,992 distinct states. `-Jump` (a snapshot is installed at once) and `-LastOnly` (it names only the last split) must fail.
+- `SplitQuorum.tla` has the majorities. A replica that installs a snapshot from after a split jumps over it and loses its copy of the moved keys. TLC checks `OnAMajority` (once a split is committed, a majority has the new range's replica, or the entry that makes it) in 51,992 distinct states. `-Jump` (a snapshot is installed at once) and `-LastOnly` (it names only the last split) must fail. `-Removed` has a node that is removed and deletes its replica, in 31,460 states; it can be in the majority of an earlier split, so `-Delete` (it deletes the replica at once) must fail.
 
 **How the last two came about.** `RangeSplit.tla` passed, and so did 40 seeds of the simulation. With 2,000 seeds, ranges were left on one node of three. The model had one split, and took the new range's log for committed without asking on how many nodes it is.
 
@@ -361,7 +363,7 @@ The steps of a write (`ObjectPut.tla`) and the garbage it leaves (`BlockGc.tla`)
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/RenameLock.cfg formal/tla/RenameLock.tla
 ```
 
-In the design of `docs/multi_raft.md` a rename locks its source, is decided by one write at the destination, and then ends at the source. This replaces the two-phase commit of `Rename.tla`, `RenameConcurrent.tla` and `RenameDecision.tla` once the Master uses the key-value store. `RenameLock.tla` models two renames, of one source or (`-Opposite`) in opposite directions, with a put and a delete of their paths. Every step can come again and late, and records go by the floors of `RequestRecord.tla`. TLC checks that no file is lost (`NothingLost`), comes back (`NothingBack`) or shows at both paths (`OnePlace`), that it is placed once, that the client has one answer and it is true, and that a lock does not stay (`Unlocks`, with fairness of the last two steps), in 12,404 and 19,567 distinct states. Each variant must fail:
+In the design of `docs/multi_raft.md` a rename locks its source, is decided by one write at the destination, and then ends at the source. This replaces the two-phase commit of `Rename.tla`, `RenameConcurrent.tla` and `RenameDecision.tla` once the Master uses the key-value store. `RenameLock.tla` models two renames, of one source or (`-Opposite`) in opposite directions, with a put and a delete of their paths. Every step can come again and late, and records go by the floors of `RequestRecord.tla`. TLC checks that no file is lost (`NothingLost`), comes back (`NothingBack`) or shows at both paths (`OnePlace`), that it is placed once, that the client has one answer and it is true, and that a lock does not stay (`Unlocks`, with fairness of the last two steps), in 10,436 and 19,567 distinct states. Each variant must fail:
 
 - `RenameLock-NoLock.cfg`: other changes ignore the lock. `NothingBack` fails.
 - `RenameLock-DropDecision.cfg`: a decision goes although the source is locked. `OnePlace` fails.
@@ -397,6 +399,29 @@ java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1
 - `CopyNames-AnyVersion.cfg`: a report is recorded in any version.
 
 Not modelled: copies that vanish or go bad, and EC shards. `meta::change::conformance` runs `Change::Copied` (`dfs/metaserver/src/meta/change.rs`), which records copies and says which one to delete, through every reachable state and must reach the same number. The rules of the ChunkServer (never a lower name, delete only by name) are written in that test; the ChunkServer's own (`copy_name.rs`) are tested for every name by `a_copy_keeps_the_highest_name_and_is_deleted_by_it`. **The Master does not use names yet**: its commands have none, so every copy has the name 0 and a DELETE is for any copy, as before.
+
+## TLC: deleting a replica, and an empty disk
+
+```sh
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers auto -config formal/tla/RaftRemoval.cfg formal/tla/RaftRemoval.tla
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/DiskId.cfg formal/tla/DiskId.tla
+```
+
+A voter that has lost its log and its vote can undo what is committed. `RaftRemoval.tla` adds to `Raft.tla` that a replica is deleted when the committed configuration in its log does not have it. It starts with three servers of which one was just removed, and allows one more change: that server is added again, or another one is removed too. A node that does not know that it was removed is told so by any other. The invariants of Raft must hold, and what is committed must be on a majority of the members (`OnAMajority`), in 17,292,551 distinct states. The code waits for silence before it deletes; the model does not. The starting state is written by hand, so `RaftRemoval-Start.cfg` has to reach it from Raft's own start. It could not be reached twice: in the first version, and when leaders stopped telling a removed node by its log. Variants:
+
+- `RaftRemoval-AsFirst.cfg`: a deleted replica comes back, empty, with the members that the range had at first. Two leaders in one term.
+- `RaftRemoval-Votes.cfg`: a node without a replica votes. Two leaders in one term.
+- `RaftRemoval-Earlier.cfg`: a node believes that it was removed although its log has made it a member again since. A committed entry is left on a minority.
+
+Without `OnAMajority`, TLC found nothing wrong with the last one in all its 31,102,489 states (from the former start): a node without a replica does not vote, so no leader lacks the entry, but one more lost disk could lose it.
+
+That the configuration must be committed (`Committed`) is a rule of the code for which there is no counterexample yet. With `Committed = FALSE`, the first 10,123,903 states had none; that run was not finished, and began with a removed node that knew.
+
+The code (`is_removed`, `open` and `meet_unknown` in `multi.rs`) is tested by the simulation of `MultiRaft`, which changes members all the while; there is no exhaustive conformance test.
+
+`RangeMerge.tla` models merging a range into its left neighbour, before any code for it: the right range is frozen, every member has to have the freeze, and then an entry of the left log takes it in. TLC checks `NothingLost` (each node takes in every write that was answered) and `OneOwner` (what is merged takes no writes of its own) for three nodes, two writes and two attempts, in 22,822 distinct states. A majority that has the freeze is not enough (`-Majority`), giving up has to be in the left log before the thaw (`-ThawFirst`), and the left range has to remember which attempt it gave up (`-Forgets`); raising its version, the first design, lets a merge that is proposed after that through. Changes of members are not modelled: the design keeps them out.
+
+`DiskId.tla` models a node whose disk is empty, which cannot tell whether it is new or has lost another disk. All first members have to write down the number of its disk before it takes part. TLC checks `Remembers` (no node takes part under an id whose votes it has forgotten) for three nodes that lose two disks, in 29,174 distinct states. The answers of a majority are not enough (`DiskId-Majority.cfg`), and the numbers must be durable (`DiskId-Forgets.cfg`). `DiskId-Begins.cfg` shows that a new cluster can begin. **The model found two holes in the code as it was first written:** a node with a new disk took part if it was the first one up after a power failure, or if it had lost its disk before it was in the list of nodes. The code is `meet_all` in `meta/server.rs` and `MultiRaft::meet`; that the numbers survive a power failure is tested, the rest only by `ranges_test.sh`.
 
 ## TLC: converting cold blocks to erasure coding
 

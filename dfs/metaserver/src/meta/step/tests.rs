@@ -1,4 +1,5 @@
-//! Steps on three nodes with real Raft groups and real clocks, in one process:
+//! Steps on three nodes with real Raft groups and real clocks, in one process,
+//! which hand steps to each other over HTTP:
 //! files are renamed to and fro between two ranges while nodes are cut off in
 //! turn. The rules are checked by the models; this checks that steps get to
 //! the right node, and may be repeated.
@@ -16,7 +17,6 @@ type Net = Arc<Network>;
 #[derive(Default)]
 struct Network {
     nodes: Mutex<HashMap<NodeId, MultiNode>>,
-    locals: Mutex<HashMap<NodeId, Local<MultiNode>>>,
     cut: Mutex<HashSet<NodeId>>,
     forwarded: Mutex<usize>,
 }
@@ -44,6 +44,7 @@ impl Transport for Wire {
 struct Calls {
     net: Net,
     me: NodeId,
+    http: http::HttpPeers,
 }
 
 impl Peers for Calls {
@@ -52,26 +53,40 @@ impl Peers for Calls {
         if !self.net.connects(self.me, to) {
             return Err(lost());
         }
-        // As it would go over the network.
-        let step = postcard::to_stdvec(step).unwrap();
-        let local = self.net.locals.lock().unwrap()[&to].clone();
-        let done = local.run(postcard::from_bytes(&step).unwrap()).await?;
-        let done = postcard::to_stdvec(&done).unwrap();
+        let done = self.http.send(to, step).await?;
         *self.net.forwarded.lock().unwrap() += 1;
         // The step may be done, and the answer not arrive.
         if !self.net.connects(self.me, to) {
             return Err(lost());
         }
-        Ok(postcard::from_bytes(&done).unwrap())
+        Ok(done)
     }
 }
 
 type Node = Router<MultiNode, Calls>;
 
-fn cluster(dir: &std::path::Path) -> (Net, Vec<Arc<Node>>) {
+/// Serves the steps of a node over HTTP, from now on until the test ends.
+async fn listen(local: Local<MultiNode>, listener: tokio::net::TcpListener) {
+    use axum::{body::Bytes, extract::State, routing::post, Router as Routes};
+    let serve = |State(local): State<Local<MultiNode>>, body: Bytes| async move {
+        http::serve(&local, &body).await.unwrap()
+    };
+    let app = Routes::new().route("/raft/step", post(serve));
+    let app = app.with_state(local);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+}
+
+async fn cluster(dir: &std::path::Path) -> (Net, Vec<Arc<Node>>) {
     let net = Net::default();
     let mut routers = Vec::new();
+    let mut listeners = Vec::new();
+    let mut urls = HashMap::new();
     for me in 1..=3 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        urls.insert(me, format!("http://{}", listener.local_addr().unwrap()));
+        listeners.push(listener);
+    }
+    for (me, listener) in (1..=3).zip(listeners) {
         let db = Arc::new(rocksdb::DB::open_default(dir.join(me.to_string())).unwrap());
         let mut raft = MultiRaft::new(me, db, me as u64);
         let all = Bounds {
@@ -82,14 +97,15 @@ fn cluster(dir: &std::path::Path) -> (Net, Vec<Arc<Node>>) {
         let node = MultiNode::start(raft, Wire(net.clone())).unwrap();
         let local = Local::new(Arc::new(node.clone()));
         net.nodes.lock().unwrap().insert(me, node);
-        net.locals.lock().unwrap().insert(me, local.clone());
+        listen(local.clone(), listener).await;
         routers.push(Arc::new(Router {
             local,
             me,
-            others: (1..=3).filter(|n| *n != me).collect(),
+            others: std::sync::RwLock::new((1..=3).filter(|n| *n != me).collect()),
             peers: Calls {
                 net: net.clone(),
                 me,
+                http: http::HttpPeers::new(reqwest::Client::new(), urls.clone()),
             },
             patience: Duration::from_secs(2),
         }));
@@ -165,7 +181,7 @@ async fn create(nodes: &[Arc<Node>], path: &str) {
 async fn files_are_renamed_between_ranges_from_any_node_while_nodes_fail() {
     const FILES: usize = 4;
     let dir = tempfile::tempdir().unwrap();
-    let (net, nodes) = cluster(dir.path());
+    let (net, nodes) = cluster(dir.path()).await;
     for i in 0..FILES {
         create(&nodes, &format!("/a/{i}")).await;
     }

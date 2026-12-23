@@ -114,7 +114,8 @@ pub fn grpc_allowed_roles(path: &str) -> &'static [Role] {
             "dfs.MasterService",
             "GetFileInfo" | "CreateFile" | "AllocateBlock" | "CompleteFile" | "ListFiles"
             | "ListPage" | "ListStagedWrites" | "DeleteFile" | "UpdateAttributes" | "AbortWrite"
-            | "ComposeFile" | "Rename" | "GetSafeModeStatus" | "GetClusterInfo",
+            | "ComposeFile" | "Rename" | "GetSafeModeStatus" | "GetClusterInfo" | "ListVersions"
+            | "RestoreVersion",
         ) => USERS,
         ("dfs.MasterService", "GetBlockLocations") => &[Client, Admin, ChunkServer],
         // A reader that found a copy failing verification.
@@ -122,7 +123,7 @@ pub fn grpc_allowed_roles(path: &str) -> &'static [Role] {
         (
             "dfs.MasterService",
             "SetSafeMode" | "MoveBlock" | "AddRaftServer" | "RemoveRaftServer" | "SplitRange"
-            | "InitiateShuffle",
+            | "InitiateShuffle" | "ListNodes" | "DrainNode",
         ) => &[Admin],
         // Cross-shard transactions and range moves, between Masters.
         (

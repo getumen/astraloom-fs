@@ -591,6 +591,10 @@ pub struct MasterState {
     /// persisted). See `schedule_copy` and `schedule_delete`.
     #[serde(skip)]
     pub copy_tracker: Box<CopyTracker>,
+    /// Copies get names. For the Master on the key-value store (meta/keeper.rs),
+    /// which keeps `files` only while it looks at them.
+    #[serde(skip)]
+    pub named_copies: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -604,6 +608,9 @@ pub struct CopyTracker {
     /// ENCODE_EC commands this leader scheduled and has not recorded yet, by
     /// command id.
     pub encodes: HashMap<String, PendingEncode>,
+    /// With `named_copies`: blocks that need another copy after the one that is
+    /// under way.
+    pub waiting: HashSet<String>,
     /// When this leader first saw each garbage block (see collect_garbage).
     pub garbage_seen: HashMap<String, u64>,
     /// When this leader first saw each staged write (see stale_writes).
@@ -641,6 +648,10 @@ pub struct PendingCopy {
     /// The server whose copy it replaces, or "".
     pub replaces: String,
     pub scheduled_at_ms: u64,
+    /// With `named_copies`: the file, and the version of the block's locations
+    /// that the copy is made for (formal/tla/CopyNames.tla).
+    pub path: String,
+    pub version: u64,
 }
 
 /// How long a scheduled copy waits for its report before it is forgotten;
@@ -1589,15 +1600,40 @@ impl MasterState {
 
     pub fn schedule_copy(&mut self, recipient: &str, mut cmd: ChunkServerCommand) {
         cmd.command_id = Uuid::new_v4().to_string();
-        self.copy_tracker.copies.insert(
-            cmd.command_id.clone(),
-            PendingCopy {
-                block_id: cmd.block_id.clone(),
-                target: cmd.target_chunk_server_address.clone(),
-                replaces: cmd.replaces_location.clone(),
-                scheduled_at_ms: now_ms(),
-            },
-        );
+        let mut copy = PendingCopy {
+            block_id: cmd.block_id.clone(),
+            target: cmd.target_chunk_server_address.clone(),
+            replaces: cmd.replaces_location.clone(),
+            scheduled_at_ms: now_ms(),
+            path: String::new(),
+            version: 0,
+        };
+        if self.named_copies {
+            // Only one copy counts for a version of the locations; the others
+            // are for the next one.
+            let mut pending = self.copy_tracker.copies.values();
+            if pending.any(|c| c.block_id == cmd.block_id) {
+                self.copy_tracker.waiting.insert(cmd.block_id);
+                return;
+            }
+            let blocks = self
+                .files
+                .values()
+                .flat_map(|f| f.blocks.iter().map(move |b| (f, b)));
+            let Some((file, block)) = blocks.into_iter().find(|(_, b)| b.block_id == cmd.block_id)
+            else {
+                return;
+            };
+            copy.path = file.path.clone();
+            copy.version = block.locations_version;
+            if block.locations.contains(&copy.target) {
+                copy.replaces = copy.target.clone(); // in its place
+            }
+            cmd.copy_name = Some(copy.version + 1);
+        }
+        self.copy_tracker
+            .copies
+            .insert(cmd.command_id.clone(), copy);
         self.pending_commands
             .entry(recipient.to_string())
             .or_default()
@@ -1615,6 +1651,144 @@ impl MasterState {
             }
             _ => false,
         }
+    }
+
+    /// Takes in what a ChunkServer says of itself and of its copies.
+    pub fn observe_heartbeat(&mut self, req: &mut HeartbeatRequest, now: u64) {
+        // Check if this is a new ChunkServer registration
+        let is_new_chunkserver = !self.chunk_servers.contains_key(&req.chunk_server_address);
+
+        // Use rack_id from heartbeat if provided, otherwise preserve existing
+        let rack_id = if !req.rack_id.is_empty() {
+            std::mem::take(&mut req.rack_id)
+        } else {
+            self.chunk_servers
+                .get(&req.chunk_server_address)
+                .map(|s| s.rack_id.clone())
+                .unwrap_or_default()
+        };
+
+        self.chunk_servers.insert(
+            req.chunk_server_address.clone(),
+            ChunkServerStatus {
+                last_heartbeat: now,
+                used_space: req.used_space,
+                available_space: req.available_space,
+                chunk_count: req.chunk_count,
+                rack_id,
+            },
+        );
+
+        // If in safe mode and this is a new ChunkServer, update block count
+        if self.is_in_safe_mode() && is_new_chunkserver {
+            self.update_reported_blocks(req.chunk_count as usize);
+        }
+
+        // Always check if we should exit safe mode (covers timeout and 0-block case)
+        if self.is_in_safe_mode() && self.should_exit_safe_mode() {
+            self.exit_safe_mode();
+        }
+
+        // Process bad block reports from the ChunkServer's scrubber
+        if !req.bad_blocks.is_empty() {
+            tracing::warn!(
+                "Heartbeat: {} bad block(s) reported by {}",
+                req.bad_blocks.len(),
+                req.chunk_server_address
+            );
+            // The liveness checker heals, outside the heartbeat.
+            self.mark_bad(&req.chunk_server_address, &req.bad_blocks);
+        }
+        self.mark_good(&req.chunk_server_address, &req.verified_blocks);
+        self.observe_incarnation(&req.chunk_server_address, &req.incarnation);
+        if !req.absent_blocks.is_empty() {
+            tracing::warn!(
+                "Heartbeat: {} does not hold {} block(s) listed on it",
+                req.chunk_server_address,
+                req.absent_blocks.len()
+            );
+            self.mark_bad(&req.chunk_server_address, &req.absent_blocks);
+        }
+    }
+
+    /// Forgets the ChunkServers that have not sent a heartbeat for 15 seconds.
+    /// Whether there were any.
+    pub fn drop_dead_servers(&mut self, now: u64) -> bool {
+        let dead_servers: Vec<String> = self
+            .chunk_servers
+            .iter()
+            .filter(|(_, status)| now.saturating_sub(status.last_heartbeat) > 15000)
+            .map(|(addr, _)| addr.clone())
+            .collect();
+        for addr in &dead_servers {
+            tracing::warn!("ChunkServer {} is dead (no heartbeat), removing...", addr);
+            self.chunk_servers.remove(addr);
+            self.pending_commands.remove(addr);
+        }
+        !dead_servers.is_empty()
+    }
+
+    /// Schedules moving one block of `files` from the fullest server to the
+    /// emptiest, if they are far apart. Whether it did.
+    pub fn balance_a_block(&mut self) -> bool {
+        let servers: Vec<(String, u64)> = self
+            .chunk_servers
+            .iter()
+            .map(|(addr, status)| (addr.clone(), status.available_space))
+            .collect();
+
+        if servers.len() < 2 {
+            return false;
+        }
+
+        let mut sorted_servers = servers;
+        sorted_servers.sort_by_key(|a| a.1); // Ascending available space (Least available first)
+
+        let (most_full_addr, min_avail) = sorted_servers.first().unwrap();
+        let (least_full_addr, max_avail) = sorted_servers.last().unwrap();
+
+        // If difference is greater than 100MB (arbitrary threshold for demo)
+        // In real world, use percentage or standard deviation
+        if max_avail > min_avail && (max_avail - min_avail) > 100 * 1024 * 1024 {
+            // Find a block on the most full server to move
+            let mut block_to_move = None;
+            'outer: for file in self.files.values() {
+                for block in &file.blocks {
+                    // EC shards are positional; they are not moved here.
+                    if block.ec_data_shards == 0
+                        && block.locations.contains(most_full_addr)
+                        && !block.locations.contains(least_full_addr)
+                        && self.may_move(block, most_full_addr, least_full_addr)
+                    {
+                        block_to_move = Some((block.block_id.clone(), block.blake3.clone()));
+                        break 'outer;
+                    }
+                }
+            }
+
+            if let Some((block_id, blake3)) = block_to_move {
+                // A move: the new copy replaces the source (see the shuffler).
+                let command = ChunkServerCommand {
+                    r#type: 1, // REPLICATE
+                    block_id: block_id.clone(),
+                    target_chunk_server_address: least_full_addr.clone(),
+                    replaces_location: most_full_addr.clone(),
+                    blake3,
+                    ..Default::default()
+                };
+
+                self.schedule_copy(most_full_addr, command);
+
+                tracing::info!(
+                    "Balancer: Scheduled replication of block {} from {} to {}",
+                    block_id,
+                    most_full_addr,
+                    least_full_addr
+                );
+                return true;
+            }
+        }
+        false
     }
 
     /// Forgets copies scheduled more than `ttl_ms` ago.
@@ -1897,6 +2071,11 @@ impl MasterState {
     /// Tells `server` to delete its copy of `block_id`, unless a DELETE of it
     /// is still unconfirmed.
     pub fn schedule_delete(&mut self, server: &str, block_id: &str) {
+        self.delete_copy(server, block_id, None);
+    }
+
+    /// With a name, only the copy that has it.
+    pub fn delete_copy(&mut self, server: &str, block_id: &str, name: Option<u64>) {
         if self
             .copy_tracker
             .deletes
@@ -1910,6 +2089,7 @@ impl MasterState {
                 .push(ChunkServerCommand {
                     r#type: 2, // DELETE
                     block_id: block_id.to_string(),
+                    copy_name: name,
                     ..Default::default()
                 });
         }
@@ -2453,7 +2633,10 @@ impl MasterState {
 /// 3. Stop when `n` servers are selected or candidates exhausted.
 ///
 /// Empty rack_id strings are each treated as a unique rack (address-keyed).
-fn select_servers_rack_aware(servers: &[(String, ChunkServerStatus)], n: usize) -> Vec<String> {
+pub(crate) fn select_servers_rack_aware(
+    servers: &[(String, ChunkServerStatus)],
+    n: usize,
+) -> Vec<String> {
     if n == 0 || servers.is_empty() {
         return vec![];
     }
@@ -2575,14 +2758,30 @@ pub(crate) fn heal_under_replicated_blocks(state: &mut MasterState) {
                         break;
                     }
 
-                    // Find a target CS not already holding a shard of this block
-                    let target = match live_servers.iter().find(|s| {
-                        !block.locations.contains(*s)
-                            && !state.copy_target_blocked(&block.block_id, s)
-                            && !copies.iter().any(|(_, c)| {
-                                c.block_id == block.block_id && c.target_chunk_server_address == **s
+                    // A server without a shard of this block, in a rack with few
+                    // of them. With none left, the one whose shard is corrupt or
+                    // gone gets it again.
+                    let taken = |s: &String| {
+                        state.copy_target_blocked(&block.block_id, s)
+                            || copies.iter().any(|(_, c)| {
+                                c.block_id == block.block_id && c.target_chunk_server_address == *s
                             })
-                    }) {
+                    };
+                    let free: Vec<&String> = live_servers
+                        .iter()
+                        .filter(|s| !block.locations.contains(s) && !taken(s))
+                        .collect();
+                    let mut held: Vec<String> = block
+                        .locations
+                        .iter()
+                        .filter(|l| usable(l))
+                        .cloned()
+                        .collect();
+                    let coming = copies.iter().filter(|(_, c)| c.block_id == block.block_id);
+                    held.extend(coming.map(|(_, c)| c.target_chunk_server_address.clone()));
+                    let in_place = state.chunk_servers.contains_key(loc) && !taken(loc);
+                    let target = state.best_target(&free, &held).or(in_place.then_some(loc));
+                    let target = match target {
                         Some(t) => t.clone(),
                         None => {
                             tracing::warn!(
@@ -2921,19 +3120,7 @@ async fn run_liveness_checker(state: Arc<Mutex<AppState>>) {
 
         let mut state_lock = state.lock().expect("Mutex poisoned");
         if let AppState::Master(ref mut state) = *state_lock {
-            // Remove chunk servers that haven't sent heartbeat in 15 seconds
-            let dead_servers: Vec<String> = state
-                .chunk_servers
-                .iter()
-                .filter(|(_, status)| now - status.last_heartbeat > 15000)
-                .map(|(addr, _)| addr.clone())
-                .collect();
-
-            for addr in &dead_servers {
-                tracing::warn!("ChunkServer {} is dead (no heartbeat), removing...", addr);
-                state.chunk_servers.remove(addr);
-                state.pending_commands.remove(addr);
-            }
+            let lost_servers = state.drop_dead_servers(now);
 
             // Only the leader schedules work for the ChunkServers.
             if state.leader_term == 0 {
@@ -2950,7 +3137,7 @@ async fn run_liveness_checker(state: Arc<Mutex<AppState>>) {
             state.audit_copies();
             state.count_down_heal();
             // Heal after a dead server is removed or a bad copy is reported.
-            if !dead_servers.is_empty() || std::mem::take(&mut state.heal_wanted) {
+            if lost_servers || std::mem::take(&mut state.heal_wanted) {
                 heal_under_replicated_blocks(state);
             }
         }
@@ -2983,68 +3170,7 @@ async fn run_block_balancer(state: Arc<Mutex<AppState>>) {
             if state.leader_term == 0 {
                 continue;
             }
-            let servers: Vec<(String, u64)> = state
-                .chunk_servers
-                .iter()
-                .map(|(addr, status)| (addr.clone(), status.available_space))
-                .collect();
-
-            if servers.len() < 2 {
-                continue;
-            }
-
-            let mut sorted_servers = servers;
-            sorted_servers.sort_by_key(|a| a.1); // Ascending available space (Least available first)
-
-            let (most_full_addr, min_avail) = sorted_servers.first().unwrap();
-            let (least_full_addr, max_avail) = sorted_servers.last().unwrap();
-
-            // If difference is greater than 100MB (arbitrary threshold for demo)
-            // In real world, use percentage or standard deviation
-            if max_avail > min_avail && (max_avail - min_avail) > 100 * 1024 * 1024 {
-                tracing::info!(
-                    "Balancer: Detected imbalance. Moving block from {} to {}",
-                    most_full_addr,
-                    least_full_addr
-                );
-
-                // Find a block on the most full server to move
-                let mut block_to_move = None;
-                'outer: for file in state.files.values() {
-                    for block in &file.blocks {
-                        // EC shards are positional; they are not moved here.
-                        if block.ec_data_shards == 0
-                            && block.locations.contains(most_full_addr)
-                            && !block.locations.contains(least_full_addr)
-                            && state.may_move(block, most_full_addr, least_full_addr)
-                        {
-                            block_to_move = Some((block.block_id.clone(), block.blake3.clone()));
-                            break 'outer;
-                        }
-                    }
-                }
-
-                if let Some((block_id, blake3)) = block_to_move {
-                    // A move: the new copy replaces the source (see the shuffler).
-                    let command = ChunkServerCommand {
-                        r#type: 1, // REPLICATE
-                        block_id: block_id.clone(),
-                        target_chunk_server_address: least_full_addr.clone(),
-                        replaces_location: most_full_addr.clone(),
-                        blake3,
-                        ..Default::default()
-                    };
-
-                    state.schedule_copy(most_full_addr, command);
-
-                    tracing::info!(
-                        "Balancer: Scheduled replication of block {} from {} to {}",
-                        block_id,
-                        most_full_addr,
-                        least_full_addr
-                    );
-                }
-            }
+            state.balance_a_block();
         }
     }
 }
@@ -4309,62 +4435,7 @@ impl MyMaster {
                 .as_millis() as u64;
 
             if let AppState::Master(ref mut state) = *state_lock {
-                // Check if this is a new ChunkServer registration
-                let is_new_chunkserver =
-                    !state.chunk_servers.contains_key(&req.chunk_server_address);
-
-                // Use rack_id from heartbeat if provided, otherwise preserve existing
-                let rack_id = if !req.rack_id.is_empty() {
-                    std::mem::take(&mut req.rack_id)
-                } else {
-                    state
-                        .chunk_servers
-                        .get(&req.chunk_server_address)
-                        .map(|s| s.rack_id.clone())
-                        .unwrap_or_default()
-                };
-
-                state.chunk_servers.insert(
-                    req.chunk_server_address.clone(),
-                    ChunkServerStatus {
-                        last_heartbeat: now,
-                        used_space: req.used_space,
-                        available_space: req.available_space,
-                        chunk_count: req.chunk_count,
-                        rack_id,
-                    },
-                );
-
-                // If in safe mode and this is a new ChunkServer, update block count
-                if state.is_in_safe_mode() && is_new_chunkserver {
-                    state.update_reported_blocks(req.chunk_count as usize);
-                }
-
-                // Always check if we should exit safe mode (covers timeout and 0-block case)
-                if state.is_in_safe_mode() && state.should_exit_safe_mode() {
-                    state.exit_safe_mode();
-                }
-
-                // Process bad block reports from the ChunkServer's scrubber
-                if !req.bad_blocks.is_empty() {
-                    tracing::warn!(
-                        "Heartbeat: {} bad block(s) reported by {}",
-                        req.bad_blocks.len(),
-                        req.chunk_server_address
-                    );
-                    // The liveness checker heals, outside the heartbeat.
-                    state.mark_bad(&req.chunk_server_address, &req.bad_blocks);
-                }
-                state.mark_good(&req.chunk_server_address, &req.verified_blocks);
-                state.observe_incarnation(&req.chunk_server_address, &req.incarnation);
-                if !req.absent_blocks.is_empty() {
-                    tracing::warn!(
-                        "Heartbeat: {} does not hold {} block(s) listed on it",
-                        req.chunk_server_address,
-                        req.absent_blocks.len()
-                    );
-                    state.mark_bad(&req.chunk_server_address, &req.absent_blocks);
-                }
+                state.observe_heartbeat(&mut req, now);
 
                 // Retrieve pending commands
                 let commands = state
@@ -5541,6 +5612,34 @@ impl MasterService for MyMaster {
         }
         .instrument(span)
         .await
+    }
+
+    async fn list_versions(
+        &self,
+        _: Request<crate::dfs::ListVersionsRequest>,
+    ) -> Result<Response<crate::dfs::ListVersionsResponse>, Status> {
+        Err(Status::unimplemented("only with --ranges"))
+    }
+
+    async fn restore_version(
+        &self,
+        _: Request<crate::dfs::RestoreVersionRequest>,
+    ) -> Result<Response<crate::dfs::RestoreVersionResponse>, Status> {
+        Err(Status::unimplemented("only with --ranges"))
+    }
+
+    async fn list_nodes(
+        &self,
+        _: Request<crate::dfs::ListNodesRequest>,
+    ) -> Result<Response<crate::dfs::ListNodesResponse>, Status> {
+        Err(Status::unimplemented("only with --ranges"))
+    }
+
+    async fn drain_node(
+        &self,
+        _: Request<crate::dfs::DrainNodeRequest>,
+    ) -> Result<Response<crate::dfs::DrainNodeResponse>, Status> {
+        Err(Status::unimplemented("only with --ranges"))
     }
 
     async fn move_block(

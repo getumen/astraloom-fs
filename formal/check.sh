@@ -300,7 +300,9 @@ for mode in SendEarly LeaveOut; do
     fi
 done
 
-for model in RangeSplit SplitSnapshots SplitQuorum RequestRecord RenameLock RenameLock-Opposite BucketClose CopyNames; do
+java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers auto -metadir "$tmp/RaftRemoval" \
+    -config "$root/formal/tla/RaftRemoval.cfg" "$root/formal/tla/RaftRemoval.tla"
+for model in RangeSplit SplitSnapshots SplitQuorum SplitQuorum-Removed RequestRecord RenameLock RenameLock-Opposite BucketClose CopyNames DiskId RangeMerge; do
     java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/$model" \
         -config "$root/formal/tla/$model.cfg" "$root/formal/tla/${model%%-*}.tla"
 done
@@ -315,7 +317,12 @@ for variant in "RangeSplit-NoVersion:12:Invariant RightState is violated" "Range
     "BucketClose-NoIds:12:Invariant NoOrphans is violated" \
     "CopyNames-AnyCopy:12:Invariant Held is violated" "CopyNames-LastName:12:Invariant Held is violated" \
     "CopyNames-AnyVersion:12:Invariant Held is violated" \
-    "SplitQuorum-Jump:12:Invariant OnAMajority is violated" "SplitQuorum-LastOnly:12:Invariant OnAMajority is violated"; do
+    "DiskId-Majority:12:Invariant Remembers is violated" "DiskId-Forgets:12:Invariant Remembers is violated" "DiskId-Begins:12:Invariant NeverBegins is violated" \
+    "RangeMerge-Majority:12:Invariant NothingLost is violated" "RangeMerge-ThawFirst:12:Invariant OneOwner is violated" \
+    "RangeMerge-Forgets:12:Invariant OneOwner is violated" "RangeMerge-Happens:12:Invariant NeverMerges is violated" \
+    "RaftRemoval-Start:12:Invariant NotBegun is violated" "RaftRemoval-AsFirst:12:Invariant ElectionSafety is violated" "RaftRemoval-Votes:12:Invariant ElectionSafety is violated" \
+    "RaftRemoval-Earlier:12:Invariant OnAMajority is violated" \
+    "SplitQuorum-Delete:12:Invariant OnAMajority is violated" "SplitQuorum-Jump:12:Invariant OnAMajority is violated" "SplitQuorum-LastOnly:12:Invariant OnAMajority is violated"; do
     IFS=: read -r mode code message <<< "$variant"
     set +e
     java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/$mode" \

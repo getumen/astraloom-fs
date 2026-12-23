@@ -315,6 +315,13 @@ pub enum RpcMessage<C> {
     InstallSnapshotResponse(InstallSnapshotReply),
     TimeoutNow(TimeoutNowArgs),
     TimeoutNowResponse(TimeoutNowReply),
+    /// Of `MultiRaft` only: the receiver is not a member of the configuration as
+    /// of the entry `at` (index and term), which is committed and after `splits`
+    /// of the range (docs/multi_raft.md).
+    Removed {
+        at: (usize, u64),
+        splits: Vec<(usize, u64)>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -886,6 +893,12 @@ impl<C: Entry> RaftCore<C> {
             .rev()
             .find(|&i| matches!(self.log[i].command, Command::Membership(_)))
             .map_or(self.last_included_index, |i| i + self.last_included_index)
+    }
+
+    /// The term of the entry at `index` (last_included_index <= index <=
+    /// last_log_index).
+    pub fn term_at(&self, index: usize) -> u64 {
+        self.log[index - self.last_included_index].term
     }
 
     /// The configuration as of `index` (last_included_index <= index <=
@@ -3482,6 +3495,7 @@ impl<M: StateMachine> RaftNode<M> {
                 );
                 Ok(RpcMessage::TimeoutNowResponse(reply))
             }
+            RpcMessage::Removed { .. } => anyhow::bail!("a message for MultiRaft"),
         }
     }
 

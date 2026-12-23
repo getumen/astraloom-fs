@@ -71,7 +71,7 @@ pub trait View: Send {
 }
 
 /// Why a store did not do what was asked.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KvError {
     /// This replica cannot serve the keys now, and has done nothing. Holds
     /// where to ask instead, if known.

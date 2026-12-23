@@ -15,7 +15,7 @@ echo -e "${GREEN}Starting Chaos Monkey Test for Sharded Cluster...${NC}"
 
 cleanup() {
     echo "Cleaning up..."
-    docker compose -f docker-compose.yml down -v || true
+    docker compose -f docker-compose.shards.yml down -v || true
     rm -f test_sharded.bin downloaded_normal.bin downloaded_degraded.bin downloaded_recovery.bin
     echo "Cleanup complete!"
 }
@@ -28,7 +28,7 @@ cleanup
 
 # Start cluster
 echo "Starting cluster..."
-docker compose -f docker-compose.yml up -d --no-build
+docker compose -f docker-compose.shards.yml up -d --no-build
 echo "Waiting for cluster to stabilize (30s)..."
 sleep 30
 
@@ -51,7 +51,7 @@ docker exec $MASTER_CONTAINER /app/dfs_cli --master localhost:50051 put /tmp/tes
 
 if [ $? -ne 0 ]; then
     echo -e "${RED}Upload failed!${NC}"
-    docker compose -f docker-compose.yml down -v
+    docker compose -f docker-compose.shards.yml down -v
     rm -f test_sharded.bin
     exit 1
 fi
@@ -64,7 +64,7 @@ docker exec $MASTER_CONTAINER /app/dfs_cli --master localhost:50051 get /test_sh
 
 if [ $? -ne 0 ]; then
     echo -e "${RED}Download failed!${NC}"
-    docker compose -f docker-compose.yml down -v
+    docker compose -f docker-compose.shards.yml down -v
     rm -f test_sharded.bin
     exit 1
 fi
@@ -77,7 +77,7 @@ if [ "$MD5_ORIG" == "$MD5_NORMAL" ]; then
     echo -e "${GREEN}Data integrity verified (normal state)!${NC}"
 else
     echo -e "${RED}Data corruption detected (normal state)!${NC}"
-    docker compose -f docker-compose.yml down -v
+    docker compose -f docker-compose.shards.yml down -v
     rm -f test_sharded.bin downloaded_normal.bin
     exit 1
 fi
@@ -87,7 +87,7 @@ fi
 # For simplicity, let's kill the ChunkServer on Shard 1
 TARGET_CS="chunkserver1-shard1"
 echo -e "${RED}Killing $TARGET_CS...${NC}"
-docker compose -f docker-compose.yml stop $TARGET_CS
+docker compose -f docker-compose.shards.yml stop $TARGET_CS
 
 echo "Waiting for failure detection (10s)..."
 sleep 10
@@ -110,7 +110,7 @@ else
         echo -e "${GREEN}Data integrity verified in degraded state!${NC}"
     else
         echo -e "${RED}Data corruption detected in degraded state!${NC}"
-        docker compose -f docker-compose.yml down -v
+        docker compose -f docker-compose.shards.yml down -v
         rm -f test_sharded.bin downloaded_normal.bin downloaded_degraded.bin
         exit 1
     fi
@@ -118,7 +118,7 @@ fi
 
 # Recover ChunkServer
 echo -e "${GREEN}Recovering $TARGET_CS...${NC}"
-docker compose -f docker-compose.yml start $TARGET_CS
+docker compose -f docker-compose.shards.yml start $TARGET_CS
 echo "Waiting for recovery (10s)..."
 sleep 10
 

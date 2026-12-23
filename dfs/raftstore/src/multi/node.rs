@@ -13,7 +13,7 @@ use crate::range_store::RangeId;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
@@ -45,6 +45,8 @@ enum Request {
         reply: oneshot::Sender<Result<(), KvError>>,
     },
     Status(oneshot::Sender<Vec<RangeStatus>>),
+    /// Raise what `MultiRaft` does without an answer.
+    Tell(Input),
     Stop,
 }
 
@@ -54,6 +56,9 @@ pub struct RangeStatus {
     pub descriptor: Descriptor,
     pub leads: bool,
     pub applied: usize,
+    pub members: Vec<NodeId>,
+    /// No change of the members is under way.
+    pub settled: bool,
 }
 
 /// A handle to a running node. The node stops when all are dropped.
@@ -152,6 +157,19 @@ impl MultiNode {
         .await?
     }
 
+    /// Has the range get these members, one step at a time, if this node leads
+    /// it: to be repeated until `status` shows them.
+    pub fn want_members(&self, range: RangeId, members: Vec<NodeId>) {
+        let input = Input::Members { range, members };
+        let _ = self.requests.try_send(Request::Tell(input));
+    }
+
+    /// Lets `to` lead the range, if this node does and `to` is up to date.
+    pub fn hand_over(&self, range: RangeId, to: NodeId) {
+        let input = Input::Transfer { range, to };
+        let _ = self.requests.try_send(Request::Tell(input));
+    }
+
     pub async fn status(&self) -> Result<Vec<RangeStatus>, KvError> {
         self.ask(Request::Status).await
     }
@@ -245,15 +263,21 @@ impl<T: Transport> Runner<T> {
     fn take(&mut self, request: Request, inputs: &mut Vec<Input>) -> bool {
         match request {
             Request::Stop => return false,
+            Request::Tell(input) => inputs.push(input),
             Request::Messages(messages) => {
                 let here = messages.into_iter().filter(|m| m.to == self.raft.id);
                 inputs.extend(here.map(Input::Message));
             }
             Request::Status(reply) => {
-                let status = self.raft.ranges.values().map(|r| RangeStatus {
-                    descriptor: r.disk.descriptor(),
-                    leads: r.core.role == crate::raft::Role::Leader,
-                    applied: r.applied,
+                let status = self.raft.ranges.iter().map(|(range, r)| {
+                    let (members, settled) = self.raft.members_of(*range);
+                    RangeStatus {
+                        descriptor: r.disk.descriptor(),
+                        leads: r.core.role == crate::raft::Role::Leader,
+                        applied: r.applied,
+                        members,
+                        settled,
+                    }
                 });
                 let _ = reply.send(status.collect());
             }
@@ -326,48 +350,70 @@ impl<T: Transport> Runner<T> {
 
 /// Messages over HTTP: POST `<url of the node>/raft/ranges`, with all messages
 /// that wait for a node in one request, one request to a node at a time.
+#[derive(Clone)]
 pub struct HttpTransport {
-    nodes: HashMap<NodeId, mpsc::Sender<RangeMessage>>,
+    client: reqwest::Client,
+    nodes: Arc<RwLock<HashMap<NodeId, Outbox>>>,
+}
+
+struct Outbox {
+    url: String,
+    messages: mpsc::Sender<RangeMessage>,
 }
 
 impl HttpTransport {
     /// Must be called in a Tokio runtime. `client` authenticates both ends.
     pub fn new(client: reqwest::Client, urls: HashMap<NodeId, String>) -> Self {
-        let nodes = urls.into_iter().map(|(node, url)| {
-            let (tx, mut rx) = mpsc::channel(OUTBOX);
-            let client = client.clone();
-            let url = format!("{url}/raft/ranges");
-            tokio::spawn(async move {
-                let mut messages = Vec::new();
-                while rx.recv_many(&mut messages, BATCH).await > 0 {
-                    let body = match encode_messages(&messages) {
-                        Ok(body) => body,
-                        Err(e) => {
-                            tracing::error!("Raft messages cannot be encoded: {:#}", e);
-                            messages.clear();
-                            continue;
-                        }
-                    };
-                    messages.clear();
-                    let request = client.post(&url).timeout(SEND_TIMEOUT).body(body);
-                    let sent = request.send().await.and_then(|r| r.error_for_status());
-                    if let Err(e) = sent {
-                        tracing::debug!("Raft messages to {} are lost: {}", url, e);
-                    }
-                }
-            });
-            (node, tx)
-        });
-        Self {
-            nodes: nodes.collect(),
+        let transport = Self {
+            client,
+            nodes: Default::default(),
+        };
+        for (node, url) in urls {
+            transport.set_url(node, url);
         }
+        transport
+    }
+
+    /// A node is there now, also one that is new. Must be called in a runtime.
+    pub fn set_url(&self, node: NodeId, url: String) {
+        let mut nodes = self.nodes.write().expect("Lock poisoned");
+        if nodes.get(&node).is_some_and(|o| o.url == url) {
+            return;
+        }
+        let messages = Self::outbox(self.client.clone(), format!("{url}/raft/ranges"));
+        nodes.insert(node, Outbox { url, messages });
+    }
+
+    fn outbox(client: reqwest::Client, url: String) -> mpsc::Sender<RangeMessage> {
+        let (tx, mut rx) = mpsc::channel(OUTBOX);
+        tokio::spawn(async move {
+            let mut messages = Vec::new();
+            while rx.recv_many(&mut messages, BATCH).await > 0 {
+                let body = match encode_messages(&messages) {
+                    Ok(body) => body,
+                    Err(e) => {
+                        tracing::error!("Raft messages cannot be encoded: {:#}", e);
+                        messages.clear();
+                        continue;
+                    }
+                };
+                messages.clear();
+                let request = client.post(&url).timeout(SEND_TIMEOUT).body(body);
+                let sent = request.send().await.and_then(|r| r.error_for_status());
+                if let Err(e) = sent {
+                    tracing::debug!("Raft messages to {} are lost: {}", url, e);
+                }
+            }
+        });
+        tx
     }
 }
 
 impl Transport for HttpTransport {
     fn send(&self, message: RangeMessage) {
-        if let Some(node) = self.nodes.get(&message.to) {
-            let _ = node.try_send(message);
+        let nodes = self.nodes.read().expect("Lock poisoned");
+        if let Some(node) = nodes.get(&message.to) {
+            let _ = node.messages.try_send(message);
         }
     }
 }

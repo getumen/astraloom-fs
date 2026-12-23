@@ -6,7 +6,7 @@ services:
       secrets:
         - ca_cert
     container_name: dfs-config-server
-    command: /app/config_server --addr 0.0.0.0:50050 --id 1 --peers "" --raft-url https://config-server:8080 --http-port 8080 --storage-dir /data/config-raft --advertise-addr config-server:50050 --initial-layout "=shard-1,/m=shard-2" --ca-cert /certs/ca.crt --tls-cert /certs/config.crt --tls-key /certs/config.key
+    command: /app/config_server --addr 0.0.0.0:50050 --id 1 --peers "" --raft-url https://config-server:8080 --http-port 8080 --storage-dir /data/config-raft --advertise-addr config-server:50050 --initial-layout "=masters" --ca-cert /certs/ca.crt --tls-cert /certs/config.crt --tls-key /certs/config.key
     environment:
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
       - DFS_CA_CERT=/certs/ca.crt
@@ -22,16 +22,14 @@ services:
       - config-server-data:/data/config-raft
     mem_limit: 512m
 
-  # ==========================================
-  # Shard 1
-  # ==========================================
-  master1-shard1:
+  # Masters: the metadata is in ranges, each on all three (docs/multi_raft.md)
+  master1:
     build:
       context: .
       secrets:
         - ca_cert
-    container_name: dfs-master1-shard1
-    command: /app/master --addr 0.0.0.0:50051 --id 1 --peers "" --raft-url https://master1-shard1:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master1-shard1:50051 --shard-id shard-1 --config-servers config-server:50050 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
+    container_name: dfs-master1
+    command: /app/master --ranges --addr 0.0.0.0:50051 --id 1 --peers 2=https://master2:8080,3=https://master3:8080 --raft-url https://master1:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master1:50051 --shard-id masters --config-servers config-server:50050 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
     environment:
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
       - DFS_CA_CERT=/certs/ca.crt
@@ -46,6 +44,12 @@ services:
       - GC_GRACE_SECS=${GC_GRACE_SECS:-3600}
       - GC_INTERVAL_SECS=${GC_INTERVAL_SECS:-60}
       - STAGED_WRITE_TTL_SECS=${STAGED_WRITE_TTL_SECS:-86400}
+      - HEAL_SETTLE_SECS=${HEAL_SETTLE_SECS:-20}
+      - HEAL_INTERVAL_SECS=${HEAL_INTERVAL_SECS:-30}
+      - BLOCK_AUDIT_INTERVAL_SECS=${BLOCK_AUDIT_INTERVAL_SECS:-3600}
+      - RANGE_SPLIT_BYTES=${RANGE_SPLIT_BYTES:-67108864}
+      - NODE_DEAD_SECS=${NODE_DEAD_SECS:-300}
+      - VERSION_KEEP_SECS=${VERSION_KEEP_SECS:-604800}
     ports:
       - "8081:8080"
     networks:
@@ -54,7 +58,138 @@ services:
       - config-server
     volumes:
       - ./certs:/certs:ro
-      - master1-shard1-data:/data/raft
+      - master1-data:/data/raft
+    mem_limit: 512m
+    healthcheck:
+      test: [ "CMD", "sh", "-c", "netstat -an | grep 50051 || exit 1" ]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+
+  master2:
+    build:
+      context: .
+      secrets:
+        - ca_cert
+    container_name: dfs-master2
+    command: /app/master --ranges --addr 0.0.0.0:50051 --id 2 --peers 1=https://master1:8080,3=https://master3:8080 --raft-url https://master2:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master2:50051 --shard-id masters --config-servers config-server:50050 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
+    environment:
+      # For dfs_cli run with docker exec; the server takes its own certificate by flag.
+      - DFS_CA_CERT=/certs/ca.crt
+      - DFS_TLS_CERT=/certs/admin.crt
+      - DFS_TLS_KEY=/certs/admin.key
+      - RUST_LOG=info,raftstore=warn
+      - COLD_THRESHOLD_SECS=${COLD_THRESHOLD_SECS:-604800}
+      - EC_THRESHOLD_SECS=${EC_THRESHOLD_SECS:-2592000}
+      - EC_DATA_SHARDS=${EC_DATA_SHARDS:-6}
+      - EC_PARITY_SHARDS=${EC_PARITY_SHARDS:-3}
+      - TIERING_SCAN_INTERVAL_SECS=${TIERING_SCAN_INTERVAL_SECS:-60}
+      - GC_GRACE_SECS=${GC_GRACE_SECS:-3600}
+      - GC_INTERVAL_SECS=${GC_INTERVAL_SECS:-60}
+      - STAGED_WRITE_TTL_SECS=${STAGED_WRITE_TTL_SECS:-86400}
+      - HEAL_SETTLE_SECS=${HEAL_SETTLE_SECS:-20}
+      - HEAL_INTERVAL_SECS=${HEAL_INTERVAL_SECS:-30}
+      - BLOCK_AUDIT_INTERVAL_SECS=${BLOCK_AUDIT_INTERVAL_SECS:-3600}
+      - RANGE_SPLIT_BYTES=${RANGE_SPLIT_BYTES:-67108864}
+      - NODE_DEAD_SECS=${NODE_DEAD_SECS:-300}
+      - VERSION_KEEP_SECS=${VERSION_KEEP_SECS:-604800}
+    ports:
+      - "8091:8080"
+    networks:
+      - dfs-sharded-network
+    depends_on:
+      - config-server
+    volumes:
+      - ./certs:/certs:ro
+      - master2-data:/data/raft
+    mem_limit: 512m
+    healthcheck:
+      test: [ "CMD", "sh", "-c", "netstat -an | grep 50051 || exit 1" ]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+
+  master3:
+    build:
+      context: .
+      secrets:
+        - ca_cert
+    container_name: dfs-master3
+    command: /app/master --ranges --addr 0.0.0.0:50051 --id 3 --peers 1=https://master1:8080,2=https://master2:8080 --raft-url https://master3:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master3:50051 --shard-id masters --config-servers config-server:50050 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
+    environment:
+      # For dfs_cli run with docker exec; the server takes its own certificate by flag.
+      - DFS_CA_CERT=/certs/ca.crt
+      - DFS_TLS_CERT=/certs/admin.crt
+      - DFS_TLS_KEY=/certs/admin.key
+      - RUST_LOG=info,raftstore=warn
+      - COLD_THRESHOLD_SECS=${COLD_THRESHOLD_SECS:-604800}
+      - EC_THRESHOLD_SECS=${EC_THRESHOLD_SECS:-2592000}
+      - EC_DATA_SHARDS=${EC_DATA_SHARDS:-6}
+      - EC_PARITY_SHARDS=${EC_PARITY_SHARDS:-3}
+      - TIERING_SCAN_INTERVAL_SECS=${TIERING_SCAN_INTERVAL_SECS:-60}
+      - GC_GRACE_SECS=${GC_GRACE_SECS:-3600}
+      - GC_INTERVAL_SECS=${GC_INTERVAL_SECS:-60}
+      - STAGED_WRITE_TTL_SECS=${STAGED_WRITE_TTL_SECS:-86400}
+      - HEAL_SETTLE_SECS=${HEAL_SETTLE_SECS:-20}
+      - HEAL_INTERVAL_SECS=${HEAL_INTERVAL_SECS:-30}
+      - BLOCK_AUDIT_INTERVAL_SECS=${BLOCK_AUDIT_INTERVAL_SECS:-3600}
+      - RANGE_SPLIT_BYTES=${RANGE_SPLIT_BYTES:-67108864}
+      - NODE_DEAD_SECS=${NODE_DEAD_SECS:-300}
+      - VERSION_KEEP_SECS=${VERSION_KEEP_SECS:-604800}
+    ports:
+      - "8101:8080"
+    networks:
+      - dfs-sharded-network
+    depends_on:
+      - config-server
+    volumes:
+      - ./certs:/certs:ro
+      - master3-data:/data/raft
+    mem_limit: 512m
+    healthcheck:
+      test: [ "CMD", "sh", "-c", "netstat -an | grep 50051 || exit 1" ]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+
+  # Not started by default: takes the place of a Master that is lost.
+  master4:
+    profiles: [ "fourth" ]
+    build:
+      context: .
+      secrets:
+        - ca_cert
+    container_name: dfs-master4
+    command: /app/master --ranges --new-node --addr 0.0.0.0:50051 --id 4 --peers 1=https://master1:8080,2=https://master2:8080 --raft-url https://master4:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master4:50051 --shard-id masters --config-servers config-server:50050 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
+    environment:
+      # For dfs_cli run with docker exec; the server takes its own certificate by flag.
+      - DFS_CA_CERT=/certs/ca.crt
+      - DFS_TLS_CERT=/certs/admin.crt
+      - DFS_TLS_KEY=/certs/admin.key
+      - RUST_LOG=info,raftstore=warn
+      - COLD_THRESHOLD_SECS=${COLD_THRESHOLD_SECS:-604800}
+      - EC_THRESHOLD_SECS=${EC_THRESHOLD_SECS:-2592000}
+      - EC_DATA_SHARDS=${EC_DATA_SHARDS:-6}
+      - EC_PARITY_SHARDS=${EC_PARITY_SHARDS:-3}
+      - TIERING_SCAN_INTERVAL_SECS=${TIERING_SCAN_INTERVAL_SECS:-60}
+      - GC_GRACE_SECS=${GC_GRACE_SECS:-3600}
+      - GC_INTERVAL_SECS=${GC_INTERVAL_SECS:-60}
+      - STAGED_WRITE_TTL_SECS=${STAGED_WRITE_TTL_SECS:-86400}
+      - HEAL_SETTLE_SECS=${HEAL_SETTLE_SECS:-20}
+      - HEAL_INTERVAL_SECS=${HEAL_INTERVAL_SECS:-30}
+      - BLOCK_AUDIT_INTERVAL_SECS=${BLOCK_AUDIT_INTERVAL_SECS:-3600}
+      - RANGE_SPLIT_BYTES=${RANGE_SPLIT_BYTES:-67108864}
+      - NODE_DEAD_SECS=${NODE_DEAD_SECS:-300}
+      - VERSION_KEEP_SECS=${VERSION_KEEP_SECS:-604800}
+    ports:
+      - "8111:8080"
+    networks:
+      - dfs-sharded-network
+    depends_on:
+      - config-server
+    volumes:
+      - ./certs:/certs:ro
+      - master4-data:/data/raft
     mem_limit: 512m
     healthcheck:
       test: [ "CMD", "sh", "-c", "netstat -an | grep 50051 || exit 1" ]
@@ -77,7 +212,7 @@ services:
     networks:
       - dfs-sharded-network
     depends_on:
-      - master1-shard1
+      - master1
       - config-server
     volumes:
       - ./certs:/certs:ro
@@ -85,45 +220,6 @@ services:
       - cs1-shard1-cold:/data/cold
     mem_limit: 256m
 
-  # ==========================================
-  # Shard 2
-  # ==========================================
-  master1-shard2:
-    build:
-      context: .
-      secrets:
-        - ca_cert
-    container_name: dfs-master1-shard2
-    command: /app/master --addr 0.0.0.0:50051 --id 1 --peers "" --raft-url https://master1-shard2:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master1-shard2:50051 --shard-id shard-2 --config-servers config-server:50050 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
-    environment:
-      # For dfs_cli run with docker exec; the server takes its own certificate by flag.
-      - DFS_CA_CERT=/certs/ca.crt
-      - DFS_TLS_CERT=/certs/admin.crt
-      - DFS_TLS_KEY=/certs/admin.key
-      - RUST_LOG=info,raftstore=warn
-      - COLD_THRESHOLD_SECS=${COLD_THRESHOLD_SECS:-604800}
-      - EC_THRESHOLD_SECS=${EC_THRESHOLD_SECS:-2592000}
-      - EC_DATA_SHARDS=${EC_DATA_SHARDS:-6}
-      - EC_PARITY_SHARDS=${EC_PARITY_SHARDS:-3}
-      - TIERING_SCAN_INTERVAL_SECS=${TIERING_SCAN_INTERVAL_SECS:-60}
-      - GC_GRACE_SECS=${GC_GRACE_SECS:-3600}
-      - GC_INTERVAL_SECS=${GC_INTERVAL_SECS:-60}
-      - STAGED_WRITE_TTL_SECS=${STAGED_WRITE_TTL_SECS:-86400}
-    ports:
-      - "8091:8080"
-    networks:
-      - dfs-sharded-network
-    depends_on:
-      - config-server
-    volumes:
-      - ./certs:/certs:ro
-      - master1-shard2-data:/data/raft
-    mem_limit: 512m
-    healthcheck:
-      test: [ "CMD", "sh", "-c", "netstat -an | grep 50051 || exit 1" ]
-      interval: 5s
-      timeout: 3s
-      retries: 3
 
   chunkserver1-shard2:
     build:
@@ -140,7 +236,7 @@ services:
     networks:
       - dfs-sharded-network
     depends_on:
-      - master1-shard2
+      - master2
       - config-server
     volumes:
       - ./certs:/certs:ro
@@ -206,7 +302,7 @@ services:
       - DFS_CA_CERT=/certs/ca.crt
       - DFS_TLS_CERT=/certs/client.crt
       - DFS_TLS_KEY=/certs/client.key
-      - MASTER_ADDR=dfs-master1-shard1:50051
+      - MASTER_ADDR=dfs-master1:50051
       - CONFIG_SERVERS=config-server:50050
       - AUDIT_HMAC_SECRET=chaos_test_audit_secret_key_16bytes
       # Required (64 hex chars): the gateway encrypts every object and does not
@@ -219,7 +315,7 @@ services:
     networks:
       - dfs-sharded-network
     depends_on:
-      - master1-shard1
+      - master1
       - config-server
     mem_limit: 512m
 
@@ -229,10 +325,12 @@ networks:
 
 volumes:
   config-server-data:
-  master1-shard1-data:
+  master1-data:
+  master2-data:
+  master3-data:
+  master4-data:
   cs1-shard1-data:
   cs1-shard1-cold:
-  master1-shard2-data:
   cs1-shard2-data:
   cs1-shard2-cold:
   cs-extra-data:

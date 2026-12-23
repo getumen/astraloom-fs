@@ -1672,6 +1672,8 @@ mod tests {
                         target: "cs2:1".to_string(),
                         replaces: String::new(),
                         scheduled_at_ms: 0,
+                        path: String::new(),
+                        version: 0,
                     },
                 );
             }
@@ -1888,6 +1890,7 @@ mod tests {
             session_replies: Default::default(),
             sessions: Default::default(),
             copy_tracker: Default::default(),
+            named_copies: false,
             files: std::collections::BTreeMap::new(),
             writes: Default::default(),
             next_generation: 0,

@@ -20,7 +20,7 @@ const PATHS: [&str; 2] = ["a", "b"];
 const TX: [&str; 2] = ["t1", "t2"];
 const MAX_STAMP: u64 = 2;
 /// Distinct states TLC finds for RenameLock.cfg and -Opposite.cfg.
-const TLC_STATES: [usize; 2] = [12_404, 19_567];
+const TLC_STATES: [usize; 2] = [10_436, 19_567];
 
 #[derive(Clone, Default)]
 struct World {

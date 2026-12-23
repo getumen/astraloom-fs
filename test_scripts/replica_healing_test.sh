@@ -18,7 +18,7 @@ fail() { echo -e "❌ FAIL: $1"; exit 1; }
 
 COMPOSE="docker compose -f docker-compose.yml"
 CLI=(/app/dfs_cli --config-servers config-server:50050)
-CLIENT=dfs-master1-shard1 # any container with dfs_cli; routing uses the ShardMap
+CLIENT=dfs-master1 # any container with dfs_cli; routing uses the ShardMap
 WORK=$(mktemp -d)
 
 cleanup() {
@@ -51,10 +51,37 @@ LOCS=${LINE#* }
 [ "$(echo "$LOCS" | tr ',' '\n' | grep -c .)" -eq 3 ] || fail "expected 3 replicas, got: $LOCS"
 echo "Block $BLOCK on $LOCS"
 
+# The sum of a gauge over the Masters.
+gauge() {
+    local port
+    for port in 8081 8091 8101; do
+        curl -fsS -m 3 "https://localhost:$port/metrics" 2>/dev/null || true
+    done | awk -v name="$1" '$1 == name { sum += $2; seen = 1 } END { print seen ? sum : "none" }'
+}
+wait_gauge() { # name, "0" or "some"
+    local value
+    for _ in $(seq 1 90); do
+        value=$(gauge "$1")
+        case "$2:$value" in
+        *:none) ;;
+        0:0) return 0 ;;
+        0:* | some:0) ;;
+        some:*) return 0 ;;
+        esac
+        sleep 1
+    done
+    fail "$1 is $value, not $2"
+}
+wait_gauge dfs_master_blocks some
+wait_gauge dfs_master_blocks_short 0
+
 VICTIM_ADDR=$(echo "$LOCS" | cut -d, -f1)
 VICTIM=${VICTIM_ADDR%%:*} # container name = advertised host
 docker stop "$VICTIM" >/dev/null
 pass "stopped $VICTIM, which holds a replica"
+
+wait_gauge dfs_master_blocks_short some
+pass "the metrics report the missing copy"
 
 # Dead after 15s without heartbeats, then copy + report over two heartbeats.
 healed=""
@@ -69,6 +96,8 @@ for _ in $(seq 1 90); do
 done
 [ -n "$healed" ] || fail "dead replica on $VICTIM_ADDR was not replaced within 90s; locations: $(block_line)"
 pass "metadata now lists $LOCS_NOW"
+wait_gauge dfs_master_blocks_short 0
+pass "the metrics report it as healed"
 
 NEW_ADDR=$(echo "$LOCS_NOW" | tr ',' '\n' | grep -vxF -f <(echo "$LOCS" | tr ',' '\n') || true)
 [ -n "$NEW_ADDR" ] || fail "no new location in $LOCS_NOW (was $LOCS)"
@@ -139,25 +168,31 @@ pass "each of them now has 3 listed copies, all on disk"
 # its files and is back at once: the Master must find out by asking, and the
 # server must get its own copies back, since no other server can take them.
 # Servers are chosen by their free space, so the first one of a write is most
-# likely the first one of the next writes: stop that one.
-FILE="/replica_healing/order"
-docker exec "$CLIENT" "${CLI[@]}" put /data.bin "$FILE" >/dev/null
-GONE=$(block_line | cut -d' ' -f2 | cut -d, -f1)
-GONE=${GONE%%:*}
-docker stop "$GONE" >/dev/null
-# Nobody has noticed yet. The writes go on, also those whose pipeline begins
-# with the server that is gone.
-first=0
-for i in $(seq 1 12); do
-    docker exec "$CLIENT" "${CLI[@]}" put /data.bin "/replica_healing/gone$i" >"$WORK/put.log" 2>&1 ||
-        fail "a write failed after $GONE stopped: $(cat "$WORK/put.log")"
-    ! grep -q "$GONE:50052 cannot be reached" "$WORK/put.log" || first=$((first + 1))
+# likely the first one of the next writes: stop that one. The order can change
+# when something else uses the disk, so try again if it did.
+for attempt in 1 2 3 4 5; do
+    FILE="/replica_healing/order$attempt"
+    docker exec "$CLIENT" "${CLI[@]}" put /data.bin "$FILE" >/dev/null
+    GONE=$(block_line | cut -d' ' -f2 | cut -d, -f1)
+    GONE=${GONE%%:*}
+    docker stop "$GONE" >/dev/null
+    # Nobody has noticed yet. The writes go on, also those whose pipeline
+    # begins with the server that is gone.
+    first=0
+    for i in $(seq 1 12); do
+        docker exec "$CLIENT" "${CLI[@]}" put /data.bin "/replica_healing/gone$attempt-$i" >"$WORK/put.log" 2>&1 ||
+            fail "a write failed after $GONE stopped: $(cat "$WORK/put.log")"
+        ! grep -q "$GONE:50052 cannot be reached" "$WORK/put.log" || first=$((first + 1))
+    done
+    [ "$first" -eq 0 ] || break
+    docker start "$GONE" >/dev/null
+    sleep 12 # let it heartbeat in
 done
 [ "$first" -gt 0 ] || fail "no pipeline began with the stopped server, so nothing was tested"
 pass "12 writes succeeded, $first of them past a stopped first server"
 # The Master of the shard that has /replica_healing.
 for _ in $(seq 1 30); do
-    docker logs --since 40s dfs-master1-shard2 2>&1 | grep -q "ChunkServer $GONE:50052 is dead" && break
+    docker logs --since 40s dfs-master2 2>&1 | grep -q "ChunkServer $GONE:50052 is dead" && break
     sleep 1
 done
 FILE="/replica_healing/three"

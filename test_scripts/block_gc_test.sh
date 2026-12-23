@@ -12,6 +12,8 @@ source test_scripts/lib/common.sh
 S3_ENDPOINT="http://localhost:9000"
 export S3_ENDPOINT AWS_ACCESS_KEY_ID=dummy AWS_SECRET_ACCESS_KEY=dummy AWS_DEFAULT_REGION=us-east-1
 export GC_GRACE_SECS=5 GC_INTERVAL_SECS=2 STAGED_WRITE_TTL_SECS=5
+# Versions that were replaced are not kept, or their blocks would be, too.
+export VERSION_KEEP_SECS=0
 
 cleanup() {
     docker compose down -v >/dev/null 2>&1 || true
@@ -25,6 +27,6 @@ wait_default_cluster
 
 if ! python3 test_scripts/block_gc_test.py; then
     echo "--- Master Logs ---"
-    docker compose logs --tail 50 master1-shard1
+    docker compose logs --tail 50 master1
     exit 1
 fi

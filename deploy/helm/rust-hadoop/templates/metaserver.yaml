@@ -1,3 +1,6 @@
+{{- if lt (int .Values.metaserver.replicaCount) (int .Values.metaserver.firstMembers) }}
+{{- fail "metaserver.replicaCount must be at least metaserver.firstMembers" }}
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -12,6 +15,8 @@ spec:
     - port: {{ .Values.metaserver.httpPort }}
       name: http-metrics
   clusterIP: None
+  # The first members have to reach each other before any of them is ready.
+  publishNotReadyAddresses: true
   selector:
     {{- include "rust-hadoop.selectorLabels" . | nindent 4 }}
     component: metaserver
@@ -59,18 +64,24 @@ spec:
             - /bin/bash
             - -c
             - |
-              ID=${HOSTNAME##*-}
-              REPLICA_COUNT={{ .Values.metaserver.replicaCount }}
+              N=${HOSTNAME##*-}
+              ID=$((N + 1))
+              JOIN=""
+              # Those after the first members come to a cluster that is there.
+              [ $N -lt {{ .Values.metaserver.firstMembers }} ] || JOIN="--new-node"
+              {{- range $pod, $id := .Values.metaserver.newIds }}
+              [ $N -ne {{ $pod }} ] || { ID={{ $id }}; JOIN="--new-node"; }
+              {{- end }}
               PEERS=""
-              for i in $(seq 0 $(($REPLICA_COUNT - 1))); do
-                if [ $i -ne $ID ]; then
+              for i in $(seq 0 $(({{ .Values.metaserver.firstMembers }} - 1))); do
+                if [ $i -ne $N ]; then
                   PEERS="${PEERS}$((i + 1))=https://{{ include "rust-hadoop.fullname" . }}-metaserver-$i.{{ include "rust-hadoop.fullname" . }}-metaserver-headless:{{ .Values.metaserver.httpPort }},"
                 fi
               done
               PEERS=${PEERS%,}
-              exec /app/master \
+              exec /app/master --ranges $JOIN \
                 --ca-cert /certs/ca.crt --tls-cert /certs/tls.crt --tls-key /certs/tls.key \
-                --id $((ID + 1)) \
+                --id $ID \
                 --addr 0.0.0.0:{{ .Values.metaserver.port }} \
                 --advertise-addr ${HOSTNAME}.{{ include "rust-hadoop.fullname" . }}-metaserver-headless:{{ .Values.metaserver.port }} \
                 --raft-url https://${HOSTNAME}.{{ include "rust-hadoop.fullname" . }}-metaserver-headless:{{ .Values.metaserver.httpPort }} \
@@ -80,6 +91,9 @@ spec:
                 --shard-id {{ .Values.metaserver.shardId }} \
                 --min-write-replicas {{ $.Values.metaserver.minWriteReplicas }} \
                 --config-servers {{ include "rust-hadoop.configServers" . }}
+          env:
+            - name: VERSION_KEEP_SECS
+              value: {{ .Values.metaserver.versionKeepSeconds | int64 | quote }}
           ports:
             - containerPort: {{ .Values.metaserver.port }}
               name: api

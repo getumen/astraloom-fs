@@ -15,7 +15,7 @@ source test_scripts/lib/common.sh
 pass() { echo "✅ $1"; }
 fail() { echo -e "❌ FAIL: $1"; exit 1; }
 
-COMPOSE="docker compose -f docker-compose.yml"
+COMPOSE="docker compose -f docker-compose.shards.yml"
 CLI=(/app/dfs_cli --config-servers config-server:50050)
 CLIENT=dfs-master1-shard1
 trap '$COMPOSE down -v >/dev/null 2>&1 || true' EXIT
@@ -23,7 +23,7 @@ trap '$COMPOSE down -v >/dev/null 2>&1 || true' EXIT
 echo "=== Same-shard rename test ==="
 $COMPOSE down -v >/dev/null 2>&1 || true
 $COMPOSE up -d --no-build --force-recreate
-wait_default_cluster
+wait_shards_cluster
 ranges=$(curl -s https://localhost:8080/shards | jq -c .ranges)
 [ "$ranges" = '{"":"shard-1","/m":"shard-2"}' ] || fail "unexpected layout: $ranges"
 

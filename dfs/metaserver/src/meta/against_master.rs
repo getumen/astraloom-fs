@@ -481,20 +481,6 @@ impl Both {
             return self.own_change();
         }
         let (name, path, command, outcome, op) = self.request();
-        // The old code takes a publish of a write that is gone, but was
-        // published, for a repeated request.
-        if let MasterCommand::CompleteFile { writer_id, .. } = &command {
-            let staged = self.old.writes.contains_key(writer_id);
-            if !staged
-                && self
-                    .old
-                    .recent_commits
-                    .iter()
-                    .any(|(id, _)| id == writer_id)
-            {
-                return;
-            }
-        }
         let was_there = match &op {
             Op::Allocate { writer_id, .. } => self.old.writes.contains_key(writer_id),
             _ => true,
@@ -512,6 +498,8 @@ impl Both {
         let context = format!("{op:?} of {path}");
         let (batch, new) = evaluate(&self.new.now(), &path, &id, op, self.n).unwrap();
         self.new.apply(batch);
+        // The command keeps no old versions.
+        super::tests::forget_old(&self.new, &path);
         // The names of errors are what the gateway looks at.
         let class = |e: &str| e.split(':').next().unwrap().to_string();
         let new = new.map(|_| ());

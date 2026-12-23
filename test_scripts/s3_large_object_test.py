@@ -50,7 +50,7 @@ def data(n, seed):
 
 def blocks_of(key):
     out = subprocess.run(
-        ["docker", "exec", "dfs-master1-shard1", "/app/dfs_cli", "--master",
+        ["docker", "exec", "dfs-master1", "/app/dfs_cli", "--master",
          "localhost:50051", "inspect", f"/{BUCKET}/{key}"],
         capture_output=True, text=True, check=True,
     ).stdout

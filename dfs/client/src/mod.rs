@@ -49,7 +49,7 @@ const MASTER_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug)]
 struct Session {
     client_id: std::sync::RwLock<String>,
-    next_seq: std::sync::atomic::AtomicU64,
+    last_seq: std::sync::atomic::AtomicU64,
     /// The requests not answered (nor given up) yet.
     outstanding: std::sync::Mutex<std::collections::BTreeSet<u64>>,
 }
@@ -58,16 +58,21 @@ impl Session {
     fn new() -> Arc<Self> {
         Arc::new(Session {
             client_id: std::sync::RwLock::new(uuid::Uuid::new_v4().to_string()),
-            next_seq: std::sync::atomic::AtomicU64::new(1),
+            last_seq: std::sync::atomic::AtomicU64::new(0),
             outstanding: Default::default(),
         })
     }
 
     /// Starts a request that changes state.
     fn begin(self: &Arc<Self>) -> Arc<Mutation> {
-        let seq = self
-            .next_seq
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Rises with every request, and is otherwise the time in milliseconds:
+        // the Masters forget the answers to old requests by it.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let order = std::sync::atomic::Ordering::SeqCst;
+        self.last_seq.fetch_max(now.saturating_sub(1), order);
+        let seq = self.last_seq.fetch_add(1, order) + 1;
         self.outstanding.lock().expect("Mutex poisoned").insert(seq);
         Arc::new(Mutation {
             session: self.clone(),
@@ -1833,6 +1838,66 @@ impl Client {
         let resp = resp.into_inner();
         if !resp.success {
             bail!("Move rejected: {}", resp.error_message);
+        }
+        Ok(())
+    }
+
+    /// The versions of `path` that were replaced or deleted and are still kept.
+    pub async fn list_versions(&self, path: &str) -> anyhow::Result<Vec<crate::dfs::OldVersion>> {
+        let (resp, _) = self
+            .execute_rpc(Some(path), |mut client| {
+                let path = path.to_string();
+                let req = crate::dfs::ListVersionsRequest { path };
+                async move { client.list_versions(tonic::Request::new(req)).await }
+            })
+            .await?;
+        Ok(resp.into_inner().versions)
+    }
+
+    /// Makes an old version of `path` the current one again.
+    pub async fn restore_version(&self, path: &str, generation: u64) -> anyhow::Result<()> {
+        let m = self.session.begin();
+        let (resp, _) = self
+            .execute_rpc(Some(path), |mut client| {
+                let m = m.clone();
+                let path = path.to_string();
+                async move {
+                    let req = crate::dfs::RestoreVersionRequest {
+                        path,
+                        generation,
+                        session: m.proto(),
+                    };
+                    m.observed(client.restore_version(tonic::Request::new(req)).await)
+                }
+            })
+            .await?;
+        let resp = resp.into_inner();
+        if !resp.success {
+            bail!("{}", resp.error_message);
+        }
+        Ok(())
+    }
+
+    pub async fn list_nodes(&self) -> anyhow::Result<Vec<crate::dfs::MasterNode>> {
+        let (resp, _) = self
+            .execute_rpc(Some("/"), |mut client| async move {
+                let req = crate::dfs::ListNodesRequest {};
+                client.list_nodes(tonic::Request::new(req)).await
+            })
+            .await?;
+        Ok(resp.into_inner().nodes)
+    }
+
+    /// Has all ranges move off the Master `id`, or lets it have some again.
+    pub async fn drain_node(&self, id: u64, draining: bool) -> anyhow::Result<()> {
+        let (resp, _) = self
+            .execute_rpc(Some("/"), |mut client| async move {
+                let req = crate::dfs::DrainNodeRequest { id, draining };
+                client.drain_node(tonic::Request::new(req)).await
+            })
+            .await?;
+        if !resp.into_inner().success {
+            bail!("There is no node {}", id);
         }
         Ok(())
     }

@@ -54,6 +54,7 @@ docker_cleanup() {
     wait_for_docker
     # Bring down all known compose stacks
     docker compose                               down -v 2>/dev/null || true
+    docker compose -f docker-compose.shards.yml down -v 2>/dev/null || true
     docker compose -f docker-compose.toxiproxy-sharded.yml down -v 2>/dev/null || true
     if [ -f docker-compose.auto-scaling.yml ]; then
         docker compose -f docker-compose.auto-scaling.yml down -v 2>/dev/null || true
@@ -110,6 +111,7 @@ trap print_timings EXIT
 echo "🔨 Pre-building Docker images..."
 step_start=$(date +%s)
 docker compose build
+docker compose -f docker-compose.shards.yml build
 echo "✅ Docker images built successfully"
 TIMINGS+=("$(( $(date +%s) - step_start ))" "docker build")
 if [ -f docker-compose.auto-scaling.yml ]; then

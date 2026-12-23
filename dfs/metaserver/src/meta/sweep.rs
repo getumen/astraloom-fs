@@ -5,6 +5,7 @@
 //! - it deletes records that the floor has reached (`expire`), and decisions
 //!   of renames whose source is unlocked;
 //! - it aborts writes that nobody finished;
+//! - it discards old versions that need not be kept any longer;
 //! - it gives back the garbage whose grace period is over, to be deleted from
 //!   the ChunkServers and then reported as `Change::Collected`.
 //!
@@ -20,6 +21,8 @@ use crate::master::MULTIPART_WRITE_PREFIX;
 pub struct Limits {
     /// How long a write may be staged. Uploads in parts stay for good.
     pub staged_ms: u64,
+    /// How long versions that were replaced or deleted can be restored.
+    pub keep_ms: u64,
     /// How long readers may still use the blocks of a version that is gone.
     pub garbage_ms: u64,
     /// Keys read at a time.
@@ -45,9 +48,10 @@ pub struct Discarded {
 #[derive(Default)]
 struct Todo {
     renames: Vec<RequestId>,
-    closing: Option<(RequestId, String)>,
+    closing: Option<(RequestId, bucket::Closing)>,
     decisions: Vec<(RequestId, String)>,
     staged: Vec<String>,
+    old: Vec<u64>,
     expire: bool,
 }
 
@@ -129,12 +133,15 @@ fn look(
     let staged = staged
         .filter(|w| !w.writer_id.starts_with(MULTIPART_WRITE_PREFIX))
         .filter(|w| old(w.created_at_ms, limits.staged_ms));
+    let kept = Reader(view).old(path)?.into_iter();
+    let kept = kept.filter(|v| old(v.since_ms, limits.keep_ms));
     let decisions = rename::old_decisions(view, path)?.into_iter();
     Ok(Todo {
         renames: renames.collect::<Result<_>>()?,
         closing: bucket::closing(view, path)?,
         decisions: decisions.map(|(id, d)| (id, d.from)).collect(),
         staged: staged.map(|w| w.writer_id).collect(),
+        old: kept.map(|v| v.version.generation).collect(),
         expire: !expire(view, path)?.is_empty(),
     })
 }
@@ -151,8 +158,9 @@ async fn work(
             let _ = rename::resolve(steps, &path, &id, moving).await?;
         }
     }
-    if let Some((id, prefix)) = todo.closing {
-        let _ = bucket::resume(steps, &path, &prefix, id).await?;
+    if let Some((id, closing)) = todo.closing {
+        let (prefix, with) = (&closing.prefix, &closing.with);
+        let _ = bucket::resume(steps, &path, prefix, with, id).await?;
     }
     for (id, from) in todo.decisions {
         if moving(steps, &from, &id).await?.is_none() {
@@ -167,6 +175,10 @@ async fn work(
             before_ms: staged_before_ms,
         };
         steps.run(abort).await?;
+    }
+    for generation in todo.old {
+        let path = path.clone();
+        steps.run(Step::Forget { path, generation }).await?;
     }
     if todo.expire {
         steps.run(Step::Expire { path }).await?;

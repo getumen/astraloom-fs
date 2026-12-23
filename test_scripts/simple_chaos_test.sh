@@ -9,7 +9,7 @@ echo "🧪 Simple Chaos Test (Sharded)"
 echo "==============================="
 
 COMPOSE_FILE="docker-compose.yml"
-MASTER_CONTAINER="dfs-master1-shard1"
+MASTER_CONTAINER="dfs-master1"
 
 cleanup() {
     echo "🧹 Cleaning up..."

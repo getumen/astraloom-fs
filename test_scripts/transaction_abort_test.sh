@@ -16,7 +16,7 @@ fail() { echo -e "${RED}✗ $1${NC}"; exit 1; }
 
 cleanup() {
     echo "🧹 Cleaning up..."
-    docker compose -f docker-compose.yml down -v 2>/dev/null || true
+    docker compose -f docker-compose.shards.yml down -v 2>/dev/null || true
     rm -f file1.txt
 }
 trap cleanup EXIT
@@ -26,8 +26,8 @@ echo "========================="
 
 # Start sharded cluster
 echo "🚀 Starting sharded cluster..."
-docker compose -f docker-compose.yml down -v 2>/dev/null || true
-docker compose -f docker-compose.yml up -d --no-build
+docker compose -f docker-compose.shards.yml down -v 2>/dev/null || true
+docker compose -f docker-compose.shards.yml up -d --no-build
 
 # Wait for cluster
 echo "Waiting for cluster to be ready (20s)..."
@@ -79,11 +79,11 @@ echo "Target path: $TARGET_PATH (source /file1.txt is below /m)"
 
 # 3. Stop the Destination Shard (use service name, not container name)
 echo "🛑 Stopping Destination Shard..."
-# Service names in docker-compose.yml are without 'dfs-' prefix
+# Service names in docker-compose.shards.yml are without 'dfs-' prefix
 if [ "$DEST_SHARD" = "shard-2" ]; then
-    docker compose -f docker-compose.yml stop master1-shard2
+    docker compose -f docker-compose.shards.yml stop master1-shard2
 else
-    docker compose -f docker-compose.yml stop master1-shard1
+    docker compose -f docker-compose.shards.yml stop master1-shard1
 fi
 
 # 4. Attempt Rename

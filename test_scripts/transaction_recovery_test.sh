@@ -5,7 +5,7 @@ source "$(dirname "$0")/lib/tls.sh"
 echo "=== Transaction Recovery Test ==="
 echo "Tests: (1) normal cross-shard rename, (2) coordinator restart durability"
 
-COMPOSE_FILE="docker-compose.yml"
+COMPOSE_FILE="docker-compose.shards.yml"
 
 cleanup() {
     echo "Cleaning up..."
@@ -18,7 +18,7 @@ trap cleanup EXIT
 echo "Starting cluster..."
 docker compose -f $COMPOSE_FILE up -d --no-build
 source "$(dirname "$0")/lib/common.sh"
-wait_default_cluster
+wait_shards_cluster
 
 # A master queried WITHOUT --config-servers lists only the files its own shard stores.
 shard_ls() { # container
@@ -70,7 +70,7 @@ sleep 5
 
 echo "Restarting coordinator..."
 docker compose -f $COMPOSE_FILE start "$COORD_SERVICE"
-wait_default_cluster
+wait_shards_cluster
 
 echo "Verifying file survives coordinator restart..."
 shard_ls "$COORD" | grep -qF "/a_restart_test.txt" || { echo "FAIL: file lost after restart"; exit 1; }

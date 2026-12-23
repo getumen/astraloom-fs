@@ -33,6 +33,20 @@ impl RangeStore {
         Self { db, range }
     }
 
+    /// Where the keys of the range begin and end.
+    pub(crate) fn span(&self) -> (Vec<u8>, Vec<u8>) {
+        let first = self.key(b"");
+        let mut last = first.clone();
+        // The id after this one; ids do not reach the highest number.
+        for byte in last.iter_mut().rev() {
+            *byte = byte.wrapping_add(1);
+            if *byte != 0 {
+                break;
+            }
+        }
+        (first, last)
+    }
+
     pub(crate) fn key(&self, key: &[u8]) -> Vec<u8> {
         [&[RAFT_KEYS], &self.range.to_be_bytes()[..], key].concat()
     }

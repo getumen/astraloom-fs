@@ -44,8 +44,8 @@ term_of() { # HTTP port of a Master
 echo "🧪 Shard term divergence test"
 echo "============================="
 
-docker compose -f docker-compose.yml up -d --no-build
-wait_default_cluster
+docker compose -f docker-compose.shards.yml up -d --no-build
+wait_shards_cluster
 
 # 1. Raise shard-2's term: restart its only Master several times.
 for i in $(seq 1 "$RESTARTS"); do
@@ -105,5 +105,5 @@ T1=$(term_of 8081)
 T2=$(term_of 8091)
 [ "$T2" -ge $((T1 + MIN_GAP)) ] || fail "terms converged during the test: shard-1 $T1, shard-2 $T2"
 
-docker compose -f docker-compose.yml down -v >/dev/null 2>&1
+docker compose -f docker-compose.shards.yml down -v >/dev/null 2>&1
 echo -e "${GREEN}🎉 Shard term divergence test passed${NC}"

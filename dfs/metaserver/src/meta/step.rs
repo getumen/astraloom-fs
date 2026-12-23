@@ -13,8 +13,9 @@
 //! say which copy was replaced, which stays on its server, and `Change::Read`
 //! counts twice.
 
-use super::bucket::{close, end, is_open, occupied, visit, Closed};
+use super::bucket::{close, end, is_open, occupied, visit, Closed, Closing};
 use super::change::{change, Change, Changed};
+use super::placement::{alive, drain, nodes, Node, NODES};
 use super::rename::{drop_decision, finish, moving, place, prepare, Moving, Prepared};
 use super::*;
 use raftstore::multi::NodeId;
@@ -31,6 +32,18 @@ pub enum Step {
     },
     Get {
         path: String,
+    },
+    /// A staged write.
+    Staged {
+        path: String,
+        writer_id: String,
+    },
+    /// The staged writes whose paths and ids begin with these, from the key
+    /// `from` on, that are in its range.
+    ListStaged {
+        prefix: String,
+        writer_prefix: String,
+        from: Key,
     },
     /// The files with `prefix`, after `after`, from the key `from` on, that
     /// are in the range of `from`.
@@ -75,14 +88,19 @@ pub enum Step {
     Close {
         marker: String,
         prefix: String,
+        with: Vec<String>,
         id: RequestId,
     },
     Occupied {
         prefix: String,
-        marker: String,
+        except: Vec<String>,
         from: Key,
     },
     Visit {
+        path: String,
+    },
+    /// Deletes a file that belongs to a closing bucket.
+    Remove {
         path: String,
     },
     End {
@@ -99,6 +117,22 @@ pub enum Step {
     Expire {
         path: String,
     },
+    /// The old versions of a path that are kept, and since when.
+    Versions {
+        path: String,
+    },
+    /// The old version is kept no longer: its blocks are garbage.
+    Forget {
+        path: String,
+        generation: u64,
+    },
+    /// What a node says of itself (placement.rs).
+    Alive(Node),
+    Nodes,
+    Drain {
+        node: NodeId,
+        draining: bool,
+    },
 }
 
 /// What came of a step, by kind of step.
@@ -106,13 +140,18 @@ pub enum Step {
 pub enum Done {
     Nothing,
     Answer(Answer),
-    /// `Get`: a rename holds the file, which may be at the other path already.
-    Locked,
+    /// `Get`: this rename holds the file, which may be at the other path
+    /// already.
+    Locked(RequestId),
+    /// `List`: this rename holds this file. To be ended first.
+    Held(String, RequestId),
     File(Option<Box<FileMetadata>>),
     /// And where the range ends, if others follow.
     Files(Vec<FileMetadata>, Option<Key>),
     Yes(bool),
     Changed(Changed),
+    Nodes(Vec<Node>),
+    Versions(Vec<Old>),
     Prepared(Prepared),
     Moving(Option<Box<Moving>>),
     Closed(Closed),
@@ -130,18 +169,25 @@ impl Step {
     /// The key whose range does this step. A step that writes holds its latch.
     pub fn key(&self) -> Key {
         match self {
-            Step::List { from, .. } | Step::Occupied { from, .. } => from.clone(),
+            Step::List { from, .. }
+            | Step::ListStaged { from, .. }
+            | Step::Occupied { from, .. } => from.clone(),
             Step::Request { path, .. }
             | Step::Get { path }
             | Step::Change { path, .. }
             | Step::DropDecision { path, .. }
             | Step::Visit { path }
+            | Step::Remove { path }
+            | Step::Staged { path, .. }
             | Step::AbortOld { path, .. }
+            | Step::Versions { path }
+            | Step::Forget { path, .. }
             | Step::Expire { path } => path_key(path),
             Step::Prepare { from, .. } | Step::Moving { from, .. } | Step::Finish { from, .. } => {
                 path_key(from)
             }
             Step::Place { moving, .. } => path_key(&moving.to),
+            Step::Alive(_) | Step::Nodes | Step::Drain { .. } => path_key(NODES),
             Step::IsOpen { marker } | Step::Close { marker, .. } | Step::End { marker, .. } => {
                 path_key(marker)
             }
@@ -152,9 +198,13 @@ impl Step {
         matches!(
             self,
             Step::Get { .. }
+                | Step::Staged { .. }
                 | Step::List { .. }
+                | Step::ListStaged { .. }
                 | Step::Moving { .. }
                 | Step::IsOpen { .. }
+                | Step::Nodes
+                | Step::Versions { .. }
                 | Step::Occupied { .. }
         )
     }
@@ -168,16 +218,36 @@ impl Step {
                 let (batch, answer) = evaluate(view, &path, &id, op, now_ms)?;
                 Ok((batch, Done::Answer(answer)))
             }
-            Step::Get { path } if reader.locked(&path)? => read(Done::Locked),
-            Step::Get { path } => read(Done::File(reader.file(&path)?.map(Box::new))),
+            Step::Get { path } => read(match reader.lock(&path)? {
+                Some(rename) => Done::Locked(rename),
+                None => Done::File(reader.file(&path)?.map(Box::new)),
+            }),
             Step::List {
                 prefix,
                 after,
+                from,
                 limit,
-                ..
             } => {
-                let files = reader.list(&prefix, &after, limit)?;
+                let files = reader.list_from(from, &prefix, &after, limit)?;
+                for file in &files {
+                    // It may show at the other path already.
+                    if let Some(rename) = reader.lock(&file.path)? {
+                        return read(Done::Held(file.path.clone(), rename));
+                    }
+                }
                 read(Done::Files(files, next(view, &prefix)))
+            }
+            Step::Staged { path, writer_id } => {
+                let write = reader.staged(&path, &writer_id)?;
+                read(Done::File(write.map(Box::new)))
+            }
+            Step::ListStaged {
+                prefix,
+                writer_prefix,
+                from,
+            } => {
+                let writes = reader.list_staged(from, &prefix, &writer_prefix)?;
+                read(Done::Files(writes, next(view, &prefix)))
             }
             Step::Change { path, change: own } => {
                 let (batch, done) = change(view, &path, own, now_ms)?;
@@ -200,21 +270,34 @@ impl Step {
             }
             Step::DropDecision { path, id } => Ok((drop_decision(&path, &id), Done::Nothing)),
             Step::IsOpen { marker } => read(Done::Yes(is_open(view, &marker)?)),
-            Step::Close { marker, prefix, id } => {
-                let (batch, closed) = close(view, &marker, &prefix, &id)?;
+            Step::Close {
+                marker,
+                prefix,
+                with,
+                id,
+            } => {
+                let (batch, closed) = close(view, &marker, &Closing { prefix, with }, &id)?;
                 Ok((batch, Done::Closed(closed)))
             }
             Step::Occupied {
                 prefix,
-                marker,
+                except,
                 from,
             } => {
-                let found = occupied(view, &prefix, &marker, &from)?;
+                let found = occupied(view, &prefix, &except, &from)?;
                 read(Done::Path(found, next(view, &prefix)))
             }
             Step::Visit { path } => {
                 let (batch, object) = visit(view, &path, now_ms)?;
                 Ok((batch, Done::Yes(object)))
+            }
+            Step::Remove { path } => {
+                let (mut batch, object) = visit(view, &path, now_ms)?;
+                if let (true, Some(file)) = (object, reader.file(&path)?) {
+                    remove(&mut batch, &file)?;
+                    keep(&mut batch, &file, now_ms)?;
+                }
+                Ok((batch, Done::Nothing))
             }
             Step::End { marker, id, object } => {
                 let (batch, answer) = end(view, &marker, &id, object.as_deref(), now_ms)?;
@@ -235,6 +318,26 @@ impl Step {
                 Ok((batch, Done::Nothing))
             }
             Step::Expire { path } => Ok((expire(view, &path)?, Done::Nothing)),
+            Step::Versions { path } => read(Done::Versions(reader.old(&path)?)),
+            Step::Forget { path, generation } => {
+                let mut batch = WriteBatch::default();
+                let at = old_key(&path, generation);
+                if let Some(old) = reader.record::<Old>(&at)? {
+                    batch.delete(at);
+                    // Nobody has read it since then.
+                    discard(&mut batch, &old.version, None, old.since_ms)?;
+                }
+                Ok((batch, Done::Nothing))
+            }
+            Step::Alive(node) => {
+                let (batch, taken) = alive(view, node, now_ms)?;
+                Ok((batch, Done::Yes(taken)))
+            }
+            Step::Nodes => read(Done::Nodes(nodes(view)?)),
+            Step::Drain { node, draining } => {
+                let (batch, known) = drain(view, node, draining)?;
+                Ok((batch, Done::Yes(known)))
+            }
         }
     }
 }
@@ -244,10 +347,44 @@ pub trait Steps: Send + Sync {
     fn run(&self, step: Step) -> impl Future<Output = std::result::Result<Done, KvError>> + Send;
 }
 
+/// Which keys the steps of this node are about: a sample since the last look.
+#[derive(Default)]
+pub struct Load(std::sync::Mutex<Sample>);
+
+#[derive(Default)]
+pub struct Sample {
+    pub steps: usize,
+    /// Of all steps, each with the same chance.
+    pub keys: Vec<Key>,
+}
+
+impl Load {
+    const KEYS: usize = 1_000;
+
+    fn note(&self, key: &Key) {
+        let mut sample = self.0.lock().expect("Mutex poisoned");
+        sample.steps += 1;
+        if sample.keys.len() < Self::KEYS {
+            sample.keys.push(key.clone());
+        } else {
+            let at = rand::random::<usize>() % sample.steps;
+            if at < Self::KEYS {
+                sample.keys[at] = key.clone();
+            }
+        }
+    }
+
+    /// The sample, which begins again.
+    pub fn take(&self) -> Sample {
+        std::mem::take(&mut self.0.lock().expect("Mutex poisoned"))
+    }
+}
+
 /// Does the steps whose range this node leads.
 pub struct Local<S> {
     pub kv: Arc<S>,
     pub latches: Latches,
+    pub load: Arc<Load>,
 }
 
 impl<S> Clone for Local<S> {
@@ -255,6 +392,7 @@ impl<S> Clone for Local<S> {
         Local {
             kv: self.kv.clone(),
             latches: self.latches.clone(),
+            load: self.load.clone(),
         }
     }
 }
@@ -264,6 +402,7 @@ impl<S: Kv> Local<S> {
         Local {
             kv,
             latches: Latches::default(),
+            load: Default::default(),
         }
     }
 }
@@ -271,6 +410,7 @@ impl<S: Kv> Local<S> {
 impl<S: Kv> Steps for Local<S> {
     async fn run(&self, step: Step) -> std::result::Result<Done, KvError> {
         let key = step.key();
+        self.load.note(&key);
         if step.reads_only() {
             let (view, _) = self.kv.view(&[key]).await?;
             let (_, done) = step.evaluate(&view, 0).map_err(failed)?;
@@ -297,10 +437,20 @@ pub struct Router<S, P> {
     pub local: Local<S>,
     pub me: NodeId,
     /// The other nodes.
-    pub others: Vec<NodeId>,
+    pub others: std::sync::RwLock<Vec<NodeId>>,
     pub peers: P,
     /// How long to look for a leader.
     pub patience: Duration,
+}
+
+impl<S, P> Router<S, P> {
+    /// There is another node.
+    pub fn add(&self, node: NodeId) {
+        let mut others = self.others.write().expect("Lock poisoned");
+        if node != self.me && !others.contains(&node) {
+            others.push(node);
+        }
+    }
 }
 
 impl<S: Kv, P: Peers> Steps for Router<S, P> {
@@ -309,6 +459,7 @@ impl<S: Kv, P: Peers> Steps for Router<S, P> {
         let mut to = self.me;
         let mut asked = 0;
         loop {
+            let others = self.others.read().expect("Lock poisoned").clone();
             let done = if to == self.me {
                 self.local.run(step.clone()).await
             } else {
@@ -322,16 +473,16 @@ impl<S: Kv, P: Peers> Steps for Router<S, P> {
                 return Err(error);
             }
             // Where the node says that the leader is, or the next one.
-            let known = self.others.iter().chain([&self.me]);
+            let known = others.iter().chain([&self.me]);
             let hint = match &error {
                 KvError::NotLeader(Some(hint)) => hint.parse().ok(),
                 _ => None,
             };
             let hint = known.copied().find(|n| Some(*n) == hint && *n != to);
             asked += 1;
-            to = hint.unwrap_or_else(|| match asked % (self.others.len() + 1) {
+            to = hint.unwrap_or_else(|| match asked % (others.len() + 1) {
                 0 => self.me,
-                i => self.others[i - 1],
+                i => others[i - 1],
             });
             if hint.is_none() || asked > 2 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -352,5 +503,6 @@ pub(super) fn unexpected(done: Done) -> KvError {
     KvError::Other(format!("a step gave {done:?}"))
 }
 
+pub mod http;
 #[cfg(test)]
 mod tests;

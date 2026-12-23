@@ -16,30 +16,20 @@ data:
         "schemaVersion": 38,
         "panels": [
           {
-            "title": "Metaserver: Current Role",
+            "title": "Blocks That Lack Copies",
             "type": "stat",
             "gridPos": {"h": 8, "w": 6, "x": 0, "y": 0},
-            "targets": [{"expr": "raft_role", "legendFormat": "{{`{{`}}instance{{`}}`}}: Role"}],
-            "fieldConfig": {
-              "defaults": {
-                "mappings": [
-                  {"type": "value", "options": {"0": {"text": "Follower", "color": "green"}, "1": {"text": "Candidate", "color": "yellow"}, "2": {"text": "Leader", "color": "red"}}}
-                ]
-              }
-            }
+            "targets": [
+              {"expr": "sum(dfs_master_blocks_short)", "legendFormat": "short"},
+              {"expr": "sum(dfs_master_blocks_lost)", "legendFormat": "lost"}
+            ],
+            "fieldConfig": {"defaults": {"thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "red", "value": 1}]}}}
           },
           {
-            "title": "Metaserver: Safe Mode",
+            "title": "Metaserver: Ranges Led",
             "type": "stat",
             "gridPos": {"h": 8, "w": 6, "x": 6, "y": 0},
-            "targets": [{"expr": "dfs_master_safe_mode_status", "legendFormat": "{{`{{`}}instance{{`}}`}}: SafeMode"}],
-            "fieldConfig": {
-              "defaults": {
-                "mappings": [
-                  {"type": "value", "options": {"0": {"text": "OFF", "color": "green"}, "1": {"text": "ON", "color": "red"}}}
-                ]
-              }
-            }
+            "targets": [{"expr": "dfs_master_ranges_led", "legendFormat": "{{`{{`}}instance{{`}}`}}"}]
           },
           {
             "title": "S3: Request Rate",
@@ -68,13 +58,13 @@ data:
             "targets": [{"expr": "dfs_chunkserver_total_chunks", "legendFormat": "{{`{{`}}instance{{`}}`}}"}]
           },
           {
-            "title": "Raft: Log Progress",
+            "title": "Metaserver: Ranges and Blocks",
             "type": "timeseries",
             "gridPos": {"h": 8, "w": 24, "x": 0, "y": 16},
             "targets": [
-              {"expr": "raft_commit_index", "legendFormat": "Commit Index"},
-              {"expr": "raft_last_applied", "legendFormat": "Last Applied"},
-              {"expr": "raft_log_len", "legendFormat": "Log Length"}
+              {"expr": "dfs_master_ranges", "legendFormat": "{{`{{`}}instance{{`}}`}}: ranges"},
+              {"expr": "sum(dfs_master_ranges_short)", "legendFormat": "ranges without three members"},
+              {"expr": "sum(dfs_master_blocks)", "legendFormat": "blocks"}
             ]
           },
           {

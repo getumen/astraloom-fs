@@ -22,7 +22,7 @@ pass()  { echo -e "${GREEN}✓ $1${NC}"; }
 fail()  { echo -e "${RED}✗ $1${NC}"; exit 1; }
 info()  { echo -e "${YELLOW}  $1${NC}"; }
 
-MASTER_CONTAINER="dfs-master1-shard1"
+MASTER_CONTAINER="dfs-master1"
 KILLED_CS=""
 
 cleanup() {

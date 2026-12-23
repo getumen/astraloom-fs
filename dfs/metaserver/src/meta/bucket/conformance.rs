@@ -34,6 +34,13 @@ enum Deleter {
     Open(usize, BTreeSet<usize>),
 }
 
+fn whole() -> Closing {
+    Closing {
+        prefix: "/b/".into(),
+        with: vec![],
+    }
+}
+
 #[derive(Clone)]
 struct World {
     store: Vec<(Key, Vec<u8>)>,
@@ -173,7 +180,7 @@ impl World {
             Deleter::Idle => {
                 let mut next = self.clone();
                 let id = next.id();
-                let (batch, closed) = close(&self.kv().now(), MARKER, "/b/", &id).unwrap();
+                let (batch, closed) = close(&self.kv().now(), MARKER, &whole(), &id).unwrap();
                 let Closed::Closing(id) = closed else {
                     assert!(!self.there(MARKER));
                     return;

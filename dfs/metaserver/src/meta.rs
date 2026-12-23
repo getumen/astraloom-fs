@@ -38,6 +38,9 @@ mod kind {
     pub const FILE: u8 = b'f';
     pub const GARBAGE: u8 = b'g';
     pub const LOCK: u8 = b't';
+    pub const NODE: u8 = b'n';
+    pub const OLD: u8 = b'o';
+    pub const PUBLISHED: u8 = b'p';
     pub const STAGED: u8 = b'w';
     pub const GRAVE: u8 = b'x';
 }
@@ -109,8 +112,27 @@ pub struct Garbage {
     pub locations: Vec<String>,
 }
 
+/// Files, old versions, and where to go on.
+pub type Versions = (Vec<FileMetadata>, Vec<Old>, Option<Key>);
+
 /// Discarded blocks, each with its key.
 pub type GarbageList = Vec<(Key, Garbage)>;
+
+/// A version that was replaced or deleted, and when. It is kept for a while, so
+/// that it can be restored (`Op::Restore`), and is then garbage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Old {
+    pub since_ms: u64,
+    pub version: FileMetadata,
+}
+
+/// That a write was published, for a client that completes it again in another
+/// request (S3 allows this for uploads in parts).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Published {
+    stamp: u64,
+    version: FileMetadata,
+}
 
 /// What to do with a path.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,12 +187,18 @@ pub enum Op {
         if_generation: u64,
     },
     Delete,
+    /// Publish an old version again, in place of the current one, if any.
+    Restore {
+        generation: u64,
+    },
 }
 
 /// Checks a path as it enters the metadata: the byte 0 ends it in a key.
 pub fn check_path(path: &str) -> std::result::Result<(), String> {
-    if path.is_empty() || path.bytes().any(|b| b == 0) {
-        return Err("a path must not be empty or contain a zero byte".to_string());
+    if path.is_empty() || path.starts_with('\u{1}') || path.bytes().any(|b| b == 0) {
+        return Err(
+            "a path must not be empty, begin with a byte 1 or contain a byte 0".to_string(),
+        );
     }
     Ok(())
 }
@@ -187,12 +215,43 @@ impl<V: View> Reader<'_, V> {
         self.message(&key(path, kind::STAGED, writer_id.as_bytes()))
     }
 
+    /// The old versions of `path` that are kept, by generation.
+    pub fn old(&self, path: &str) -> Result<Vec<Old>> {
+        let first = key(path, kind::OLD, b"");
+        let found = self.0.scan(&first, Some(&end_of(&first)), usize::MAX)?;
+        let old = |(_, value): (Key, Vec<u8>)| postcard::from_bytes(&value);
+        let old: std::result::Result<_, _> = found.into_iter().map(old).collect();
+        old.context("Corrupted old version")
+    }
+
     /// The staged writes of `path` whose ids begin with `prefix`, by id.
     pub fn all_staged(&self, path: &str, prefix: &str) -> Result<Vec<FileMetadata>> {
         let first = key(path, kind::STAGED, prefix.as_bytes());
         let mut writes = Vec::new();
         for (_, value) in self.0.scan(&first, Some(&end_of(&first)), usize::MAX)? {
             writes.push(FileMetadata::decode(&value[..]).context("Corrupted metadata")?);
+        }
+        Ok(writes)
+    }
+
+    /// The staged writes of the view whose paths and ids begin with these, not
+    /// before the key `from`.
+    pub fn list_staged(
+        &self,
+        from: Key,
+        prefix: &str,
+        writer_prefix: &str,
+    ) -> Result<Vec<FileMetadata>> {
+        let mut writes = Vec::new();
+        let mut start = from.max(prefix.as_bytes().to_vec());
+        while let Some((found, _)) = self.0.scan(&start, None, 1)?.pop() {
+            if !found.starts_with(prefix.as_bytes()) {
+                break;
+            }
+            let zero = found.iter().position(|b| *b == 0).context("a bad key")?;
+            let path = std::str::from_utf8(&found[..zero]).context("a bad path")?;
+            writes.extend(self.all_staged(path, writer_prefix)?);
+            start = end_of(&path_key(path));
         }
         Ok(writes)
     }
@@ -215,6 +274,14 @@ impl<V: View> Reader<'_, V> {
         self.has(path, kind::LOCK)
     }
 
+    /// The rename that holds the path.
+    pub fn lock(&self, path: &str) -> Result<Option<RequestId>> {
+        let first = key(path, kind::LOCK, b"");
+        let found = self.0.scan(&first, Some(&end_of(&first)), 1)?.pop();
+        let id = found.map(|(at, _)| RequestId::of(&at[first.len()..]));
+        id.transpose()
+    }
+
     /// Whether a change of the file at `path` is refused: a rename holds it, or
     /// it is the marker of a bucket that is being deleted.
     fn held(&self, path: &str) -> Result<bool> {
@@ -224,6 +291,14 @@ impl<V: View> Reader<'_, V> {
     fn has(&self, path: &str, kind: u8) -> Result<bool> {
         let first = key(path, kind, b"");
         Ok(!self.0.scan(&first, Some(&end_of(&first)), 1)?.is_empty())
+    }
+
+    /// The version that the write `writer_id` was published as, whatever has
+    /// become of it since.
+    fn published(&self, path: &str, writer_id: &str) -> Result<Option<Reply>> {
+        let at = key(path, kind::PUBLISHED, writer_id.as_bytes());
+        let published: Option<Published> = self.record(&at)?;
+        Ok(published.map(|p| Reply::Version(Box::new(p.version))))
     }
 
     /// The generation of a version that is published at `path` now.
@@ -238,8 +313,19 @@ impl<V: View> Reader<'_, V> {
     /// The first `limit` files whose path begins with `prefix` and is after
     /// `after`, in order, of those in the view (`list`).
     pub fn list(&self, prefix: &str, after: &str, limit: usize) -> Result<Vec<FileMetadata>> {
+        self.list_from(prefix.as_bytes().to_vec(), prefix, after, limit)
+    }
+
+    /// Like `list`, but not before the key `from`.
+    pub fn list_from(
+        &self,
+        from: Key,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> Result<Vec<FileMetadata>> {
         let mut files = Vec::new();
-        let mut start = prefix.as_bytes().to_vec();
+        let mut start = from.max(prefix.as_bytes().to_vec());
         if !after.is_empty() {
             start = start.max(end_of(&path_key(after)));
         }
@@ -261,6 +347,24 @@ impl<V: View> Reader<'_, V> {
             start = end_of(&path_key(path));
         }
         Ok(files)
+    }
+
+    /// The files and the old versions among the first `limit` paths from the key
+    /// `from` on, and where to go on if there may be more.
+    pub fn versions_from(&self, from: Key, limit: usize) -> Result<Versions> {
+        let (mut files, mut old) = (Vec::new(), Vec::new());
+        let mut start = from;
+        for _ in 0..limit {
+            let Some((found, _)) = self.0.scan(&start, None, 1)?.pop() else {
+                return Ok((files, old, None));
+            };
+            let zero = found.iter().position(|b| *b == 0).context("a bad key")?;
+            let path = std::str::from_utf8(&found[..zero]).context("a bad path")?;
+            files.extend(self.file(path)?);
+            old.extend(self.old(path)?);
+            start = end_of(&path_key(path));
+        }
+        Ok((files, old, Some(start)))
     }
 
     /// The garbage among the first `limit` keys from `start` on: for each block
@@ -307,7 +411,18 @@ pub fn evaluate(
         return Ok((WriteBatch::default(), Err(refusal)));
     }
     let (mut batch, answer) = match execute(&reader, path, op, now_ms)? {
-        Ok((batch, reply)) => (batch, Ok(reply)),
+        Ok((mut batch, reply)) => {
+            if let Reply::Version(version) = &reply {
+                let at = key(path, kind::PUBLISHED, version.writer_id.as_bytes());
+                let version = (**version).clone();
+                let stamp = id.stamp;
+                put_record(&mut batch, at, &Published { stamp, version })?;
+            }
+            (batch, Ok(reply))
+        }
+        // For now only: whoever holds the path is ended, and the request comes
+        // again (`request`).
+        Err(e) if e == PATH_LOCKED_ERROR => return Ok((WriteBatch::default(), Err(e))),
         // A refusal writes nothing but itself.
         Err(e) => (WriteBatch::default(), Err(e)),
     };
@@ -393,7 +508,10 @@ fn execute(reader: &Reader<impl View>, path: &str, op: Op, now_ms: u64) -> Execu
             attributes,
         } => {
             let Some(write) = reader.staged(path, &writer_id)? else {
-                return no_write(&writer_id);
+                return match reader.published(path, &writer_id)? {
+                    Some(version) => Ok(Ok((batch, version))),
+                    None => no_write(&writer_id),
+                };
             };
             if !reports_every_block(&write, &blocks) {
                 return Ok(Err(BAD_BLOCK_REPORTS.to_string()));
@@ -480,10 +598,35 @@ fn execute(reader: &Reader<impl View>, path: &str, op: Op, now_ms: u64) -> Execu
                 return Ok(Err(PATH_LOCKED_ERROR.to_string()));
             }
             remove(&mut batch, &file)?;
-            discard(&mut batch, &file, None, now_ms)?;
+            keep(&mut batch, &file, now_ms)?;
             Ok(Ok((batch, Reply::Done)))
         }
+        Op::Restore { generation } => {
+            let at = old_key(path, generation);
+            let Some(old) = reader.record::<Old>(&at)? else {
+                let e = format!("No version {generation} of {path} is kept");
+                return Ok(Err(e));
+            };
+            let restored = publish(reader, old.version, None, &[], now_ms)?;
+            Ok(restored.map(|(mut batch, reply)| {
+                batch.delete(at);
+                (batch, reply)
+            }))
+        }
     }
+}
+
+fn old_key(path: &str, generation: u64) -> Key {
+    key(path, kind::OLD, &generation.to_be_bytes())
+}
+
+/// Keeps a version that is not the current one any more.
+fn keep(batch: &mut WriteBatch, version: &FileMetadata, now_ms: u64) -> Result<()> {
+    let old = Old {
+        since_ms: now_ms,
+        version: version.clone(),
+    };
+    put_record(batch, old_key(&version.path, version.generation), &old)
 }
 
 fn staged_key(write: &FileMetadata) -> Key {
@@ -520,7 +663,7 @@ fn publish(
         discard(&mut batch, write, Some(&version), now_ms)?;
     }
     if let Some(current) = &current {
-        discard(&mut batch, current, Some(&version), now_ms)?;
+        keep(&mut batch, current, now_ms)?;
     }
     batch.put(key(&path, kind::FILE, b""), version.encode_to_vec());
     Ok(Ok((batch, Reply::Version(Box::new(version)))))
@@ -555,6 +698,9 @@ fn compose(
 ) -> Executed {
     if request.path != path {
         return Ok(Err("a composition of another path".to_string()));
+    }
+    if let Some(version) = reader.published(path, &request.writer_id)? {
+        return Ok(Ok((WriteBatch::default(), version)));
     }
     let mut attributes = match upload(reader, path, &request.attributes_from)? {
         Ok(attributes) => attributes,
@@ -653,7 +799,7 @@ fn discard(
 }
 
 /// The records of `path` that the floor has reached, to be deleted under its
-/// latch: answers, and the generation of a deleted version.
+/// latch: answers, published writes, and the generation of a deleted version.
 pub fn expire(view: &impl View, path: &str) -> Result<WriteBatch> {
     let mut batch = WriteBatch::default();
     let floor = view.floor();
@@ -664,6 +810,13 @@ pub fn expire(view: &impl View, path: &str) -> Result<WriteBatch> {
     };
     for (key, _) in view.scan(&done, Some(&end), usize::MAX)? {
         batch.delete(key);
+    }
+    let first = key(path, kind::PUBLISHED, b"");
+    for (key, value) in view.scan(&first, Some(&end_of(&first)), usize::MAX)? {
+        let published: Published = postcard::from_bytes(&value).context("Corrupted record")?;
+        if published.stamp <= floor {
+            batch.delete(key);
+        }
     }
     let at = key(path, kind::GRAVE, b"");
     let grave: Option<u64> = Reader(view).record(&at)?;
@@ -676,6 +829,88 @@ pub fn expire(view: &impl View, path: &str) -> Result<WriteBatch> {
 fn now_ms() -> Result<u64> {
     let since_epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     Ok(since_epoch.as_millis() as u64)
+}
+
+/// Runs an attempt of a client's request on `path`.
+pub async fn request(
+    steps: &impl Steps,
+    path: &str,
+    id: RequestId,
+    op: Op,
+) -> std::result::Result<Answer, KvError> {
+    let path = path.to_string();
+    let step = Step::Request { path, id, op };
+    free(steps, step.clone(), step::answer).await
+}
+
+/// Runs a step until its path is not held any more. What holds it is ended: a
+/// rename, or the deletion of a bucket by whoever began it.
+async fn free<T>(
+    steps: &impl Steps,
+    step: Step,
+    answer: impl Fn(Done) -> std::result::Result<std::result::Result<T, String>, KvError>,
+) -> std::result::Result<std::result::Result<T, String>, KvError> {
+    let key = step.key();
+    let path = String::from_utf8_lossy(&key[..key.len() - 1]).into_owned();
+    let since = std::time::Instant::now();
+    loop {
+        match answer(steps.run(step.clone()).await?)? {
+            Err(e) if e == PATH_LOCKED_ERROR => {
+                if since.elapsed() > HELD_FOR {
+                    return Err(KvError::Other(e));
+                }
+                let _ = get(steps, &path).await?;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            done => return Ok(done),
+        }
+    }
+}
+
+/// How long a request waits for a path that is held.
+const HELD_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Reads the file at `path`. If a rename holds it, that is ended first.
+pub async fn get(
+    steps: &impl Steps,
+    path: &str,
+) -> std::result::Result<Option<FileMetadata>, KvError> {
+    let path = path.to_string();
+    loop {
+        match steps.run(Step::Get { path: path.clone() }).await? {
+            Done::File(file) => return Ok(file.map(|f| *f)),
+            Done::Locked(id) => end_rename(steps, &path, id).await?,
+            other => return Err(step::unexpected(other)),
+        }
+    }
+}
+
+/// Ends a rename whose lock was found at `from`, if it is still there.
+async fn end_rename(
+    steps: &impl Steps,
+    from: &str,
+    id: RequestId,
+) -> std::result::Result<(), KvError> {
+    let (path, rename) = (from.to_string(), id.clone());
+    if let Done::Moving(Some(moving)) = steps.run(Step::Moving { from: path, id }).await? {
+        let _ = rename::resolve(steps, from, &rename, moving).await?;
+    }
+    Ok(())
+}
+
+/// Runs a `Step::List`, and ends the renames that it meets: a file would show
+/// at both of its paths.
+async fn list_step(
+    steps: &impl Steps,
+    list: Step,
+) -> std::result::Result<(Vec<FileMetadata>, Option<Key>), KvError> {
+    loop {
+        match steps.run(list.clone()).await? {
+            Done::Files(files, end) => return Ok((files, end)),
+            Done::Held(from, id) => end_rename(steps, &from, id).await?,
+            other => return Err(step::unexpected(other)),
+        }
+    }
 }
 
 /// The first `limit` files whose path begins with `prefix` and is after `after`,
@@ -699,9 +934,7 @@ pub async fn list(
             from,
             limit: limit - files.len(),
         };
-        let Done::Files(found, end) = steps.run(list).await? else {
-            return Err(KvError::Other("not a listing".to_string()));
-        };
+        let (found, end) = list_step(steps, list).await?;
         files.extend(found);
         match end {
             Some(end) => from = end,
@@ -717,7 +950,11 @@ fn failed(e: anyhow::Error) -> KvError {
 
 pub mod bucket;
 pub mod change;
+pub mod keeper;
+pub mod placement;
 pub mod rename;
+pub mod server;
+pub mod service;
 pub mod step;
 pub mod sweep;
 

@@ -78,6 +78,23 @@ struct Args {
     #[arg(long, default_value = "2", value_parser = clap::value_parser!(u8).range(1..=3))]
     min_write_replicas: u8,
 
+    /// Keep the metadata in ranges, each a Raft group, on all Masters
+    /// (docs/multi_raft.md), instead of in shards. All Masters have the same
+    /// --shard-id then, and the Config Servers give it every path.
+    #[arg(long)]
+    ranges: bool,
+
+    /// With --ranges: come to a cluster that is running, as an additional node
+    /// or for one that is lost. --peers then names some of its nodes. A node
+    /// that lost its disk needs a new --id.
+    #[arg(long, requires = "ranges")]
+    new_node: bool,
+
+    /// With --ranges: the rack, or whatever else this Master can be lost
+    /// together with. A range has its replicas in different ones if it can.
+    #[arg(long, default_value = "", requires = "ranges")]
+    rack_id: String,
+
     #[command(flatten)]
     tls: TlsArgs,
 
@@ -120,13 +137,20 @@ async fn main() -> anyhow::Result<()> {
     let tls = ClusterTls::load(&args.tls)?;
     tls.require_server_role(PeerRole::Master)?;
     let addr = args.addr.parse()?;
-    let advertise_addr = args.advertise_addr.unwrap_or_else(|| args.addr.clone());
+    let advertise_addr = args
+        .advertise_addr
+        .clone()
+        .unwrap_or_else(|| args.addr.clone());
 
     tracing::info!("Master node {} starting...", args.id);
     tracing::info!("Peers: {:?}", args.peers);
     tracing::info!("HTTP Port: {}", args.http_port);
     tracing::info!("Advertise Addr: {}", advertise_addr);
     tracing::info!("Storage Dir: {}", args.storage_dir);
+
+    if args.ranges {
+        return run_ranges(args, tls, advertise_addr).await;
+    }
 
     let state = {
         let mut master_state = MasterState::default();
@@ -304,6 +328,75 @@ async fn main() -> anyhow::Result<()> {
     .await?;
 
     Ok(())
+}
+
+/// The variable `name` as a number of seconds.
+fn seconds(name: &str, default: u64) -> std::time::Duration {
+    let set = std::env::var(name).ok().and_then(|v| v.parse().ok());
+    std::time::Duration::from_secs(set.unwrap_or(default))
+}
+
+async fn run_ranges(args: Args, tls: ClusterTls, advertise: String) -> anyhow::Result<()> {
+    use dfs_metaserver::meta::{keeper, server, sweep};
+    let mut nodes = std::collections::HashMap::new();
+    for peer in args.peers.iter().filter(|p| !p.is_empty()) {
+        let (id, url) = peer
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("--peers: {peer} is not ID=URL"))?;
+        nodes.insert(id.parse()?, url.to_string());
+    }
+    let url = args
+        .raft_url
+        .ok_or_else(|| anyhow::anyhow!("--ranges needs --raft-url"))?;
+    nodes.insert(args.id, url);
+    let ms = |d: std::time::Duration| d.as_millis() as u64;
+    let shards = |name: &str, default: i32| {
+        let set = std::env::var(name).ok().and_then(|v| v.parse().ok());
+        set.unwrap_or(default)
+    };
+    server::run(server::Args {
+        id: args.id,
+        nodes,
+        joins: args.new_node,
+        rack: args.rack_id,
+        dead_ms: ms(seconds("NODE_DEAD_SECS", 300)),
+        grpc: args.addr.parse()?,
+        http: ([0, 0, 0, 0], args.http_port).into(),
+        advertise,
+        storage: args.storage_dir.into(),
+        cluster: args.shard_id,
+        config_servers: args.config_servers,
+        min_write_replicas: args.min_write_replicas.into(),
+        tls,
+        keeper: keeper::Config {
+            settle: seconds("HEAL_SETTLE_SECS", 20),
+            heal_every: seconds("HEAL_INTERVAL_SECS", 30),
+            audit_every: seconds("BLOCK_AUDIT_INTERVAL_SECS", 3600),
+            balance_every: seconds("BALANCE_INTERVAL_SECS", 30),
+            tier_every: seconds("TIERING_SCAN_INTERVAL_SECS", 60),
+            collect_every: seconds("GC_INTERVAL_SECS", 60),
+            limits: sweep::Limits {
+                keep_ms: ms(seconds("VERSION_KEEP_SECS", 7 * 86400)),
+                staged_ms: ms(seconds("STAGED_WRITE_TTL_SECS", 86400)),
+                garbage_ms: ms(seconds("GC_GRACE_SECS", 3600)),
+                keys: 1_000,
+            },
+            cold_ms: ms(seconds("COLD_THRESHOLD_SECS", 604800)),
+            encode_ms: ms(seconds("EC_THRESHOLD_SECS", 2592000)),
+            encoding: (shards("EC_DATA_SHARDS", 6), shards("EC_PARITY_SHARDS", 3)),
+            split_bytes: std::env::var("RANGE_SPLIT_BYTES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(64 << 20),
+            split_steps: std::env::var("RANGE_SPLIT_STEPS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2_000),
+            floor_ms: ms(seconds("REQUEST_RECORD_SECS", 86400)),
+        },
+        drain: args.shutdown.drain(),
+    })
+    .await
 }
 
 async fn handle_health() -> impl IntoResponse {

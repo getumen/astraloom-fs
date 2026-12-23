@@ -48,6 +48,14 @@ service MasterService {
   // path as the balancer): the target copies it, the Master records the new
   // location in place of the source and tells the source to delete its copy.
   rpc MoveBlock (MoveBlockRequest) returns (MoveBlockResponse);
+  // The versions of a file that were replaced or deleted and are still kept.
+  rpc ListVersions (ListVersionsRequest) returns (ListVersionsResponse);
+  // Makes one of them the current version again.
+  rpc RestoreVersion (RestoreVersionRequest) returns (RestoreVersionResponse);
+  // The Masters and how much each has.
+  rpc ListNodes (ListNodesRequest) returns (ListNodesResponse);
+  // Moves every range off a Master, so that it can be taken away.
+  rpc DrainNode (DrainNodeRequest) returns (DrainNodeResponse);
 
   // Raft cluster membership management
   rpc AddRaftServer (AddRaftServerRequest) returns (AddRaftServerResponse);
@@ -890,4 +898,55 @@ message InquireTransactionRequest {
 
 message InquireTransactionResponse {
     string status = 1;
+}
+
+message ListVersionsRequest {
+  string path = 1;
+}
+
+message ListVersionsResponse {
+  repeated OldVersion versions = 1;
+}
+
+message OldVersion {
+  FileMetadata metadata = 1;
+  // When it was replaced or deleted (milliseconds since 1970).
+  uint64 since_ms = 2;
+}
+
+message RestoreVersionRequest {
+  string path = 1;
+  uint64 generation = 2; // of the version (FileMetadata.generation)
+  ClientSession session = 3; // required
+}
+
+message RestoreVersionResponse {
+  bool success = 1;
+  string error_message = 2;
+  FileMetadata metadata = 3; // the new current version
+}
+
+message ListNodesRequest {}
+
+message ListNodesResponse {
+  repeated MasterNode nodes = 1;
+}
+
+message MasterNode {
+  uint64 id = 1;
+  string url = 2;
+  uint64 last_seen_ms = 3; // milliseconds since 1970
+  bool draining = 4;
+  uint64 replicas = 5; // ranges with a replica on it
+  uint64 leads = 6;    // ranges that it leads
+  string rack = 7;     // empty if it does not say
+}
+
+message DrainNodeRequest {
+  uint64 id = 1;
+  bool draining = 2; // false: it gets ranges again
+}
+
+message DrainNodeResponse {
+  bool success = 1; // false: there is no such node
 }

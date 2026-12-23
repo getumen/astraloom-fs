@@ -12,12 +12,12 @@
 
 use crate::kv::WriteBatch;
 use crate::raft::{
-    load_raft_state, write_synced, AppendEntriesArgs, AppendEntriesReply, ClusterConfiguration,
-    Command, InstallSnapshotArgs, PendingRead, RaftCore, RaftStore, Rejection, Replication, Role,
-    RpcMessage,
+    load_raft_state, write_synced, AppendEntriesArgs, AppendEntriesReply, CatchUpProgress,
+    ClusterConfiguration, Command, ConfigChangeState, InstallSnapshotArgs, PendingRead, RaftCore,
+    RaftStore, Rejection, Replication, RequestVoteArgs, Role, RpcMessage, TimeoutNowArgs,
 };
 use crate::range_disk::{descriptor_of, ranges_on_disk, Bounds, Descriptor, DiskView, RangeDisk};
-use crate::range_store::RangeId;
+use crate::range_store::{RangeId, RangeStore};
 use anyhow::{Context, Result};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use rocksdb::DB;
@@ -38,6 +38,10 @@ const ELECTION_TICKS: std::ops::Range<u64> = 15..30;
 const HEARTBEAT_TICKS: u64 = 5;
 /// Ticks before a snapshot that was not acknowledged is sent again.
 const SNAPSHOT_TICKS: u64 = 50;
+/// Members that have not caught up after this are given up, for now.
+const CATCH_UP_TICKS: u64 = 300;
+/// How long a removed replica waits before it is deleted.
+const REMOVED_TICKS: u64 = if cfg!(test) { 60 } else { 600 };
 /// Entries in a range's log before it is cut.
 const MAX_LOG: usize = 1_000;
 
@@ -89,6 +93,18 @@ pub enum Input {
         id: u64,
         range: RangeId,
     },
+    /// The members that the range should have. If this node leads it, it takes
+    /// the next step there: it adds who is missing, and then removes who is
+    /// too many. To be repeated until `ReplicaStatus` shows them.
+    Members {
+        range: RangeId,
+        members: Vec<NodeId>,
+    },
+    /// Lets the member `to` lead, if this node leads and `to` has all entries.
+    Transfer {
+        range: RangeId,
+        to: NodeId,
+    },
 }
 
 #[derive(Debug)]
@@ -125,6 +141,15 @@ struct Replica {
     applied: usize,
     /// When the election timer fires.
     election_at: u64,
+    /// When this replica was opened.
+    hosted_at: u64,
+    /// When this leader began to add members.
+    adding_since: u64,
+    /// When this replica last asked whether it was removed.
+    asked_at: u64,
+    /// Term and index of the last committed entry that it was told of, as of
+    /// which this node is not a member.
+    removed_by: Option<(u64, usize)>,
     /// Term and time of the last message from a leader.
     leader_contact: Option<(u64, u64)>,
     /// When this leader was elected, and last heard from each member.
@@ -226,13 +251,22 @@ impl MultiRaft {
     }
 
     /// Hosts a replica of `range`: what the database has of it, or a new one,
-    /// whose first members are `members`.
+    /// whose first members are `members`. Only once: a replica that was
+    /// removed since is not made again. It would have forgotten what it voted
+    /// and acknowledged.
     pub fn open(&mut self, range: RangeId, bounds: Bounds, members: &[NodeId]) -> Result<()> {
         let disk = match RangeDisk::load(&self.db, range)? {
             Some(disk) => disk,
             None => {
+                // The highest id is no range; its keys are for the node.
+                let node = RangeStore::new(self.db.clone(), RangeId::MAX);
+                let opened = [b"opened".as_slice(), &range.to_be_bytes()].concat();
+                if node.get(&opened)?.is_some() {
+                    return Ok(());
+                }
                 let disk = RangeDisk::new(self.db.clone(), range, bounds);
                 disk.create()?;
+                node.write_batch(vec![(opened, vec![])], vec![])?;
                 disk
             }
         };
@@ -271,6 +305,10 @@ impl MultiRaft {
             disk: Arc::new(disk),
             core,
             election_at: self.now + self.rng.gen_range(ELECTION_TICKS),
+            hosted_at: self.now,
+            adding_since: 0,
+            asked_at: 0,
+            removed_by: None,
             leader_contact: None,
             leader_since: 0,
             heard: HashMap::new(),
@@ -286,6 +324,51 @@ impl MultiRaft {
     /// The ranges with a replica here.
     pub fn descriptors(&self) -> Vec<Descriptor> {
         self.ranges.values().map(|r| r.disk.descriptor()).collect()
+    }
+
+    /// The members of a range as its replica here knows them, and whether no
+    /// change of them is under way.
+    fn members_of(&self, range: RangeId) -> (Vec<NodeId>, bool) {
+        let Some(replica) = self.ranges.get(&range) else {
+            return (vec![], false);
+        };
+        let core = &replica.core;
+        let mut members: Vec<NodeId> = core.cluster_config.all_members().into_keys().collect();
+        members.sort();
+        let simple = matches!(core.cluster_config, ClusterConfiguration::Simple { .. });
+        let idle = matches!(core.config_change_state, ConfigChangeState::None);
+        let committed = core.config_index() <= core.commit_index;
+        (members, simple && idle && committed)
+    }
+
+    /// Whether there is no replica on this disk.
+    pub fn is_empty(db: &Arc<DB>) -> Result<bool> {
+        Ok(ranges_on_disk(db)?.is_empty())
+    }
+
+    /// A number that this disk got when it was first used, and keeps.
+    pub fn disk_id(db: &Arc<DB>) -> Result<u64> {
+        let node = RangeStore::new(db.clone(), RangeId::MAX);
+        if let Some(bytes) = node.get(b"disk")? {
+            let bytes = bytes.try_into().ok().context("Corrupted disk id")?;
+            return Ok(u64::from_be_bytes(bytes));
+        }
+        let id: u64 = rand::random();
+        node.write_batch(vec![(b"disk".to_vec(), id.to_be_bytes().to_vec())], vec![])?;
+        Ok(id)
+    }
+
+    /// Writes down that the node `other` has the disk `disk`, unless it had
+    /// another one: whether it may take part (formal/tla/DiskId.tla). It is on
+    /// disk when this returns.
+    pub fn meet(db: &Arc<DB>, other: NodeId, disk: u64) -> Result<bool> {
+        let node = RangeStore::new(db.clone(), RangeId::MAX);
+        let met = [b"met".as_slice(), &(other as u64).to_be_bytes()].concat();
+        if let Some(known) = node.get(&met)? {
+            return Ok(known == disk.to_be_bytes());
+        }
+        node.write_batch(vec![(met, disk.to_be_bytes().to_vec())], vec![])?;
+        Ok(true)
     }
 
     /// The range here that has all of `keys`.
@@ -334,6 +417,18 @@ impl MultiRaft {
                     .entry(range)
                     .or_default()
                     .push((id, term, command)),
+                Input::Members { range, members } => {
+                    if let Some(replica) = self.ranges.get_mut(&range) {
+                        touched.insert(range);
+                        let store = replica.store(&self.db, &round);
+                        replica.want_members(&members, self.now, &store);
+                    }
+                }
+                Input::Transfer { range, to } => {
+                    if let Some(replica) = self.ranges.get(&range) {
+                        replica.transfer(range, to, &mut out);
+                    }
+                }
                 Input::Read { id, range } => {
                     touched.insert(range);
                     match self.ranges.get_mut(&range) {
@@ -397,6 +492,17 @@ impl MultiRaft {
             if ticks > 0 || touched.contains(range) {
                 replica.apply(&mut out, &mut made)?;
             }
+        }
+        let gone: Vec<RangeId> = self
+            .ranges
+            .iter()
+            .filter(|(_, r)| ticks > 0 && r.is_removed(self.now))
+            .map(|(range, _)| *range)
+            .collect();
+        for range in gone {
+            tracing::info!("Node {} deletes its replica of range {range}", self.id);
+            let replica = self.ranges.remove(&range).expect("listed above");
+            replica.disk.destroy()?;
         }
         for (range, leads) in made {
             self.host_made(range)?;
@@ -491,6 +597,7 @@ impl Replica {
     ) -> Result<()> {
         let reply = match m.message {
             RpcMessage::RequestVote(args) => {
+                self.tell_if_removed((m.range, m.to, m.from), out);
                 let leader_recent = self.core.role == Role::Leader
                     || self.leader_contact.is_some_and(|(term, at)| {
                         term == self.core.current_term && now < at + ELECTION_TICKS.start
@@ -538,7 +645,24 @@ impl Replica {
                 self.core.handle_vote_reply(&reply, store);
                 None
             }
+            RpcMessage::AppendEntriesResponse(_) if !self.members().contains(&m.from) => {
+                // It asks whether it was removed (`ask_if_removed`).
+                self.tell_if_removed((m.range, m.to, m.from), out);
+                None
+            }
+            RpcMessage::Removed { at, splits } => {
+                // A split in its log may count on this node for the majority
+                // that has the new range: it comes first.
+                if let Some((index, _)) = self.last_held(splits) {
+                    self.core.commit_index = self.core.commit_index.max(index);
+                }
+                self.removed_by = self.removed_by.max(Some((at.1, at.0)));
+                None
+            }
             RpcMessage::AppendEntriesResponse(reply) => {
+                if !reply.success && reply.match_index == 0 && reply.read_round == 0 {
+                    self.has_nothing(m.from, now);
+                }
                 self.core.handle_append_reply(&reply, store);
                 self.heard_member(m.from, reply.term, reply.read_round, now);
                 self.core.advance_commit();
@@ -549,7 +673,15 @@ impl Replica {
                 self.heard_member(m.from, reply.term, reply.read_round, now);
                 None
             }
-            RpcMessage::TimeoutNow(_) | RpcMessage::TimeoutNowResponse(_) => None,
+            RpcMessage::TimeoutNow(args) => {
+                let (_, vote) = self.core.handle_timeout_now(&args, store);
+                if let Some(args) = vote {
+                    self.restart_election_timer(now, rng);
+                    self.ask_votes(m.range, args, out);
+                }
+                None
+            }
+            RpcMessage::TimeoutNowResponse(_) => None,
         };
         if let Some(message) = reply {
             out.push(Output::Send(RangeMessage {
@@ -569,18 +701,20 @@ impl Replica {
     /// would drop this node's copy of the keys that moved, which counted for
     /// the majority that committed it (formal/tla/SplitQuorum.tla).
     fn committed_by(&self, args: &InstallSnapshotArgs) -> Result<Option<(usize, u64)>> {
-        let first = self.core.last_included_index;
+        let mut committed = descriptor_of(&args.data)?.splits;
+        committed.push((args.last_included_index, args.last_included_term));
+        Ok(self.last_held(committed))
+    }
+
+    /// The last one of these entries, by index and term, that is in this
+    /// replica's log and not applied yet.
+    fn last_held(&self, entries: Vec<(usize, u64)>) -> Option<(usize, u64)> {
         let holds = |&(index, term): &(usize, u64)| {
             index > self.applied
                 && index <= self.core.last_log_index()
-                && self.core.log[index - first].term == term
+                && self.core.term_at(index) == term
         };
-        let own = (args.last_included_index, args.last_included_term);
-        if holds(&own) {
-            return Ok(Some(own));
-        }
-        let splits = descriptor_of(&args.data)?.splits;
-        Ok(splits.into_iter().rev().find(holds))
+        entries.into_iter().rev().find(holds)
     }
 
     fn heard_leader(&mut self, term: u64, now: u64, rng: &mut StdRng) {
@@ -643,21 +777,163 @@ impl Replica {
             {
                 self.restart_election_timer(now, rng);
             }
+            if self.core.role == Role::Leader {
+                let promoted = self.core.promote_if_caught_up(store)?;
+                if !promoted && now > self.adding_since + CATCH_UP_TICKS {
+                    self.core.abandon_add();
+                }
+                self.core.finalize_if_committed(store)?;
+            }
         } else if now >= self.election_at && self.core.is_voter() {
             self.restart_election_timer(now, rng);
             if let Some(args) = self.core.start_election(store)? {
-                for to in self.members() {
-                    out.push(Output::Send(RangeMessage {
-                        range,
-                        from: self.core.id,
-                        to,
-                        message: RpcMessage::RequestVote(args.clone()),
-                    }));
-                }
+                self.ask_votes(range, args, out);
             }
         }
+        self.ask_if_removed(range, now, out);
         self.leadership_changed(now, out);
         Ok(())
+    }
+
+    fn ask_votes(&self, range: RangeId, args: RequestVoteArgs, out: &mut Vec<Output>) {
+        for to in self.members() {
+            out.push(Output::Send(RangeMessage {
+                range,
+                from: self.core.id,
+                to,
+                message: RpcMessage::RequestVote(args.clone()),
+            }));
+        }
+    }
+
+    /// Takes the next step to the members `wanted`, unless one is under way.
+    fn want_members(&mut self, wanted: &[NodeId], now: u64, store: &RoundStore) {
+        let has = self.core.cluster_config.all_members();
+        let missing: HashMap<NodeId, String> = wanted
+            .iter()
+            .filter(|n| !has.contains_key(n))
+            .map(|n| (*n, address(*n)))
+            .collect();
+        let extra: Vec<NodeId> = has.into_keys().filter(|n| !wanted.contains(n)).collect();
+        // Refused if another change is under way.
+        let begun = if !missing.is_empty() {
+            // Not for one under way: it could never be given up.
+            let begun = self.core.begin_add(missing, now);
+            if begun.is_ok() {
+                self.adding_since = now;
+            }
+            begun
+        } else if !extra.is_empty() {
+            self.core.begin_remove(&extra, store)
+        } else {
+            return;
+        };
+        if let Err(e) = begun {
+            tracing::debug!("The members of a range stay for now: {e}");
+        }
+    }
+
+    /// The member `from` says that it has no replica (`meet_unknown`). It can have
+    /// acknowledged entries before, as one that was being added, and deleted
+    /// them since because it heard nothing more. It needs a snapshot.
+    fn has_nothing(&mut self, from: NodeId, now: u64) {
+        let Some(i) = self.members().iter().position(|n| *n == from) else {
+            return;
+        };
+        if self.core.role == Role::Leader && self.core.match_index[i] > 0 {
+            self.core.match_index[i] = 0;
+            self.core.next_index[i] = self.core.last_included_index.max(1);
+            if let Some(progress) = self.core.catch_up_progress.get_mut(&from) {
+                *progress = CatchUpProgress::new(now);
+            }
+        }
+    }
+
+    fn transfer(&self, range: RangeId, to: NodeId, out: &mut Vec<Output>) {
+        let peer = self.members().iter().position(|n| *n == to);
+        let ready = peer.is_some_and(|i| self.core.match_index[i] == self.core.last_log_index());
+        if self.core.role == Role::Leader && ready {
+            out.push(Output::Send(RangeMessage {
+                range,
+                from: self.core.id,
+                to,
+                message: RpcMessage::TimeoutNow(TimeoutNowArgs {
+                    term: self.core.current_term,
+                    sender_id: self.core.id,
+                }),
+            }));
+        }
+    }
+
+    /// A replica that is not a member by an entry in its log, and does not know
+    /// whether that is committed, does not campaign, and nobody talks to it. It
+    /// asks the members, with a refusal of nothing.
+    fn ask_if_removed(&mut self, range: RangeId, now: u64, out: &mut Vec<Output>) {
+        let member = self.core.cluster_config.all_members();
+        let heard = self.leader_contact.map_or(0, |(_, at)| at);
+        let since = heard.max(self.hosted_at).max(self.asked_at);
+        if member.contains_key(&self.core.id)
+            || self.core.config_index() <= self.core.commit_index
+            || now <= since + REMOVED_TICKS
+        {
+            return;
+        }
+        self.asked_at = now;
+        for to in member.into_keys() {
+            let reply = AppendEntriesReply {
+                term: self.core.current_term,
+                success: false,
+                match_index: 0,
+                peer_id: self.core.id,
+                read_round: 0,
+            };
+            out.push(Output::Send(RangeMessage {
+                range,
+                from: self.core.id,
+                to,
+                message: RpcMessage::AppendEntriesResponse(reply),
+            }));
+        }
+    }
+
+    /// Tells a node that is not a member so. Any member can: that a configuration
+    /// is committed stays true. The node may know only members that do not lead.
+    fn tell_if_removed(&self, (range, from, to): (RangeId, NodeId, NodeId), out: &mut Vec<Output>) {
+        // As of what is applied, like the splits.
+        let applied = self.applied;
+        if !self.members().contains(&to) && self.core.config_index() <= applied {
+            out.push(Output::Send(RangeMessage {
+                range,
+                from,
+                to,
+                message: RpcMessage::Removed {
+                    at: (applied, self.core.term_at(applied)),
+                    splits: self.disk.descriptor().splits,
+                },
+            }));
+        }
+    }
+
+    /// Whether this replica was removed from the range and can be deleted.
+    ///
+    /// The committed configuration, which is the last one in its log, does not
+    /// have it. Or it was told so, and the last one in its log cannot be
+    /// committed any more, or is not later than what it was told of. So no majority counts it, unless it has become a member again
+    /// since, and does not know. Then the leader is adding it or has just added
+    /// it, and what it acknowledged as a non-voting replica did not count. A
+    /// leader that adds it talks to it, so it also waits for silence, not to
+    /// throw away its work.
+    fn is_removed(&self, now: u64) -> bool {
+        let member = self.core.cluster_config.all_members();
+        let heard = self.leader_contact.map_or(0, |(_, at)| at);
+        let index = self.core.config_index();
+        let knows = !member.contains_key(&self.core.id) && index <= self.core.commit_index;
+        let told = self
+            .removed_by
+            .is_some_and(|(term, by)| by >= index || term > self.core.term_at(index));
+        self.core.role != Role::Leader
+            && (told || knows)
+            && now > heard.max(self.hosted_at) + REMOVED_TICKS
     }
 
     /// The other members, as RaftCore lists them.
@@ -687,7 +963,17 @@ impl Replica {
             if !due && (!behind || self.in_flight.contains(&to)) {
                 continue;
             }
-            let (message, again) = match self.core.replication_for(i) {
+            // From its first entry a log is of no use to a node that has no
+            // replica: only a snapshot says what the range is.
+            let next = match self.core.replication_for(i) {
+                Replication::AppendEntries(args)
+                    if args.prev_log_index == 0 && self.applied > 0 =>
+                {
+                    Replication::Snapshot
+                }
+                next => next,
+            };
+            let (message, again) = match next {
                 Replication::Nothing => continue,
                 Replication::AppendEntries(args) => {
                     (RpcMessage::AppendEntries(args), HEARTBEAT_TICKS)
@@ -760,7 +1046,13 @@ impl Replica {
                     self.disk.apply(index, None)?;
                     result = Err(Refusal::RangeChanged);
                 }
-                Command::NoOp | Command::Membership(_) => self.disk.apply(index, None)?,
+                Command::NoOp => self.disk.apply(index, None)?,
+                Command::Membership(change) => {
+                    let change = change.clone();
+                    self.disk.apply(index, None)?;
+                    // It may step down, which is a write of its own.
+                    self.core.apply_membership(&change, index, &*self.disk);
+                }
             }
             self.applied = index;
             if let Some(id) = self.proposals.remove(&index) {

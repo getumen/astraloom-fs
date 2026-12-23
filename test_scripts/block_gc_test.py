@@ -21,7 +21,7 @@ import botocore
 ENDPOINT = os.environ.get("S3_ENDPOINT", "http://localhost:9000")
 # "/g..." is served by shard 1, "/z..." by shard 2.
 BUCKET = f"gc-{uuid.uuid4().hex[:8]}"
-MASTER = "dfs-master1-shard1"
+MASTER = "dfs-master1"
 # The container's environment gives dfs_cli the admin certificate (mutual
 # TLS); internal addresses are host:port.
 CLI = ["docker", "exec", MASTER, "/app/dfs_cli", "--master", "localhost:50051",

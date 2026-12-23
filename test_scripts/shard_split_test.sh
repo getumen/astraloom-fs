@@ -25,7 +25,7 @@ fail() {
     exit 1
 }
 
-COMPOSE="docker compose -f docker-compose.yml -f test_scripts/compose/standby-shard.override.yml"
+COMPOSE="docker compose -f docker-compose.shards.yml -f test_scripts/compose/standby-shard.override.yml"
 CLI=(/app/dfs_cli --config-servers config-server:50050)
 CLIENT=dfs-master1-shard1 # any container with dfs_cli; routing uses the ShardMap
 trap '$COMPOSE down -v >/dev/null 2>&1 || true' EXIT
@@ -34,7 +34,7 @@ echo "=== Shard split test ==="
 $COMPOSE down -v >/dev/null 2>&1 || true
 $COMPOSE build master1-shard3 >/dev/null # same image as the other Masters (cached)
 $COMPOSE up -d --no-build --force-recreate
-wait_default_cluster
+wait_shards_cluster
 wait_raft_leader 8093
 for i in $(seq 1 60); do
     [ "$(curl -s https://localhost:8080/shards | jq '.shards | length')" -eq 3 ] && break

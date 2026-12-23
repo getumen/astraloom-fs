@@ -21,7 +21,7 @@ pass() { echo -e "${GREEN}✓ $1${NC}"; }
 fail() { echo -e "${RED}✗ $1${NC}"; exit 1; }
 info() { echo -e "${YELLOW}  $1${NC}"; }
 
-MASTER_CONTAINER="dfs-master1-shard1"
+MASTER_CONTAINER="dfs-master1"
 CLI=(docker exec "$MASTER_CONTAINER" /app/dfs_cli --master localhost:50051)
 FILE=/conv/data.bin
 WORK=$(mktemp -d)
@@ -42,6 +42,10 @@ echo "🧪 EC conversion test"
 echo "====================="
 
 export COLD_THRESHOLD_SECS=0 EC_THRESHOLD_SECS=0 EC_DATA_SHARDS=2 EC_PARITY_SHARDS=1 TIERING_SCAN_INTERVAL_SECS=5
+# The replicas are garbage once the block is converted.
+export GC_GRACE_SECS=5 GC_INTERVAL_SECS=2
+# Versions that were replaced are not kept, or their blocks would be, too.
+export VERSION_KEEP_SECS=0
 docker compose -f docker-compose.yml down -v 2>/dev/null || true
 docker compose -f docker-compose.yml up -d --no-build
 echo "Waiting for cluster to be ready (20s)..."

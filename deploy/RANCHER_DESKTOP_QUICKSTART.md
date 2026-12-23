@@ -26,7 +26,6 @@ helm install rust-hadoop ./deploy/helm/rust-hadoop \
   --set monitoring.enabled=false \
   --set configserver.storage.storageClassName=local-path \
   --set metaserver.storage.storageClassName=local-path \
-  --set metaserverShard2.storage.storageClassName=local-path \
   --set chunkserver.storage.storageClassName=local-path \
   --set chunkserver.replicaCount=3
 
@@ -44,7 +43,8 @@ rust-hadoop-chunkserver-1             1/1     Running
 rust-hadoop-chunkserver-2             1/1     Running
 rust-hadoop-configserver-0            1/1     Running
 rust-hadoop-metaserver-0              1/1     Running
-rust-hadoop-metaserver-shard2-0       1/1     Running
+rust-hadoop-metaserver-1              1/1     Running
+rust-hadoop-metaserver-2              1/1     Running
 rust-hadoop-s3server-<hash>           1/1     Running
 ```
 

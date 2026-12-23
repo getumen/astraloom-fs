@@ -64,7 +64,8 @@ pub fn prepare(
     let refusal = match reader.file(from)? {
         None => format!("Source file not found: {from}"),
         Some(_) if from == to => DESTINATION_EXISTS.to_string(),
-        Some(_) if reader.held(from)? => PATH_LOCKED_ERROR.to_string(),
+        // For now only: what holds it is ended, and the request comes again.
+        Some(_) if reader.held(from)? => return answered(Err(PATH_LOCKED_ERROR.to_string())),
         Some(file) => {
             let to = to.to_string();
             let moving = Moving { to, file };
@@ -172,10 +173,15 @@ pub async fn rename(
         to: to.to_string(),
         id: id.clone(),
     };
-    match steps.run(prepare).await? {
-        Done::Prepared(Prepared::Answered(answer)) => Ok(answer),
-        Done::Prepared(Prepared::Locked(moving)) => resolve(steps, from, id, moving).await,
+    let prepared = free(steps, prepare, |done| match done {
+        Done::Prepared(Prepared::Answered(Err(e))) => Ok(Err(e)),
+        Done::Prepared(prepared) => Ok(Ok(prepared)),
         other => Err(step::unexpected(other)),
+    });
+    match prepared.await? {
+        Err(e) => Ok(Err(e)),
+        Ok(Prepared::Answered(answer)) => Ok(answer),
+        Ok(Prepared::Locked(moving)) => resolve(steps, from, id, moving).await,
     }
 }
 

@@ -15,7 +15,7 @@ echo "================================"
 cleanup() {
     echo ""
     echo "🧹 Cleaning up..."
-    docker compose down -v 2>/dev/null || true
+    docker compose -f docker-compose.shards.yml down -v 2>/dev/null || true
     if [ -f "docker-compose.toxiproxy-sharded.yml" ]; then
         docker compose -f docker-compose.toxiproxy-sharded.yml down -v 2>/dev/null || true
     fi
@@ -35,7 +35,7 @@ free_port 9000
 
 # Start the cluster
 echo "Starting cluster..."
-docker compose up -d --no-build
+docker compose -f docker-compose.shards.yml up -d --no-build
 
 echo "Waiting for cluster to stabilize (20s)..."
 sleep 20
