@@ -321,6 +321,23 @@ pub enum RpcMessage<C> {
     Removed {
         at: (usize, u64),
         splits: Vec<(usize, u64)>,
+        /// The range has merged into this one.
+        into: Option<u64>,
+        /// From the leader, for this `AskRemoved`.
+        answers: Option<u64>,
+    },
+    /// Of `MultiRaft` only: a replica that may have been removed, or be on its way
+    /// to become a member, asks the leader. `question` is a random number; who
+    /// does not lead passes it on, once.
+    AskRemoved {
+        question: u64,
+        passed_on: bool,
+    },
+    /// Of `MultiRaft` only: the leader is to give up merging its right
+    /// neighbour `right`, as of the entry `freeze` of that one.
+    GiveUp {
+        right: u64,
+        freeze: usize,
     },
 }
 
@@ -937,6 +954,15 @@ impl<C: Entry> RaftCore<C> {
         self.cluster_config.all_members().contains_key(&self.id)
     }
 
+    /// Whether this node campaigns: also if the last configuration in its log
+    /// does not have it, but that is not known to be committed, and the one
+    /// before does (dissertation, 4.2.2). It may be the only one that has the
+    /// entry; then it gives nobody its vote. Its own does not count.
+    pub fn may_campaign(&self) -> bool {
+        let known = || self.config_at(self.commit_index).all_members();
+        self.is_voter() || known().contains_key(&self.id)
+    }
+
     /// Takes the flag set when this node became leader.
     pub fn take_elected(&mut self) -> bool {
         std::mem::take(&mut self.elected)
@@ -988,13 +1014,13 @@ impl<C: Entry> RaftCore<C> {
         store: &S,
     ) -> Result<Option<RequestVoteArgs>> {
         anyhow::ensure!(
-            self.is_voter(),
+            self.may_campaign(),
             "Node {} is not a voter of its configuration",
             self.id
         );
         let args = self.campaign(store, false);
         // Check if this is a single-node cluster
-        if self.cluster_config.all_members().len() == 1 {
+        if self.cluster_config.all_members().len() == 1 && self.is_voter() {
             self.become_leader(store);
             return Ok(None);
         }
@@ -2837,7 +2863,8 @@ impl<M: StateMachine> RaftNode<M> {
             Role::Follower | Role::Candidate => {
                 // A node removed from the configuration, or not added yet,
                 // does not campaign.
-                if self.last_election_time.elapsed() > self.election_timeout && self.core.is_voter()
+                if self.last_election_time.elapsed() > self.election_timeout
+                    && self.core.may_campaign()
                 {
                     self.start_election().await?;
                 }
@@ -3495,7 +3522,11 @@ impl<M: StateMachine> RaftNode<M> {
                 );
                 Ok(RpcMessage::TimeoutNowResponse(reply))
             }
-            RpcMessage::Removed { .. } => anyhow::bail!("a message for MultiRaft"),
+            RpcMessage::Removed { .. }
+            | RpcMessage::AskRemoved { .. }
+            | RpcMessage::GiveUp { .. } => {
+                anyhow::bail!("a message for MultiRaft")
+            }
         }
     }
 

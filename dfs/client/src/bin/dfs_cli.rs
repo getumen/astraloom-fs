@@ -423,17 +423,9 @@ async fn main() -> anyhow::Result<()> {
             println!("Restored {path} to version {generation}");
         }
         Commands::Nodes => {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
             for node in client.list_nodes().await? {
-                println!(
-                    "{}\t{}\track {:?}\t{} ranges\tleads {}\tseen at {} ms{}",
-                    node.id,
-                    node.url,
-                    node.rack,
-                    node.replicas,
-                    node.leads,
-                    node.last_seen_ms,
-                    if node.draining { "\tdraining" } else { "" }
-                );
+                println!("{}", describe_node(&node, now.as_millis() as u64));
             }
         }
         Commands::Drain { id, undo } => {
@@ -987,6 +979,23 @@ fn run_offline(command: Commands) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A line of `nodes`. A Master writes about itself every few seconds; what a
+/// silent one wrote last is not true any more. It stays in the list, because
+/// its id must not be used again with another disk.
+fn describe_node(node: &dfs_client::dfs::MasterNode, now_ms: u64) -> String {
+    let silent = now_ms.saturating_sub(node.last_seen_ms) / 1000;
+    let state = if silent > 30 {
+        format!("silent for {silent} s")
+    } else {
+        format!("{} ranges\tleads {}", node.replicas, node.leads)
+    };
+    let draining = if node.draining { "\tdraining" } else { "" };
+    format!(
+        "{}\t{}\track {:?}\t{state}{draining}",
+        node.id, node.url, node.rack
+    )
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1015,5 +1024,29 @@ mod tests {
     fn test_parse_s3_url_empty_bucket() {
         // "s3:///key" has empty bucket
         assert!(super::parse_s3_url("s3:///key").is_err());
+    }
+
+    #[test]
+    fn a_silent_master_does_not_show_what_it_had() {
+        let node = dfs_client::dfs::MasterNode {
+            id: 3,
+            url: "https://m3".to_string(),
+            last_seen_ms: 1_000_000,
+            draining: false,
+            replicas: 5,
+            leads: 2,
+            rack: "a".to_string(),
+        };
+        let line = |now| super::describe_node(&node, now);
+        assert_eq!(
+            line(1_010_000),
+            "3\thttps://m3\track \"a\"\t5 ranges\tleads 2"
+        );
+        assert_eq!(
+            line(1_300_000),
+            "3\thttps://m3\track \"a\"\tsilent for 300 s"
+        );
+        // The clocks differ a little.
+        assert_eq!(line(999_000), line(1_010_000));
     }
 }

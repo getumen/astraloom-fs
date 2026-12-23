@@ -302,7 +302,7 @@ done
 
 java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers auto -metadir "$tmp/RaftRemoval" \
     -config "$root/formal/tla/RaftRemoval.cfg" "$root/formal/tla/RaftRemoval.tla"
-for model in RangeSplit SplitSnapshots SplitQuorum SplitQuorum-Removed RequestRecord RenameLock RenameLock-Opposite BucketClose CopyNames DiskId RangeMerge; do
+for model in RangeSplit SplitSnapshots SplitQuorum SplitQuorum-Removed RequestRecord RenameLock RenameLock-Opposite BucketClose CopyNames DiskId RangeMerge RecoverAlone; do
     java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/$model" \
         -config "$root/formal/tla/$model.cfg" "$root/formal/tla/${model%%-*}.tla"
 done
@@ -312,14 +312,16 @@ for variant in "RangeSplit-NoVersion:12:Invariant RightState is violated" "Range
     "RequestRecord-NoFloor:12:Invariant AppliedOnce is violated" "RequestRecord-FloorLeftBehind:12:Invariant AppliedOnce is violated" \
     "RequestRecord-DropAbove:12:Invariant AppliedOnce is violated" "RequestRecord-BelowFloor:12:Invariant OwnGeneration is violated" "RequestRecord-NoTombstone:12:Invariant OwnGeneration is violated" \
     "RenameLock-NoLock:12:Invariant NothingBack is violated" "RenameLock-DropDecision:12:Invariant OnePlace is violated" \
-    "RenameLock-NoFloor:12:Invariant NothingBack is violated" "RenameLock-DeleteFirst:12:Invariant NothingLost is violated" \
+    "RenameLock-NoFloor:12:Invariant NothingBack is violated" "RenameLock-Refuses:13:Action property Refusals is violated" "RenameLock-DeleteFirst:12:Invariant NothingLost is violated" \
     "BucketClose-CheckFirst:12:Invariant NoOrphans is violated" "BucketClose-KeepStaged:12:Invariant NoOrphans is violated" \
     "BucketClose-NoIds:12:Invariant NoOrphans is violated" \
     "CopyNames-AnyCopy:12:Invariant Held is violated" "CopyNames-LastName:12:Invariant Held is violated" \
     "CopyNames-AnyVersion:12:Invariant Held is violated" \
     "DiskId-Majority:12:Invariant Remembers is violated" "DiskId-Forgets:12:Invariant Remembers is violated" "DiskId-Begins:12:Invariant NeverBegins is violated" \
+    "RecoverAlone-Three:12:Invariant NothingLost is violated" "RecoverAlone-Known:12:Invariant NothingLost is violated" \
+    "RecoverAlone-Both:12:Invariant NothingLost is violated" "RecoverAlone-Happens:12:Invariant NeverAlone is violated" \
     "RangeMerge-Majority:12:Invariant NothingLost is violated" "RangeMerge-ThawFirst:12:Invariant OneOwner is violated" \
-    "RangeMerge-Forgets:12:Invariant OneOwner is violated" "RangeMerge-Happens:12:Invariant NeverMerges is violated" \
+    "RangeMerge-Forgets:12:Invariant OneOwner is violated" "RangeMerge-Reads:12:Invariant NoOldReads is violated" "RangeMerge-Happens:12:Invariant NeverMerges is violated" \
     "RaftRemoval-Start:12:Invariant NotBegun is violated" "RaftRemoval-AsFirst:12:Invariant ElectionSafety is violated" "RaftRemoval-Votes:12:Invariant ElectionSafety is violated" \
     "RaftRemoval-Earlier:12:Invariant OnAMajority is violated" \
     "SplitQuorum-Delete:12:Invariant OnAMajority is violated" "SplitQuorum-Jump:12:Invariant OnAMajority is violated" "SplitQuorum-LastOnly:12:Invariant OnAMajority is violated"; do

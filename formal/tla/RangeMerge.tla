@@ -23,6 +23,9 @@
      and a Merge is for a version. One that is proposed after that for the same
      freeze is then taken. This was the first design.
 
+   - RefuseReads = FALSE: a frozen range answers reads. Its leader can still
+     have a majority when the left range takes new writes for its keys.
+
    Entries that would change nothing when they are applied (a write to a frozen
    range, a Merge that was given up) are left out of the logs.
 
@@ -31,7 +34,7 @@
    proposed before does anything. *)
 EXTENDS Integers, Sequences, FiniteSets, TLC
 
-CONSTANTS Nodes, MaxWrites, MaxFreezes, AllApplied, GiveUpFirst, Remembered
+CONSTANTS Nodes, MaxWrites, MaxFreezes, AllApplied, GiveUpFirst, Remembered, RefuseReads
 
 VARIABLES
     right,     \* its committed log: "w" (a write), "freeze", "thaw"
@@ -169,6 +172,18 @@ NothingLost == \A n \in Nodes : merged[n] # -1 => merged[n] = answered
 
 \* What is merged takes no writes of its own any more.
 OneOwner == LNow.has => RNow.frozen
+
+\* A node that leads the right range and has applied its log, with a majority
+\* that confirms it, answers reads.
+Answers(n) ==
+    /\ merged[n] = -1
+    /\ RightWorks
+    /\ rApplied[n] = Len(right)
+    /\ ~(RefuseReads /\ Right(rApplied[n]).frozen)
+
+\* It does not once a node has taken the range in, and can write to its keys.
+NoOldReads ==
+    (\E m \in Nodes : merged[m] # -1) => \A n \in Nodes : ~Answers(n)
 
 \* A merge can happen: violated on purpose (RangeMerge-Happens.cfg).
 NeverMerges == \E n \in Nodes : merged[n] = -1

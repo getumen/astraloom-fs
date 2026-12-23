@@ -6,6 +6,10 @@
       where. A locked path takes no other change, and its readers wait.
    2. Place, at the destination: take the file in, or refuse to because there
       is one, and record the decision beside it. This decides the rename.
+      If the file there is locked by another rename, that one may be decided,
+      and only its Finish be missing: then the file is gone already. So ask
+      its destination first (Ask). If it was decided, it is finished, and this
+      Place comes again; if not, there is a file.
    3. Finish, at the source: delete the file or not, as was decided, unlock,
       and record the answer to the client.
 
@@ -23,13 +27,14 @@
    - KeepDecision = FALSE: a decision goes although the source is locked.
    - Refuse = FALSE: a Place is not compared with the floor.
    - DeleteFirst = TRUE: the source is deleted before the decision.
+   - AskFirst = FALSE: a Place refuses although the file there is locked.
 
    Not modelled: generations and moves of the paths between ranges
    (RequestRecord.tla), locations of blocks, and failures of the leader, which
    lose a batch or not (KvPropose.tla): each step may simply not happen. *)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS MaxStamp, Opposite, Lock, KeepDecision, Refuse, DeleteFirst
+CONSTANTS MaxStamp, Opposite, Lock, KeepDecision, Refuse, DeleteFirst, AskFirst
 
 Tx == {"t1", "t2"}
 Paths == {"a", "b"}
@@ -49,14 +54,24 @@ VARIABLES
     final,     \* per rename: every answer there was
     placed,    \* per rename: how often its file was placed
     gone,      \* contents that were overwritten or deleted
-    put, del
+    put, del,
+    undecided, \* renames t for which the other one, which locks the file at the
+               \* destination of t, was found to be undecided after t was asked
+    was        \* renames t with a file at their destination at some time since
 
-vars == <<file, lock, floor, stamp, asked, decision, told, answer, final,
-          placed, gone, put, del>>
+svars == <<file, lock, floor, stamp, asked, decision, told, answer, final,
+           placed, gone, put, del>>
+vars == <<svars, undecided, was>>
 
 Free == [tx |-> "none", file |-> "none"]
 Unlocked(p) == Lock => lock[p] = Free
 Drop(p) == gone \cup ({file[p]} \ {"none"})
+Asked(t) == \E m \in asked : m[1] = t
+
+\* What a path has: a file that a decided rename moves is not there any more.
+There(p) ==
+    /\ file[p] # "none"
+    /\ lock[p] # Free => decision[lock[p].tx] # "ok"
 
 Init ==
     /\ file = [p \in Paths |-> IF p = "a" THEN "v1" ELSE "none"]
@@ -72,6 +87,8 @@ Init ==
     /\ gone = {}
     /\ put = FALSE
     /\ del = FALSE
+    /\ undecided = {}
+    /\ was = {}
 
 Send(t) ==
     /\ stamp[t] = 0
@@ -112,7 +129,8 @@ Place(t) ==
                 /\ file' = [file EXCEPT ![d] = m[2]]
                 /\ UNCHANGED gone
                 /\ placed' = [placed EXCEPT ![t] = @ + 1]
-           ELSE /\ decision' = [decision EXCEPT ![t] = "no"]
+           ELSE /\ AskFirst /\ lock[d] # Free => t \in undecided
+                /\ decision' = [decision EXCEPT ![t] = "no"]
                 /\ told' = told \cup {<<t, "no">>}
                 /\ UNCHANGED <<file, placed, gone>>
     /\ UNCHANGED <<lock, floor, stamp, asked, answer, final, put, del>>
@@ -166,13 +184,28 @@ Delete ==
     /\ del' = TRUE
     /\ UNCHANGED <<lock, floor, stamp, asked, decision, told, answer, final, placed, put>>
 
-Next ==
+Ask(t) ==
+    LET l == lock[Dst(t)] IN
+    /\ Asked(t)
+    /\ l # Free
+    /\ decision[l.tx] = "none"
+    /\ undecided' = undecided \cup {t}
+    /\ UNCHANGED svars
+
+Changes ==
     \/ Put \/ Delete
     \/ \E p \in Paths : Raise(p)
     \/ \E t \in Tx : Send(t) \/ Prepare(t) \/ Place(t) \/ Finish(t)
                      \/ DropAnswer(t) \/ DropDecision(t)
 
-Spec == Init /\ [][Next]_vars /\ \A t \in Tx : WF_vars(Place(t)) /\ WF_vars(Finish(t))
+Next ==
+    /\ \/ Changes /\ UNCHANGED undecided
+       \/ \E t \in Tx : Ask(t)
+    /\ was' = {t \in Tx : Asked(t)' /\ (t \in was \/ There(Dst(t))')}
+
+Spec == Init /\ [][Next]_vars
+             /\ \A t \in Tx : WF_vars(Next /\ Place(t)) /\ WF_vars(Next /\ Finish(t))
+                              /\ WF_vars(Next /\ Ask(t))
 
 Contents == {"v1"} \cup (IF put THEN {"v2"} ELSE {})
 Shown == {p \in Paths : file[p] # "none" /\ lock[p] = Free}
@@ -191,6 +224,10 @@ TrueAnswer == \A t \in Tx :
     /\ Cardinality(final[t]) <= 1
     /\ "ok" \in final[t] => placed[t] = 1
     /\ "no" \in final[t] => placed[t] = 0
+
+\* A rename is refused only if there was a file at its destination.
+Refusals ==
+    [][\A t \in Tx : decision[t] = "none" /\ decision'[t] = "no" => t \in was]_vars
 
 \* A lock does not stay.
 Unlocks == \A p \in Paths : \A t \in Tx : lock[p].tx = t ~> lock[p].tx # t

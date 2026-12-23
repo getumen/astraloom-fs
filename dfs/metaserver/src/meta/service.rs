@@ -6,7 +6,9 @@ use super::step::{Done, Step, Steps};
 use super::*;
 use crate::dfs::master_service_server::MasterService;
 use crate::dfs::*;
-use crate::master::{check_min_replicas, select_servers_rack_aware, NO_SUCH_CONTAINER};
+use crate::master::{
+    check_min_replicas, select_servers_rack_aware, NO_SUCH_CONTAINER, TOO_FEW_REPLICAS,
+};
 use raftstore::multi::node::MultiNode;
 use std::collections::BTreeMap;
 use tonic::{Request, Response, Status};
@@ -29,6 +31,8 @@ pub struct Service<T> {
     /// The name that the ChunkServers know all Masters by.
     pub cluster: String,
     pub min_write_replicas: usize,
+    /// Whether each block of a write has to outlive the loss of any one rack.
+    pub survive_rack_loss: bool,
 }
 
 impl<T> Clone for Service<T> {
@@ -41,8 +45,27 @@ impl<T> Clone for Service<T> {
             address: self.address.clone(),
             cluster: self.cluster.clone(),
             min_write_replicas: self.min_write_replicas,
+            survive_rack_loss: self.survive_rack_loss,
         }
     }
+}
+
+/// Whether at least `readable` of the copies or shards on `servers` are left
+/// when any one rack is lost. A server that is not known does not count, and
+/// one without a rack is one of its own.
+fn outlives_a_rack(
+    servers: &[String],
+    readable: usize,
+    known: &HashMap<String, crate::master::ChunkServerStatus>,
+) -> bool {
+    let rack = |server: &String| {
+        let status = known.get(server)?;
+        let named = !status.rack_id.is_empty();
+        Some(if named { &status.rack_id } else { server }.clone())
+    };
+    let racks: Vec<String> = servers.iter().filter_map(rack).collect();
+    let left = |lost: &String| racks.iter().filter(|r| *r != lost).count();
+    !racks.is_empty() && racks.iter().all(|lost| left(lost) >= readable)
 }
 
 fn unavailable(e: KvError) -> Status {
@@ -96,6 +119,23 @@ impl<T: Steps + 'static> Service<T> {
         Ok(Ok(crate::meta::Reply::Done))
     }
 
+    /// Refuses a write with a replicated block whose copies are all in one rack.
+    /// (An encoded one has all of its shards where `choose_servers` said.)
+    fn check_racks(&self, blocks: &[BlockReport]) -> std::result::Result<(), String> {
+        if !self.survive_rack_loss {
+            return Ok(());
+        }
+        let state = self.keeper.state.lock().expect("Mutex poisoned");
+        let mut copied = blocks.iter().filter(|b| b.shard_blake3.is_empty());
+        match copied.find(|b| !outlives_a_rack(&b.locations, 1, &state.chunk_servers)) {
+            None => Ok(()),
+            Some(block) => Err(format!(
+                "{TOO_FEW_REPLICAS}: block {} has copies in one rack only: {:?}",
+                block.block_id, block.locations
+            )),
+        }
+    }
+
     /// Servers for a new block, by the encoding of its write.
     fn choose_servers(
         &self,
@@ -118,7 +158,14 @@ impl<T: Steps + 'static> Service<T> {
             )));
         }
         let wanted = if encoded { needed } else { COPIES };
-        Ok(select_servers_rack_aware(&servers, wanted))
+        let chosen = select_servers_rack_aware(&servers, wanted);
+        let readable = if encoded { data as usize } else { 1 };
+        if self.survive_rack_loss && !outlives_a_rack(&chosen, readable, &state.chunk_servers) {
+            return Err(Status::unavailable(
+                "A write needs ChunkServers in more racks than are alive",
+            ));
+        }
+        Ok(chosen)
     }
 
     /// One page of the files with a prefix; those that go on with the delimiter
@@ -295,7 +342,9 @@ impl<T: Steps + 'static> MasterService for Service<T> {
         if req.writer_id.is_empty() {
             return Err(Status::invalid_argument("writer_id is required"));
         }
-        let mut answer = match check_min_replicas(&req.blocks, self.min_write_replicas) {
+        let copies = check_min_replicas(&req.blocks, self.min_write_replicas)
+            .and_then(|()| self.check_racks(&req.blocks));
+        let mut answer = match copies {
             Ok(()) => self.check_container(&req.container).await?,
             Err(e) => Err(e),
         };
@@ -641,5 +690,40 @@ fn version(answer: &Answer) -> Option<FileMetadata> {
     match answer {
         Ok(crate::meta::Reply::Version(version)) => Some((**version).clone()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::master::ChunkServerStatus;
+
+    #[test]
+    fn copies_have_to_outlive_a_rack() {
+        let server = |(address, rack): (&str, &str)| {
+            let status = ChunkServerStatus {
+                last_heartbeat: 0,
+                used_space: 0,
+                available_space: 1,
+                chunk_count: 0,
+                rack_id: rack.to_string(),
+            };
+            (address.to_string(), status)
+        };
+        let known = [("a1", "a"), ("a2", "a"), ("b1", "b"), ("x", ""), ("y", "")];
+        let known: HashMap<_, _> = known.into_iter().map(server).collect();
+        let ok = |servers: &[&str], readable| {
+            let servers: Vec<String> = servers.iter().map(|s| s.to_string()).collect();
+            outlives_a_rack(&servers, readable, &known)
+        };
+        assert!(ok(&["a1", "b1"], 1));
+        assert!(ok(&["a1", "a2", "b1"], 1));
+        assert!(!ok(&["a1", "a2"], 1), "both on one machine");
+        assert!(!ok(&["a1"], 1) && !ok(&[], 1));
+        assert!(!ok(&["a1", "gone"], 1), "it is not known where that is");
+        assert!(ok(&["x", "y"], 1), "without racks each is one");
+        // Two data shards and one for parity.
+        assert!(!ok(&["a1", "a2", "b1"], 2));
+        assert!(ok(&["a1", "b1", "x"], 2));
     }
 }

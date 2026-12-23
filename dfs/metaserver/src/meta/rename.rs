@@ -3,7 +3,9 @@
 //!
 //! 1. `prepare` locks the source, and records what moves where;
 //! 2. `place` takes the file in at the destination or refuses it, and records
-//!    that decision: this is the moment at which the file is renamed or not;
+//!    that decision: this is the moment at which the file is renamed or not.
+//!    If another rename holds the file that is there, it may be decided and
+//!    the file gone already: that one is asked for first (`Placed::Held`);
 //! 3. `finish` does at the source what was decided, unlocks it, and records
 //!    the answer to the client.
 //!
@@ -34,6 +36,13 @@ pub enum Prepared {
     Answered(Answer),
     /// The source is locked for this request.
     Locked(Box<Moving>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Placed {
+    Decided(Answer),
+    /// This rename holds the file at the destination.
+    Held(RequestId, Box<Moving>),
 }
 
 pub const DESTINATION_EXISTS: &str = "Destination file already exists";
@@ -84,26 +93,33 @@ pub fn moving(view: &impl View, from: &str, id: &RequestId) -> Result<Option<Mov
 }
 
 /// Decides the rename `id`, at the destination. Repeats get the decision.
+/// `undecided` is a rename that was found to be undecided after this one was
+/// prepared: a file that it holds was there, so this one is refused.
 pub fn place(
     view: &impl View,
     from: &str,
     id: &RequestId,
     moving: &Moving,
+    undecided: Option<&RequestId>,
     now_ms: u64,
-) -> Result<(WriteBatch, Answer)> {
+) -> Result<(WriteBatch, Placed)> {
     let reader = Reader(view);
     let to = &moving.to;
     let at = id.key_as(to, kind::DECISION);
     if let Some(decision) = reader.record::<Decision>(&at)? {
-        return Ok((WriteBatch::default(), decision.answer));
+        return Ok((WriteBatch::default(), Placed::Decided(decision.answer)));
     }
     // There may have been a decision only if the source is unlocked by now,
     // and then nobody acts on this.
     if let Some(refusal) = below_floor(view, id) {
-        return Ok((WriteBatch::default(), Err(refusal)));
+        return Ok((WriteBatch::default(), Placed::Decided(Err(refusal))));
     }
     let mut batch = WriteBatch::default();
     let answer = if reader.file(to)?.is_some() {
+        if let Some(holder) = reader.lock(to)?.filter(|h| Some(h) != undecided) {
+            let theirs = self::moving(view, to, &holder)?.context("a lock without its rename")?;
+            return Ok((batch, Placed::Held(holder, Box::new(theirs))));
+        }
         Err(DESTINATION_EXISTS.to_string())
     } else {
         let mut file = moving.file.clone();
@@ -115,7 +131,13 @@ pub fn place(
     let from = from.to_string();
     let decision = Decision { from, answer };
     put_record(&mut batch, at, &decision)?;
-    Ok((batch, decision.answer))
+    Ok((batch, Placed::Decided(decision.answer)))
+}
+
+/// What was decided about the rename `id` at its destination `to`.
+pub fn decided(view: &impl View, to: &str, id: &RequestId) -> Result<Option<Answer>> {
+    let decision: Option<Decision> = Reader(view).record(&id.key_as(to, kind::DECISION))?;
+    Ok(decision.map(|d| d.answer))
 }
 
 /// Ends the rename `id` at the source as was decided, and gives the answer to
@@ -193,12 +215,38 @@ pub async fn resolve(
     moving: Box<Moving>,
 ) -> std::result::Result<Answer, KvError> {
     let (from, id) = (from.to_string(), id.clone());
-    let place = Step::Place {
-        from: from.clone(),
-        id: id.clone(),
-        moving,
+    let mut undecided = None;
+    let decided = loop {
+        let place = Step::Place {
+            from: from.clone(),
+            id: id.clone(),
+            moving: moving.clone(),
+            undecided: undecided.take(),
+        };
+        let (holder, theirs) = match steps.run(place).await? {
+            Done::Placed(Placed::Decided(decided)) => break decided,
+            Done::Placed(Placed::Held(holder, theirs)) => (holder, theirs),
+            other => return Err(step::unexpected(other)),
+        };
+        // Not `resolve`: two renames in opposite directions would wait for each
+        // other.
+        let ask = Step::Decided {
+            to: theirs.to,
+            id: holder.clone(),
+        };
+        match steps.run(ask).await? {
+            Done::Decided(Some(decided)) => {
+                let finish = Step::Finish {
+                    from: moving.to.clone(),
+                    id: holder,
+                    decided,
+                };
+                steps.run(finish).await?;
+            }
+            Done::Decided(None) => undecided = Some(holder),
+            other => return Err(step::unexpected(other)),
+        }
     };
-    let decided = step::answer(steps.run(place).await?)?;
     step::answer(steps.run(Step::Finish { from, id, decided }).await?)
 }
 

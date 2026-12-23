@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 /// Files taken in at a time.
 const PAGE: usize = 1_000;
+/// A range is merged when it has less than this part of what splits one.
+const SMALL: usize = 8;
 /// How often the load is looked at.
 const LOAD_EVERY: Duration = Duration::from_secs(10);
 /// Copies and encodings that nobody reported are forgotten after this.
@@ -106,6 +108,8 @@ pub struct Keeper {
     /// the last one was.
     reads: Mutex<HashMap<String, (u64, u64)>>,
     found: Mutex<Found>,
+    /// The last sample of the steps here, and the seconds it is of.
+    sample: Mutex<Option<(Sample, usize)>>,
     pub config: Config,
 }
 
@@ -122,6 +126,7 @@ impl Keeper {
             collecting: Default::default(),
             reads: Default::default(),
             found: Default::default(),
+            sample: Default::default(),
             config,
         }
     }
@@ -323,12 +328,15 @@ impl Keeper {
             }
             let seconds = measured.elapsed().as_secs() as usize;
             if due(&mut measured, LOAD_EVERY) {
-                self.split_busy(node, load.take(), seconds.max(1)).await;
+                let (sample, seconds) = (load.take(), seconds.max(1));
+                self.split_busy(node, &sample, seconds).await;
+                *self.sample.lock().expect("Mutex poisoned") = Some((sample, seconds));
             }
             let collect = due(&mut collected, self.config.collect_every);
             for (range, start) in led(node).await {
                 if !round.is_empty() {
-                    if let Err(e) = self.go_through(node, steps, &start, &mut round).await {
+                    let done = self.go_through(node, steps, (range, &start), &mut round);
+                    if let Err(e) = done.await {
                         tracing::info!("Range {range} is looked at again later: {e:?}");
                     }
                 }
@@ -345,7 +353,7 @@ impl Keeper {
     }
 
     /// Splits ranges that this node leads and that have too many steps.
-    async fn split_busy(&self, node: &MultiNode, sample: Sample, seconds: usize) {
+    async fn split_busy(&self, node: &MultiNode, sample: &Sample, seconds: usize) {
         let limit = self.config.split_steps * seconds;
         if sample.steps <= limit {
             return;
@@ -353,7 +361,7 @@ impl Keeper {
         let status = node.status().await.unwrap_or_default();
         for range in status.into_iter().filter(|r| r.leads && r.settled) {
             let bounds = &range.descriptor.bounds;
-            let Some(at) = busy_middle(&sample, limit, |key| bounds.contains(key)) else {
+            let Some(at) = busy_middle(sample, limit, |key| bounds.contains(key)) else {
                 continue;
             };
             let name = String::from_utf8_lossy(&at).into_owned();
@@ -370,7 +378,7 @@ impl Keeper {
         &self,
         node: &MultiNode,
         steps: &impl Steps,
-        start: &[u8],
+        (range, start): (u64, &[u8]),
         round: &mut Round,
     ) -> std::result::Result<(), KvError> {
         let mut from = start.to_vec();
@@ -411,8 +419,31 @@ impl Keeper {
             let right = rand::random::<u64>() | 1 << 63;
             tracing::info!("Splitting the range of {} bytes at {at}", size.bytes);
             node.split(at.into_bytes(), right).await?;
+        } else if !start.is_empty() && self.is_small(&size, node, range).await {
+            tracing::info!("Merging range {range} of {} bytes to the left", size.bytes);
+            node.merge_left(range);
         }
         Ok(())
+    }
+
+    /// Whether a range is to be merged into its neighbour: it has little
+    /// metadata and few steps. The halves of a split have more of what it was
+    /// split for, so they are not merged again.
+    async fn is_small(&self, size: &Size, node: &MultiNode, range: u64) -> bool {
+        if size.bytes >= self.config.split_bytes / SMALL {
+            return false;
+        }
+        let status = node.status().await.unwrap_or_default();
+        let Some(status) = status.iter().find(|r| r.descriptor.range == range) else {
+            return false;
+        };
+        let bounds = &status.descriptor.bounds;
+        let sample = self.sample.lock().expect("Mutex poisoned");
+        let quiet = |(sample, seconds): &(Sample, usize)| {
+            let steps = steps_in(sample, |key| bounds.contains(key));
+            steps < (self.config.split_steps * seconds / SMALL).max(1)
+        };
+        sample.as_ref().is_some_and(quiet)
     }
 
     /// Schedules what there is to do for a page of files. Gives those that were
@@ -565,8 +596,7 @@ fn busy_middle(sample: &Sample, limit: usize, has: impl Fn(&[u8]) -> bool) -> Op
         .filter(|key| has(key))
         .map(|key| key.split(|b| *b == 0).next().unwrap_or_default())
         .collect();
-    let steps = sample.steps * paths.len() / sample.keys.len().max(1);
-    if steps <= limit {
+    if steps_in(sample, &has) <= limit {
         return None;
     }
     paths.sort();
@@ -575,6 +605,12 @@ fn busy_middle(sample: &Sample, limit: usize, has: impl Fn(&[u8]) -> bool) -> Op
     let before = paths.partition_point(|p| *p < middle);
     let quarter = paths.len() / 4;
     (before >= quarter.max(1) && has(middle)).then(|| middle.to_vec())
+}
+
+/// How many steps a range has, by the keys of the sample.
+fn steps_in(sample: &Sample, has: impl Fn(&[u8]) -> bool) -> usize {
+    let here = sample.keys.iter().filter(|key| has(key)).count();
+    sample.steps * here / sample.keys.len().max(1)
 }
 
 /// How much metadata the files of a range have, and where its middle is.

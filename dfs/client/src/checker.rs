@@ -229,15 +229,15 @@ pub fn check_linearizability(ops: &[Operation]) -> Result<(), Vec<String>> {
             by_key.entry(k).or_default().push(op);
         }
     }
-    for (key, key_ops) in &by_key {
-        if let Err(errs) = check_single_register(key, key_ops) {
+    for key_ops in by_key.values() {
+        if let Err(errs) = check_group(key_ops) {
             violations.extend(errs);
         }
     }
 
     // Check rename-linked registers
     if !linked_ops.is_empty() {
-        if let Err(errs) = check_rename_linked(&linked_ops) {
+        if let Err(errs) = check_group(&linked_ops) {
             violations.extend(errs);
         }
     }
@@ -259,132 +259,6 @@ fn op_key(op: &Operation) -> Option<&str> {
     }
 }
 
-/// Per-key single-register linearizability check.
-///
-/// Tracks the sequence of writes and verifies that each read could have seen
-/// the value that was current at some point during the read's [invoke, return]
-/// interval.
-fn check_single_register(key: &str, ops: &[&Operation]) -> Result<(), Vec<String>> {
-    // Collect writes (puts/deletes) and reads (gets) separately
-    #[derive(Debug, Clone)]
-    struct WriteEvent {
-        ts: u64,
-        value: Option<String>, // None = deleted/not-yet-created, Some(hash) = put
-    }
-
-    let mut writes: Vec<WriteEvent> = Vec::new();
-    let mut reads: Vec<&Operation> = Vec::new();
-
-    // Initial state: empty
-    writes.push(WriteEvent { ts: 0, value: None });
-
-    // Sort all ops by invoke_ts to establish ordering
-    let mut sorted: Vec<&Operation> = ops.to_vec();
-    sorted.sort_by_key(|o| o.invoke_ts);
-
-    for op in &sorted {
-        match &op.op_type {
-            OpType::Put { .. } if op.result == OpResult::Exists => {}
-            OpType::Put { data_hash, .. } => {
-                // Write takes effect at some point in [invoke_ts, return_ts]
-                // We use return_ts as the linearization point (latest possible)
-                let effect_ts = if op.return_ts > 0 {
-                    op.return_ts
-                } else {
-                    op.invoke_ts
-                };
-                writes.push(WriteEvent {
-                    ts: effect_ts,
-                    value: Some(data_hash.clone()),
-                });
-            }
-            OpType::Delete { .. } => {
-                let effect_ts = if op.return_ts > 0 {
-                    op.return_ts
-                } else {
-                    op.invoke_ts
-                };
-                writes.push(WriteEvent {
-                    ts: effect_ts,
-                    value: None,
-                });
-            }
-            OpType::Get { .. } => {
-                reads.push(op);
-            }
-            _ => {}
-        }
-    }
-
-    writes.sort_by_key(|w| w.ts);
-
-    let mut violations = Vec::new();
-
-    for read in &reads {
-        // Skip crashed or error reads
-        if read.return_ts == 0 {
-            continue;
-        }
-        match &read.result {
-            OpResult::Error | OpResult::Unknown => continue,
-            _ => {}
-        }
-
-        let read_value: Option<String> = match &read.result {
-            OpResult::GetOk { data_hash } => Some(data_hash.clone()),
-            OpResult::NotFound => None,
-            OpResult::Ok => None, // treat as not-found for gets
-            _ => continue,
-        };
-
-        // The read can be linearized at any point in [invoke_ts, return_ts].
-        // We need to find at least one write whose value matches and whose
-        // effect is visible (write.ts <= some point in read interval) and not
-        // yet overwritten by a later write before the read interval ends.
-        let invoke = read.invoke_ts;
-        let ret = read.return_ts;
-
-        let mut found_valid = false;
-
-        // For each write, check if the read could see it:
-        // A write w_i is visible if w_i.ts <= ret (the read could happen after it)
-        // AND no later write w_{i+1} has w_{i+1}.ts <= invoke (which would have
-        // overwritten it before the read started)
-        for (i, w) in writes.iter().enumerate() {
-            if w.ts > ret {
-                break; // no point checking later writes
-            }
-            // Check if this write's value matches
-            if w.value != read_value {
-                continue;
-            }
-            // Check if a subsequent write overwrites before read starts
-            let overwritten_before_read = if i + 1 < writes.len() {
-                writes[i + 1].ts <= invoke
-            } else {
-                false
-            };
-            if !overwritten_before_read {
-                found_valid = true;
-                break;
-            }
-        }
-
-        if !found_valid {
-            violations.push(format!(
-                "key '{}': read op {} returned {:?} but no valid write visible in [{}, {}]",
-                key, read.id, read_value, invoke, ret,
-            ));
-        }
-    }
-
-    if violations.is_empty() {
-        Ok(())
-    } else {
-        Err(violations)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 4. Multi-register rename checker
 // ---------------------------------------------------------------------------
@@ -392,58 +266,73 @@ fn check_single_register(key: &str, ops: &[&Operation]) -> Result<(), Vec<String
 /// State of all registers being tracked.
 type RegisterState = HashMap<String, Option<String>>;
 
-/// Check linearizability for operations that involve renames (multi-register).
-///
-/// Uses a backtracking search to find a valid linearization order.
-fn check_rename_linked(ops: &[&Operation]) -> Result<(), Vec<String>> {
-    // Sort by invoke_ts
+/// Checks operations whose paths depend on each other, or on no others.
+fn check_group(ops: &[&Operation]) -> Result<(), Vec<String>> {
     let mut sorted: Vec<&Operation> = ops.to_vec();
     sorted.sort_by_key(|o| o.invoke_ts);
-
-    // Identify all keys
-    let mut all_keys: HashSet<String> = HashSet::new();
-    for op in &sorted {
-        match &op.op_type {
-            OpType::Put { path, .. } | OpType::Get { path } | OpType::Delete { path } => {
-                all_keys.insert(path.clone());
-            }
-            OpType::Rename { src, dst } => {
-                all_keys.insert(src.clone());
-                all_keys.insert(dst.clone());
-            }
-        }
+    if is_linearizable(&sorted) {
+        return Ok(());
     }
-
-    // Initial state: all keys empty
-    let mut initial_state: RegisterState = HashMap::new();
-    for k in &all_keys {
-        initial_state.insert(k.clone(), None);
+    // The first return by which there is no order any more. What had not
+    // returned by then may have happened or not.
+    let until = |at: u64| -> bool {
+        let begun = sorted.iter().filter(|o| o.invoke_ts <= at);
+        let known: Vec<Operation> = begun
+            .map(|o| {
+                let mut op = (*o).clone();
+                if op.return_ts > at || op.return_ts == 0 {
+                    op.result = OpResult::Unknown;
+                }
+                op
+            })
+            .collect();
+        is_linearizable(&known.iter().collect::<Vec<_>>())
+    };
+    let mut returns: Vec<&&Operation> = sorted.iter().filter(|o| o.return_ts > 0).collect();
+    returns.sort_by_key(|o| o.return_ts);
+    let first = returns.partition_point(|o| until(o.return_ts));
+    let Some(op) = returns.get(first) else {
+        return Err(vec![
+            "no order of the operations explains the results".to_string()
+        ]);
+    };
+    let paths = paths_of(op);
+    let mut lines = vec![format!(
+        "no order of the operations explains op {} {:?} => {:?}; before it, on its paths:",
+        op.id, op.op_type, op.result
+    )];
+    let related = sorted.iter().filter(|o| {
+        o.id != op.id
+            && o.invoke_ts <= op.return_ts
+            && paths_of(o).iter().any(|p| paths.contains(p))
+    });
+    let related: Vec<_> = related.collect();
+    for o in &related[related.len().saturating_sub(12)..] {
+        lines.push(format!("op {} {:?} => {:?}", o.id, o.op_type, o.result));
     }
+    Err(lines)
+}
 
-    // Try to find a linearization using backtracking
-    let mut linearized: Vec<usize> = Vec::new();
-    let mut remaining: Vec<usize> = (0..sorted.len()).collect();
+fn paths_of(op: &Operation) -> Vec<&str> {
+    match &op.op_type {
+        OpType::Put { path, .. } | OpType::Get { path } | OpType::Delete { path } => vec![path],
+        OpType::Rename { src, dst } => vec![src, dst],
+    }
+}
 
-    let mut visited = HashSet::new();
-    if try_linearize(
-        &sorted,
-        &initial_state,
-        &mut linearized,
+/// Whether some order explains all results. The paths are empty at first.
+/// `ops` is in the order in which they began.
+fn is_linearizable(ops: &[&Operation]) -> bool {
+    let paths = ops.iter().flat_map(|op| paths_of(op));
+    let empty: RegisterState = paths.map(|p| (p.to_string(), None)).collect();
+    let mut remaining: Vec<usize> = (0..ops.len()).collect();
+    try_linearize(
+        ops,
+        &empty,
+        &mut Vec::new(),
         &mut remaining,
-        &mut visited,
-    ) {
-        Ok(())
-    } else {
-        // Produce diagnostic violations
-        let violations = diagnose_violations(&sorted, &initial_state);
-        if violations.is_empty() {
-            Err(vec![
-                "history is not linearizable (no valid ordering found)".to_string(),
-            ])
-        } else {
-            Err(violations)
-        }
-    }
+        &mut HashSet::new(),
+    )
 }
 
 /// Recursive backtracking linearizability search.
@@ -491,102 +380,47 @@ fn try_linearize_step(
     remaining: &mut Vec<usize>,
     visited: &mut HashSet<MemoKey>,
 ) -> bool {
-    // Find the earliest return_ts among linearized ops (or 0).
-    // An op can be linearized only if its invoke_ts <= current_time,
-    // where current_time is the latest return_ts we've committed to.
-    // Actually, for correctness we need: the op's interval overlaps
-    // the current linearization point.
-    //
-    // Simplification: an op is "available" if its invoke_ts <= min(return_ts)
-    // of all not-yet-linearized ops that have a return before it invoked.
-    // But the simplest correct approach: try all remaining ops whose invoke_ts
-    // is <= the minimum return_ts of any remaining op (including itself).
-
+    // An op comes before every op that began after it had returned.
     let min_return = remaining
         .iter()
-        .filter_map(|&i| {
-            let r = ops[i].return_ts;
-            if r > 0 {
-                Some(r)
-            } else {
-                None
-            }
-        })
-        .min()
-        .unwrap_or(u64::MAX);
-
-    // Candidates: ops whose invoke_ts <= min_return
-    let candidates: Vec<usize> = remaining
+        .filter(|&&i| !may_not_apply(ops[i]))
+        .map(|&i| ops[i].return_ts)
+        .min();
+    let Some(min_return) = min_return else {
+        return true; // none of the others has to have happened
+    };
+    let candidates = remaining
         .iter()
-        .filter(|&&i| ops[i].invoke_ts <= min_return)
-        .copied()
-        .collect();
-
-    if candidates.is_empty() {
-        // Crashed ops only remain; try them all
-        let candidates: Vec<usize> = remaining.clone();
-        for idx in candidates {
-            let pos = remaining.iter().position(|&x| x == idx).unwrap();
-            remaining.remove(pos);
-            linearized.push(idx);
-
-            // Crashed/unknown ops: try both applied and not-applied. When applying is
-            // impossible (e.g. a put on an existing path), not-applied is the only option.
-            let applied = apply_op(ops[idx], state, true);
-            if let Some(new_state) = &applied {
-                if try_linearize(ops, new_state, linearized, remaining, visited) {
-                    return true;
-                }
-            }
-            {
-                // Try not-applied (state unchanged)
-                if try_linearize(ops, state, linearized, remaining, visited) {
-                    return true;
-                }
-            }
-
-            linearized.pop();
-            remaining.insert(pos, idx);
-        }
-        return false;
-    }
-
+        .filter(|&&i| ops[i].invoke_ts <= min_return);
+    let candidates: Vec<usize> = candidates.copied().collect();
     for idx in candidates {
+        let op = ops[idx];
+        let after = if may_not_apply(op) {
+            // Left for later, or for ever, if it changes nothing now.
+            apply_op(op, state, true).filter(|new| new != state)
+        } else {
+            check_and_apply(op, state)
+        };
+        let Some(after) = after else {
+            continue;
+        };
         let pos = remaining.iter().position(|&x| x == idx).unwrap();
         remaining.remove(pos);
         linearized.push(idx);
-
-        let op = ops[idx];
-
-        // For error/crashed ops, try both applied and not-applied
-        if op.return_ts == 0 || matches!(op.result, OpResult::Error | OpResult::Unknown) {
-            // Try applied; when applying is impossible, not-applied is the only option.
-            let applied = apply_op(op, state, true);
-            if let Some(new_state) = &applied {
-                if try_linearize(ops, new_state, linearized, remaining, visited) {
-                    return true;
-                }
-            }
-            {
-                // Try not-applied
-                if try_linearize(ops, state, linearized, remaining, visited) {
-                    return true;
-                }
-            }
-        } else {
-            // Check if the observed result is consistent with state
-            if let Some(new_state) = check_and_apply(op, state) {
-                if try_linearize(ops, &new_state, linearized, remaining, visited) {
-                    return true;
-                }
-            }
+        if try_linearize(ops, &after, linearized, remaining, visited) {
+            return true;
         }
-
         linearized.pop();
         remaining.insert(pos, idx);
     }
-
     false
+}
+
+/// An op that did not return, or with an error. It can have taken effect at any
+/// time since it began, also after the error: it can still have been on its way
+/// at a server. Or never.
+fn may_not_apply(op: &Operation) -> bool {
+    op.return_ts == 0 || matches!(op.result, OpResult::Error | OpResult::Unknown)
 }
 
 /// Check whether `op`'s observed result is consistent with `state`, and if so,
@@ -650,8 +484,8 @@ fn check_and_apply(op: &Operation, state: &RegisterState) -> Option<RegisterStat
         }
         OpType::Delete { path } => match &op.result {
             OpResult::Ok => {
-                new_state.insert(path.clone(), None);
-                Some(new_state)
+                let deleted = new_state.insert(path.clone(), None);
+                deleted.flatten().map(|_| new_state)
             }
             OpResult::NotFound => {
                 if new_state.get(path).cloned().unwrap_or(None).is_none() {
@@ -680,7 +514,8 @@ fn check_and_apply(op: &Operation, state: &RegisterState) -> Option<RegisterStat
                         None // can't rename if src doesn't exist
                     }
                 }
-                OpResult::Exists => dst_exists.then_some(new_state),
+                // Without a source it is not found, whatever the destination has.
+                OpResult::Exists => (src_val.is_some() && dst_exists).then_some(new_state),
                 OpResult::NotFound => {
                     // Source didn't exist
                     if src_val.is_none() {
@@ -733,95 +568,6 @@ fn apply_op(op: &Operation, state: &RegisterState, applied: bool) -> Option<Regi
     }
 }
 
-/// Produce diagnostic messages for why a history is not linearizable.
-fn diagnose_violations(ops: &[&Operation], initial_state: &RegisterState) -> Vec<String> {
-    let mut violations = Vec::new();
-
-    // Try a greedy forward pass and report the first conflict
-    let mut state = initial_state.clone();
-    let mut sorted: Vec<&Operation> = ops.to_vec();
-    sorted.sort_by_key(|o| o.invoke_ts);
-
-    let mut processed = vec![false; sorted.len()];
-    let mut progress = true;
-
-    while progress {
-        progress = false;
-        for (i, op) in sorted.iter().enumerate() {
-            if processed[i] {
-                continue;
-            }
-            if op.return_ts == 0 || matches!(op.result, OpResult::Error | OpResult::Unknown) {
-                // Try applying; if it cannot apply, it did not take effect.
-                if let Some(ns) = apply_op(op, &state, true) {
-                    state = ns;
-                }
-                processed[i] = true;
-                progress = true;
-                continue;
-            }
-            if let Some(ns) = check_and_apply(op, &state) {
-                state = ns;
-                processed[i] = true;
-                progress = true;
-            }
-        }
-    }
-
-    // Report unprocessed ops
-    for (i, op) in sorted.iter().enumerate() {
-        if !processed[i] {
-            let current_val = match &op.op_type {
-                OpType::Get { path } => state.get(path).cloned().unwrap_or(None),
-                OpType::Rename { src, .. } => state.get(src).cloned().unwrap_or(None),
-                _ => None,
-            };
-            match &op.op_type {
-                OpType::Get { path } => {
-                    let expected = match &op.result {
-                        OpResult::GetOk { data_hash } => format!("Some({})", data_hash),
-                        OpResult::NotFound => "None".to_string(),
-                        _ => format!("{:?}", op.result),
-                    };
-                    violations.push(format!(
-                        "stale read: op {} GET '{}' returned {} but state has {:?}",
-                        op.id, path, expected, current_val,
-                    ));
-                }
-                OpType::Rename { src, dst } => {
-                    // Check for value lost or duplicated
-                    let src_v = state.get(src).cloned().unwrap_or(None);
-                    let dst_v = state.get(dst).cloned().unwrap_or(None);
-                    if src_v.is_none() && dst_v.is_none() && op.result == OpResult::Ok {
-                        violations.push(format!(
-                            "value lost: rename op {} from '{}' to '{}' — both src and dst are empty",
-                            op.id, src, dst,
-                        ));
-                    } else if src_v.is_some() && dst_v.is_some() && op.result == OpResult::Ok {
-                        violations.push(format!(
-                            "value duplicated: rename op {} from '{}' to '{}' — both src and dst have data",
-                            op.id, src, dst,
-                        ));
-                    } else {
-                        violations.push(format!(
-                            "rename violation: op {} from '{}' to '{}' result={:?} but src={:?}, dst={:?}",
-                            op.id, src, dst, op.result, src_v, dst_v,
-                        ));
-                    }
-                }
-                _ => {
-                    violations.push(format!(
-                        "linearization violation: op {} {:?} result={:?}",
-                        op.id, op.op_type, op.result,
-                    ));
-                }
-            }
-        }
-    }
-
-    violations
-}
-
 // ---------------------------------------------------------------------------
 // 5. Self-test function
 // ---------------------------------------------------------------------------
@@ -865,11 +611,7 @@ pub fn run_self_tests() -> Result<(), String> {
             }
             Err(v) => {
                 let joined = v.join(" ");
-                if !joined.contains("value lost")
-                    && !joined.contains("not linearizable")
-                    && !joined.contains("stale read")
-                    && !joined.contains("violation")
-                {
+                if !joined.contains("explains op 3") {
                     return Err(format!("self-test 2: violation message unclear: {:?}", v));
                 }
             }
@@ -976,21 +718,50 @@ mod tests {
 
     #[test]
     fn test_linearizable_concurrent_reads() {
-        // Two concurrent reads during a write — both can see either value
+        // Two reads during a write: each can see it or not.
         let ops = make_history(&[
-            r#"{"id":1,"client":"c1","type":"invoke","op":"put","path":"/f","data_hash":"v1","ts_ns":100}"#,
-            r#"{"id":1,"client":"c1","type":"return","op":"put","path":"/f","result":"ok","ts_ns":200}"#,
             r#"{"id":2,"client":"c1","type":"invoke","op":"put","path":"/f","data_hash":"v2","ts_ns":250}"#,
             r#"{"id":3,"client":"c2","type":"invoke","op":"get","path":"/f","ts_ns":260}"#,
             r#"{"id":4,"client":"c3","type":"invoke","op":"get","path":"/f","ts_ns":270}"#,
             r#"{"id":2,"client":"c1","type":"return","op":"put","path":"/f","result":"ok","ts_ns":350}"#,
-            r#"{"id":3,"client":"c2","type":"return","op":"get","path":"/f","result":"get_ok:v1","ts_ns":360}"#,
+            r#"{"id":3,"client":"c2","type":"return","op":"get","path":"/f","result":"not_found","ts_ns":360}"#,
             r#"{"id":4,"client":"c3","type":"return","op":"get","path":"/f","result":"get_ok:v2","ts_ns":370}"#,
         ]);
-        assert!(
-            check_linearizability(&ops).is_ok(),
-            "concurrent reads should be linearizable"
-        );
+        assert_eq!(check_linearizability(&ops), Ok(()));
+    }
+
+    /// The source of a rename that was refused because of its destination was
+    /// there, too.
+    #[test]
+    fn test_exists_needs_a_source() {
+        let ops = make_history(&[
+            r#"{"id":1,"client":"c1","type":"invoke","op":"put","path":"/b","data_hash":"v","ts_ns":10}"#,
+            r#"{"id":1,"client":"c1","type":"return","op":"put","path":"/b","result":"ok","ts_ns":20}"#,
+            r#"{"id":2,"client":"c1","type":"invoke","op":"rename","src":"/a","dst":"/b","ts_ns":30}"#,
+            r#"{"id":2,"client":"c1","type":"return","op":"rename","src":"/a","dst":"/b","result":"exists","ts_ns":40}"#,
+        ]);
+        assert!(check_linearizability(&ops).is_err());
+    }
+
+    /// A client that gave up can find that its request took effect later.
+    #[test]
+    fn test_an_op_with_an_error_can_take_effect_after_it() {
+        let history = |hash: &str| {
+            let read = format!(
+                r#"{{"id":3,"client":"c2","type":"return","op":"get","path":"/a","result":"get_ok:{hash}","ts_ns":60}}"#
+            );
+            make_history(&[
+                r#"{"id":1,"client":"c1","type":"invoke","op":"put","path":"/a","data_hash":"h1","ts_ns":10}"#,
+                r#"{"id":1,"client":"c1","type":"return","op":"put","path":"/a","result":"error","ts_ns":20}"#,
+                r#"{"id":2,"client":"c2","type":"invoke","op":"get","path":"/a","ts_ns":30}"#,
+                r#"{"id":2,"client":"c2","type":"return","op":"get","path":"/a","result":"not_found","ts_ns":40}"#,
+                r#"{"id":3,"client":"c2","type":"invoke","op":"get","path":"/a","ts_ns":50}"#,
+                &read,
+            ])
+        };
+        assert_eq!(check_linearizability(&history("h1")), Ok(()));
+        let errs = check_linearizability(&history("h2")).unwrap_err();
+        assert!(errs[0].contains("op 3"), "{errs:?}");
     }
 
     #[test]

@@ -16,7 +16,9 @@
 use super::bucket::{close, end, is_open, occupied, visit, Closed, Closing};
 use super::change::{change, Change, Changed};
 use super::placement::{alive, drain, nodes, Node, NODES};
-use super::rename::{drop_decision, finish, moving, place, prepare, Moving, Prepared};
+use super::rename::{
+    decided, drop_decision, finish, moving, place, prepare, Moving, Placed, Prepared,
+};
 use super::*;
 use raftstore::multi::NodeId;
 use std::future::Future;
@@ -71,6 +73,11 @@ pub enum Step {
         from: String,
         id: RequestId,
         moving: Box<Moving>,
+        undecided: Option<RequestId>,
+    },
+    Decided {
+        to: String,
+        id: RequestId,
     },
     Finish {
         from: String,
@@ -153,6 +160,8 @@ pub enum Done {
     Nodes(Vec<Node>),
     Versions(Vec<Old>),
     Prepared(Prepared),
+    Placed(Placed),
+    Decided(Option<Answer>),
     Moving(Option<Box<Moving>>),
     Closed(Closed),
     /// And where the range ends, if others follow.
@@ -187,6 +196,7 @@ impl Step {
                 path_key(from)
             }
             Step::Place { moving, .. } => path_key(&moving.to),
+            Step::Decided { to, .. } => path_key(to),
             Step::Alive(_) | Step::Nodes | Step::Drain { .. } => path_key(NODES),
             Step::IsOpen { marker } | Step::Close { marker, .. } | Step::End { marker, .. } => {
                 path_key(marker)
@@ -202,6 +212,7 @@ impl Step {
                 | Step::List { .. }
                 | Step::ListStaged { .. }
                 | Step::Moving { .. }
+                | Step::Decided { .. }
                 | Step::IsOpen { .. }
                 | Step::Nodes
                 | Step::Versions { .. }
@@ -260,10 +271,17 @@ impl Step {
             Step::Moving { from, id } => {
                 read(Done::Moving(moving(view, &from, &id)?.map(Box::new)))
             }
-            Step::Place { from, id, moving } => {
-                let (batch, decided) = place(view, &from, &id, &moving, now_ms)?;
-                Ok((batch, Done::Answer(decided)))
+            Step::Place {
+                from,
+                id,
+                moving,
+                undecided,
+            } => {
+                let undecided = undecided.as_ref();
+                let (batch, placed) = place(view, &from, &id, &moving, undecided, now_ms)?;
+                Ok((batch, Done::Placed(placed)))
             }
+            Step::Decided { to, id } => read(Done::Decided(decided(view, &to, &id)?)),
             Step::Finish { from, id, decided } => {
                 let (batch, answer) = finish(view, &from, &id, &decided)?;
                 Ok((batch, Done::Answer(answer)))

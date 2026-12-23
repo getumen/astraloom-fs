@@ -170,6 +170,14 @@ impl MultiNode {
         let _ = self.requests.try_send(Request::Tell(input));
     }
 
+    /// Merges the range into the one on its left, if this node leads it and both
+    /// have the same members.
+    pub fn merge_left(&self, range: RangeId) {
+        let _ = self
+            .requests
+            .try_send(Request::Tell(Input::MergeLeft { range }));
+    }
+
     pub async fn status(&self) -> Result<Vec<RangeStatus>, KvError> {
         self.ask(Request::Status).await
     }

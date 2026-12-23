@@ -90,6 +90,20 @@ struct Args {
     #[arg(long, requires = "ranges")]
     new_node: bool,
 
+    /// With --ranges: a write needs copies in two racks, or, if it is erasure
+    /// coded, enough shards outside of each. With racks for machines, and one
+    /// Master on each of two, nothing that was acknowledged is lost with one of
+    /// them; writes fail while one is down (docs/two_machines.md).
+    #[arg(long, requires = "ranges")]
+    survive_rack_loss: bool,
+
+    /// With --ranges, once: the other Masters are lost for good. Makes this one
+    /// the only member of all ranges, and ends; it is then started as usual.
+    /// Refused if they could have committed anything without this one. None of
+    /// them may ever run again with its old disk.
+    #[arg(long, requires = "ranges")]
+    recover_alone: bool,
+
     /// With --ranges: the rack, or whatever else this Master can be lost
     /// together with. A range has its replicas in different ones if it can.
     #[arg(long, env = "RACK_ID", default_value = "", requires = "ranges")]
@@ -354,7 +368,8 @@ async fn run_ranges(args: Args, tls: ClusterTls, advertise: String) -> anyhow::R
         let set = std::env::var(name).ok().and_then(|v| v.parse().ok());
         set.unwrap_or(default)
     };
-    server::run(server::Args {
+    let recover_alone = args.recover_alone;
+    let args = server::Args {
         id: args.id,
         nodes,
         joins: args.new_node,
@@ -367,6 +382,7 @@ async fn run_ranges(args: Args, tls: ClusterTls, advertise: String) -> anyhow::R
         cluster: args.shard_id,
         config_servers: args.config_servers,
         min_write_replicas: args.min_write_replicas.into(),
+        survive_rack_loss: args.survive_rack_loss,
         tls,
         keeper: keeper::Config {
             settle: seconds("HEAL_SETTLE_SECS", 20),
@@ -395,8 +411,11 @@ async fn run_ranges(args: Args, tls: ClusterTls, advertise: String) -> anyhow::R
             floor_ms: ms(seconds("REQUEST_RECORD_SECS", 86400)),
         },
         drain: args.shutdown.drain(),
-    })
-    .await
+    };
+    if recover_alone {
+        return server::recover_alone(&args);
+    }
+    server::run(args).await
 }
 
 async fn handle_health() -> impl IntoResponse {

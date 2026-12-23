@@ -20,7 +20,7 @@ const PATHS: [&str; 2] = ["a", "b"];
 const TX: [&str; 2] = ["t1", "t2"];
 const MAX_STAMP: u64 = 2;
 /// Distinct states TLC finds for RenameLock.cfg and -Opposite.cfg.
-const TLC_STATES: [usize; 2] = [10_436, 19_567];
+const TLC_STATES: [usize; 2] = [11_252, 31_125];
 
 #[derive(Clone, Default)]
 struct World {
@@ -36,6 +36,9 @@ struct World {
     gone: BTreeSet<String>,
     put: bool,
     del: bool,
+    /// The holder that was found to be undecided, by rename that asked.
+    undecided: [Option<RequestId>; 2],
+    was: [bool; 2],
 }
 
 /// The model's variables.
@@ -53,6 +56,8 @@ struct StateKey {
     placed: [u32; 2],
     gone: BTreeSet<String>,
     flags: (bool, bool),
+    undecided: [bool; 2],
+    was: [bool; 2],
 }
 
 impl World {
@@ -148,7 +153,20 @@ impl World {
         let (s, d) = (self.src(t), self.dst(t));
         let before = self.file(d);
         let view = self.kv(d).now();
-        let (batch, answer) = place(&view, PATHS[s], &self.id(t), moving, 0).unwrap();
+        let undecided = self.undecided[t].as_ref();
+        let id = self.id(t);
+        let (batch, placed) = place(&view, PATHS[s], &id, moving, undecided, 0).unwrap();
+        let answer = match placed {
+            Placed::Decided(answer) => answer,
+            Placed::Held(holder, theirs) => {
+                assert!(batch.is_empty());
+                assert_eq!((holder, theirs.to.as_str()), (self.id(1 - t), PATHS[s]));
+                return None;
+            }
+        };
+        if batch.ops.iter().any(|_| answer.is_err()) {
+            assert!(self.was[t], "Refusals: there was no file");
+        }
         let mut w = self.clone();
         w.write(d, batch);
         if w.file(d) != before {
@@ -157,6 +175,30 @@ impl World {
         }
         w.told.insert((t, answer.is_ok()), answer);
         Some(w)
+    }
+
+    /// Asks whether the rename that holds the file at the destination of `t` is
+    /// decided.
+    fn ask(&self, t: usize) -> Option<World> {
+        let (s, d) = (self.src(t), self.dst(t));
+        self.asked[t].as_ref()?;
+        let holder = Reader(&self.kv(d).now()).lock(PATHS[d]).unwrap()?;
+        let answer = decided(&self.kv(s).now(), PATHS[s], &holder).unwrap();
+        answer.is_none().then(|| {
+            let mut w = self.clone();
+            w.undecided[t] = Some(holder);
+            w
+        })
+    }
+
+    /// Whether the file at `p` is there, and not moved by a rename already.
+    fn there(&self, p: usize) -> bool {
+        let holder = Reader(&self.kv(p).now()).lock(PATHS[p]).unwrap();
+        let moved = holder.is_some_and(|holder| {
+            let answer = decided(&self.kv(1 - p).now(), PATHS[1 - p], &holder).unwrap();
+            answer.is_some_and(|a| a.is_ok())
+        });
+        self.file(p).is_some() && !moved
     }
 
     fn finish(&self, t: usize, decided: &Answer) -> Option<World> {
@@ -233,6 +275,7 @@ impl World {
             }
             out.extend(self.prepare(t));
             out.extend(self.place(t));
+            out.extend(self.ask(t));
             for ((_, _), answer) in self.told.iter().filter(|((of, _), _)| *of == t) {
                 out.extend(self.finish(t, answer));
             }
@@ -284,6 +327,8 @@ impl World {
             placed: self.placed,
             gone: self.gone.clone(),
             flags: (self.put, self.del),
+            undecided: [self.undecided[0].is_some(), self.undecided[1].is_some()],
+            was: self.was,
         }
     }
 
@@ -315,7 +360,22 @@ impl World {
         for (p, lock) in locks.iter().enumerate() {
             if let Some((t, _)) = lock {
                 // Whatever has happened, 2 and 3 end it.
-                let placed = self.place(*t).expect("a lock says what moves");
+                let mut now = self.clone();
+                let placed = now.place(*t).unwrap_or_else(|| {
+                    // The other one holds the destination: it is ended if it
+                    // is decided.
+                    match now.ask(*t) {
+                        Some(asked) => now = asked,
+                        None => {
+                            let there = now.place(1 - *t).expect("it is decided");
+                            let told = there.told.iter().filter(|((of, _), _)| of != t);
+                            let mut ends = told.filter_map(|(_, a)| there.finish(1 - *t, a));
+                            now = ends.next().expect("it holds the lock");
+                        }
+                    }
+                    now.was[*t] |= now.there(now.dst(*t));
+                    now.place(*t).expect("nothing is in the way")
+                });
                 let decided = placed.told.iter().filter(|((of, _), _)| of == t);
                 for (_, answer) in decided {
                     let ended = placed.finish(*t, answer).expect("it was locked");
@@ -343,7 +403,11 @@ fn a_rename_conforms_to_the_model() {
         let mut seen = HashSet::from([first.key()]);
         let mut queue = vec![first];
         while let Some(world) = queue.pop() {
-            for next in world.steps() {
+            for mut next in world.steps() {
+                for t in 0..2 {
+                    let asked = next.asked[t].is_some();
+                    next.was[t] = asked && (next.was[t] || next.there(next.dst(t)));
+                }
                 next.check();
                 if seen.insert(next.key()) {
                     queue.push(next);

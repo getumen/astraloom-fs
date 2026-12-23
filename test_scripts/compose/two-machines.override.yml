@@ -1,0 +1,13 @@
+# Two machines (docs/two_machines.md): a has master1 and two ChunkServers, b has
+# master2 and one. Used by two_machines_test.sh.
+services:
+  master1:
+    command: /app/master --ranges --addr 0.0.0.0:50051 --id 1 --peers 2=https://master2:8080 --raft-url https://master1:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master1:50051 --shard-id masters --config-servers config-server:50050 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key --rack-id a ${TWO_FLAGS:-}
+  master2:
+    command: /app/master --ranges --addr 0.0.0.0:50051 --id 2 --peers 1=https://master1:8080 --raft-url https://master2:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master2:50051 --shard-id masters --config-servers config-server:50050 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key --rack-id b ${TWO_FLAGS:-}
+  chunkserver1-shard1:
+    command: /app/chunkserver --addr 0.0.0.0:50052 --config-servers config-server:50050 --storage-dir /data/cs1 --cold-storage-dir /data/cold --advertise-addr dfs-chunkserver1-shard1:50052 --ca-cert /certs/ca.crt --tls-cert /certs/chunkserver.crt --tls-key /certs/chunkserver.key --rack-id a
+  chunkserver1-shard2:
+    command: /app/chunkserver --addr 0.0.0.0:50052 --config-servers config-server:50050 --storage-dir /data/cs1 --cold-storage-dir /data/cold --advertise-addr dfs-chunkserver1-shard2:50052 --ca-cert /certs/ca.crt --tls-cert /certs/chunkserver.crt --tls-key /certs/chunkserver.key --rack-id a
+  chunkserver-extra:
+    command: /app/chunkserver --addr 0.0.0.0:50052 --config-servers config-server:50050 --storage-dir /data/cs-extra --cold-storage-dir /data/cold --advertise-addr dfs-chunkserver-extra:50052 --ca-cert /certs/ca.crt --tls-cert /certs/chunkserver.crt --tls-key /certs/chunkserver.key --rack-id b

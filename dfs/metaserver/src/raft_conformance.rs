@@ -139,7 +139,7 @@ fn bounds() -> Vec<Bounds> {
                 init_members: 2,
                 max_config_changes: 1,
                 max_in_flight: 1,
-                tlc_states: 43_450,
+                tlc_states: 43_481,
                 ..BASE
             },
         ),
@@ -185,7 +185,7 @@ fn bounds() -> Vec<Bounds> {
                 max_config_changes: 1,
                 max_snapshots: 1,
                 max_in_flight: 1,
-                tlc_states: 532_457,
+                tlc_states: 535_238,
                 ..BASE
             },
         ),
@@ -211,7 +211,7 @@ fn bounds() -> Vec<Bounds> {
                 max_config_changes: 1,
                 max_in_flight: 1,
                 max_reads: 1,
-                tlc_states: 265_932,
+                tlc_states: 266_060,
                 ..BASE
             },
         ),
@@ -1168,7 +1168,7 @@ fn successors(w: &World, b: &Bounds) -> Vec<(Step, World, Events)> {
         let leader = core.role == Role::Leader;
         // Timeout: tick (a member) then start_election.
         if matches!(core.role, Role::Follower | Role::Candidate)
-            && core.is_voter()
+            && core.may_campaign()
             && term < b.max_term
         {
             let mut v = w.clone();
@@ -1183,7 +1183,7 @@ fn successors(w: &World, b: &Bounds) -> Vec<(Step, World, Events)> {
             v.observe(i, commit, term + 1, false, &mut events);
             out.push((Step::Timeout(i), v, events));
         }
-        if !core.is_voter() {
+        if !core.may_campaign() {
             // A node that is not a voter does not campaign.
             let mut v = w.clone();
             let node = v.node(i);

@@ -567,29 +567,37 @@ async fn files_live_in_the_ranges_of_a_node() {
     };
     assert!(sweep_all().await > 4, "a few keys at a time");
     // A listing ends a rename, too, whose file it would show twice.
-    let keys = vec![path_key("/z")];
-    let id_of = id(58);
-    let begun = update(
-        &kv,
-        latches,
-        keys,
-        move |view: &raftstore::range_disk::DiskView| rename::prepare(view, "/z", "/a2", &id_of),
-    );
-    let Ok(rename::Prepared::Locked(moving)) = begun.await else {
-        panic!("not locked");
-    };
-    let place = Step::Place {
-        from: "/z".into(),
-        id: id(58),
-        moving,
-    };
-    local.run(place).await.unwrap();
-    assert_eq!(list("/", "", 9).await, ["/a2"]);
-    rename::rename(&local, "/a2", "/z", &id(59))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(list("/", "", 9).await, ["/z"]);
+    // One is decided and not finished, and another goes back at once: also
+    // when nobody has looked at the file in between.
+    for (n, look) in [(58, true), (60, false)] {
+        let (keys, id_of) = (vec![path_key("/z")], id(n));
+        let begun = update(
+            &kv,
+            latches,
+            keys,
+            move |view: &raftstore::range_disk::DiskView| {
+                rename::prepare(view, "/z", "/a2", &id_of)
+            },
+        );
+        let Ok(rename::Prepared::Locked(moving)) = begun.await else {
+            panic!("not locked");
+        };
+        let place = Step::Place {
+            from: "/z".into(),
+            id: id(n),
+            moving,
+            undecided: None,
+        };
+        local.run(place).await.unwrap();
+        if look {
+            assert_eq!(list("/", "", 9).await, ["/a2"]);
+        }
+        rename::rename(&local, "/a2", "/z", &id(n + 1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(list("/", "", 9).await, ["/z"]);
+    }
     for path in ["/c", "/y"] {
         let (view, _) = kv.view(&[path_key(path)]).await.unwrap();
         assert!(Reader(&view).all_staged(path, "").unwrap().is_empty());

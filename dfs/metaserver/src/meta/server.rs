@@ -40,6 +40,8 @@ pub struct Args {
     pub cluster: String,
     pub config_servers: Vec<String>,
     pub min_write_replicas: usize,
+    /// See `Service::survive_rack_loss`.
+    pub survive_rack_loss: bool,
     pub tls: ClusterTls,
     pub keeper: Config,
     pub drain: Duration,
@@ -64,6 +66,41 @@ impl Web {
     fn running(&self) -> std::result::Result<&Running, StatusCode> {
         self.running.get().ok_or(StatusCode::SERVICE_UNAVAILABLE)
     }
+}
+
+/// The replicas on this node's disk. The first range is not only there: its
+/// first members are `args.nodes`, unless this node came later.
+fn hosted(args: &Args, db: Arc<rocksdb::DB>) -> Result<MultiRaft> {
+    let mut raft = MultiRaft::new(args.id, db, rand::random());
+    let mut members: Vec<NodeId> = args.nodes.keys().copied().collect();
+    members.sort();
+    let all = Bounds {
+        start: vec![],
+        end: None,
+    };
+    if !args.joins {
+        raft.open(1, all, &members)?;
+    }
+    raft.open_others()?;
+    Ok(raft)
+}
+
+/// See `MultiRaft::recover_alone`. The node must not run: the database is
+/// locked while it does.
+pub fn recover_alone(args: &Args) -> Result<()> {
+    let db = Arc::new(rocksdb::DB::open_default(args.storage.join("ranges"))?);
+    anyhow::ensure!(
+        !MultiRaft::is_empty(&db)?,
+        "there is no metadata in {:?}",
+        args.storage
+    );
+    let ranges = hosted(args, db)?.recover_alone()?;
+    println!(
+        "Node {} is now the only member of {} ranges. The disks of the others must never be used again.",
+        args.id,
+        ranges.len()
+    );
+    Ok(())
 }
 
 pub async fn run(args: Args) -> Result<()> {
@@ -105,17 +142,8 @@ pub async fn run(args: Args) -> Result<()> {
             meet_all(&args, disk, &client).await?;
         }
     }
-    let mut raft = MultiRaft::new(args.id, db, rand::random());
-    let mut members: Vec<NodeId> = args.nodes.keys().copied().collect();
-    members.sort();
-    let all = Bounds {
-        start: vec![],
-        end: None,
-    };
-    if !args.joins {
-        raft.open(1, all, &members)?;
-    }
-    raft.open_others()?;
+    let raft = hosted(&args, db)?;
+    let members: Vec<NodeId> = args.nodes.keys().copied().collect();
     let transport = HttpTransport::new(client.clone(), args.nodes.clone());
     let node = MultiNode::start(raft, transport.clone())?;
     let local = Local::new(Arc::new(node.clone()));
@@ -172,6 +200,7 @@ pub async fn run(args: Args) -> Result<()> {
         address: args.advertise,
         cluster: args.cluster,
         min_write_replicas: args.min_write_replicas,
+        survive_rack_loss: args.survive_rack_loss,
     };
     args.tls.spawn_reloader();
     let incoming = args.tls.bind_grpc(args.grpc).await?;

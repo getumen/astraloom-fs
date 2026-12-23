@@ -391,6 +391,14 @@ Committing(i, s1, c0, t) ==
 ----------------------------------------------------------------------------
 (* Steps a server takes on its own. *)
 
+(* A server that is not in the last configuration of its log campaigns as long as
+   it does not know that this one is committed, if it is in the one before
+   (dissertation, 4.2.2): it may be the only one that has the entry, and then
+   nobody else gets its vote. Its own vote does not count. *)
+MayCampaign(s, i) ==
+    \/ i \in Members(s.config)
+    \/ LogConfig /\ i \in Members(CfgAt(s, s.commit))
+
 (* tick, then start_election: a member whose timer fires; a single member
    becomes leader at once. *)
 Timeout(i) ==
@@ -398,9 +406,9 @@ Timeout(i) ==
         s1 == [s EXCEPT !.role = "Candidate", !.term = @ + 1, !.vote = i,
                         !.voters = {i}]
     IN /\ s.role \in {"Follower", "Candidate"}
-       /\ i \in Members(s.config)
+       /\ MayCampaign(s, i)
        /\ s.term < MaxTerm
-       /\ IF Cardinality(Members(s.config)) = 1
+       /\ IF Members(s.config) = {i}
             THEN LET s2 == BecomeLeader(s1, i)
                  IN /\ Committing(i, s2, s.commit, s2.term)
                     /\ elected' = elected \cup {<<s2.term, i>>}

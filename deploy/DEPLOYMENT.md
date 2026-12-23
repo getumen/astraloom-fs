@@ -85,7 +85,7 @@ Known limitations of the chart:
 
 - **Adding one:** raise `metaserver.replicaCount`.
 - **Taking one away:** `dfs_cli drain <id>` (the id is the pod number plus 1), wait until `dfs_cli nodes` shows 0 ranges on it, and lower `replicaCount`. Only the last pod can go this way, and not below `firstMembers`.
-- **One is down:** after five minutes its ranges go to other Masters, if there are more than three.
+- **One is down:** `dfs_cli nodes` shows it as silent. After five minutes its ranges go to other Masters, if there are more than three.
 - **One has lost its volume:** its pod logs `a node that lost its disk needs a new id`, and does not start. Give it one: `--set metaserver.newIds.2=7` for the third pod. It must be higher than every id used before.
 
 ## S3 access

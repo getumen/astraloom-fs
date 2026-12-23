@@ -38,6 +38,39 @@ pub struct Descriptor {
     pub splits: Vec<(usize, u64)>,
     /// See `View::floor`.
     pub floor: u64,
+    /// The entry (index and term) that froze the range, to merge it into its
+    /// left neighbour: until it is thawed nothing is written or read.
+    pub frozen: Option<(usize, u64)>,
+    /// For right neighbours that did not merge into this range: the index of
+    /// the last freeze that was given up. No merge for it does anything.
+    pub gave_up: Vec<(RangeId, usize)>,
+    /// The ranges whose keys came here by merges.
+    pub merged: Vec<Merged>,
+}
+
+/// A range that is no more. A replica of it can be left somewhere.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Merged {
+    pub range: RangeId,
+    pub into: RangeId,
+    /// Its last entry that matters, and its splits.
+    pub freeze: (usize, u64),
+    pub splits: Vec<(usize, u64)>,
+}
+
+impl Descriptor {
+    /// Whether merging `right` as of the entry `freeze` was given up here.
+    pub fn has_given_up(&self, right: RangeId, freeze: usize) -> bool {
+        let same = |(range, at): &(RangeId, usize)| *range == right && *at >= freeze;
+        self.gave_up.iter().any(same)
+    }
+
+    pub(crate) fn give_up(&mut self, right: RangeId, freeze: usize) {
+        if !self.has_given_up(right, freeze) {
+            self.gave_up.retain(|(range, _)| *range != right);
+            self.gave_up.push((right, freeze));
+        }
+    }
 }
 
 /// A snapshot of the database that keeps the database open.
@@ -150,6 +183,9 @@ pub struct RangeDisk {
     descriptor: RwLock<Descriptor>,
     /// The state as of the entry the log was cut at last.
     pinned: Mutex<Option<DiskView>>,
+    /// Raft keys of replicas that go with the next snapshot that is installed:
+    /// their ranges are part of this one there.
+    replaces: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
 }
 
 impl RangeDisk {
@@ -162,12 +198,16 @@ impl RangeDisk {
             version: 0,
             splits: vec![],
             floor: 0,
+            frozen: None,
+            gave_up: vec![],
+            merged: vec![],
         };
         Self {
             log: RangeStore::new(db.clone(), range),
             db,
             descriptor: RwLock::new(descriptor),
             pinned: Mutex::new(None),
+            replaces: Default::default(),
         }
     }
 
@@ -183,6 +223,7 @@ impl RangeDisk {
             db: db.clone(),
             descriptor: RwLock::new(descriptor),
             pinned: Mutex::new(None),
+            replaces: Default::default(),
         }))
     }
 
@@ -242,20 +283,73 @@ impl RangeDisk {
         Ok(self.db.write(write)?)
     }
 
-    /// Applies entry `index`, which raises the floor to `floor` if it is lower.
-    pub fn apply_floor(&self, index: usize, floor: u64) -> Result<()> {
+    /// Applies entry `index`, which changes the descriptor only.
+    pub fn apply_descriptor(&self, index: usize, descriptor: Descriptor) -> Result<()> {
         ensure!(
             index == self.applied()? + 1,
             "entry {index} is not the next"
         );
-        let mut descriptor = self.descriptor();
-        descriptor.floor = descriptor.floor.max(floor);
         let mut write = rocksdb::WriteBatch::default();
         write.put(self.log.key(DESCRIPTOR), serde_json::to_vec(&descriptor)?);
         write.put(self.log.key(APPLIED), (index as u64).to_be_bytes());
         self.db.write(write)?;
         *self.descriptor.write().expect("Lock poisoned") = descriptor;
         Ok(())
+    }
+
+    /// Applies entry `index`, which takes in the replica `right` of the next range,
+    /// frozen by the entry `freeze`: its keys are this range's from now on, and
+    /// its log goes with the same write.
+    pub fn apply_merge(&self, index: usize, right: &RangeDisk, freeze: (usize, u64)) -> Result<()> {
+        ensure!(
+            index == self.applied()? + 1,
+            "entry {index} is not the next"
+        );
+        let (mut left, right_was) = (self.descriptor(), right.descriptor());
+        ensure!(
+            right_was.frozen == Some(freeze)
+                && left.bounds.end.as_ref() == Some(&right_was.bounds.start),
+            "{right_was:?} cannot merge into {left:?}"
+        );
+        left.bounds.end = right_was.bounds.end;
+        left.version = left.version.max(right_was.version) + 1;
+        left.floor = left.floor.max(right_was.floor);
+        for (range, at) in right_was.gave_up {
+            left.give_up(range, at);
+        }
+        left.gave_up.retain(|(range, _)| *range != right_was.range);
+        // A split gives both sides the list.
+        for merged in right_was.merged {
+            if !left.merged.contains(&merged) {
+                left.merged.push(merged);
+            }
+        }
+        left.merged.push(Merged {
+            range: right_was.range,
+            into: left.range,
+            freeze,
+            splits: right_was.splits,
+        });
+        let mut write = rocksdb::WriteBatch::default();
+        let (first, last) = right.log.span();
+        write.delete_range(first, last);
+        write.put(self.log.key(DESCRIPTOR), serde_json::to_vec(&left)?);
+        write.put(self.log.key(APPLIED), (index as u64).to_be_bytes());
+        self.db.write(write)?;
+        *self.descriptor.write().expect("Lock poisoned") = left;
+        Ok(())
+    }
+
+    /// The next snapshot that is installed takes the place of `others`, too, in
+    /// the same write.
+    pub fn will_replace<'a>(&self, others: impl Iterator<Item = &'a RangeDisk>) {
+        let spans = others.map(|other| other.log.span()).collect();
+        *self.replaces.lock().expect("Mutex poisoned") = spans;
+    }
+
+    /// Whether the replica is still on disk.
+    pub fn exists(&self) -> Result<bool> {
+        Ok(self.log.get(DESCRIPTOR)?.is_some())
     }
 
     /// Applies the entry of `index` and `term`, which splits the range at
@@ -292,6 +386,9 @@ impl RangeDisk {
             version: left.version,
             splits: vec![],
             floor: left.floor,
+            frozen: None,
+            gave_up: left.gave_up.clone(),
+            merged: left.merged.clone(),
         };
         let (start, term) = SPLIT_START;
         let meta = SnapshotMeta {
@@ -311,6 +408,27 @@ impl RangeDisk {
         self.db.write(write)?;
         *self.descriptor.write().expect("Lock poisoned") = left;
         Ok(())
+    }
+
+    /// Makes `config` the configuration that the log begins with, in a new term
+    /// and without a vote. The log must have been cut at its end.
+    pub fn restart_with(&self, config: ClusterConfiguration) -> Result<()> {
+        let bytes = self.log.get(b"snapshot_meta")?.context("no snapshot")?;
+        let mut meta: SnapshotMeta = serde_json::from_slice(&bytes)?;
+        ensure!(
+            meta.last_included_index == self.applied()?,
+            "the log was not cut"
+        );
+        let term = self.log.get(b"term")?.map_or(Ok(0), |bytes| {
+            let bytes = bytes.try_into().ok().context("Corrupted term")?;
+            anyhow::Ok(u64::from_be_bytes(bytes))
+        })?;
+        meta.config = config;
+        let pairs = vec![
+            (b"snapshot_meta".to_vec(), serde_json::to_vec(&meta)?),
+            (b"term".to_vec(), (term + 1).to_be_bytes().to_vec()),
+        ];
+        self.log.write_batch(pairs, vec![b"vote".to_vec()])
     }
 
     /// After a restart: `core` goes on from the state on disk. The log is cut
@@ -454,6 +572,9 @@ impl RaftStore for RangeDisk {
                     "a snapshot with another range's key"
                 );
                 write.put(state_key(&key), value);
+            }
+            for (first, last) in self.replaces.lock().expect("Mutex poisoned").drain(..) {
+                write.delete_range(first, last);
             }
             write.put(self.log.key(APPLIED), (index as u64).to_be_bytes());
             write.put(self.log.key(DESCRIPTOR), serde_json::to_vec(&descriptor)?);
