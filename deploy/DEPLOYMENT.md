@@ -37,7 +37,7 @@ The image holds all binaries under `/app` (`master`, `config_server`, `chunkserv
 
 ## Certificates
 
-Every connection inside the cluster uses mutual TLS with certificates of a cluster CA; the servers do not start without them (see [docs/internal_tls.md](../docs/internal_tls.md)). Each role has a Secret with `ca.crt`, `tls.crt` and `tls.key`, mounted at `/certs`: `<fullname>-tls-master` (both shards), `-tls-config`, `-tls-chunkserver` and `-tls-client` (the S3 gateway). Either:
+Every connection inside the cluster uses mutual TLS with certificates of a cluster CA; the servers do not start without them (see [docs/internal_tls.md](../docs/internal_tls.md)). Each role has a Secret with `ca.crt`, `tls.crt` and `tls.key`, mounted at `/certs`: `<fullname>-tls-master`, `-tls-config`, `-tls-chunkserver` and `-tls-client` (the S3 gateway). Either:
 
 - set `tls.certManager.enabled=true`: the chart creates a CA of its own for the release and has cert-manager issue the four certificates from it (`tls.certManager.issuerRef` uses your own Issuer instead; a `ClusterIssuer` is refused unless `tls.certManager.allowClusterIssuer=true`). Restrict who can request certificates from the Issuer, e.g. with cert-manager approver-policy: see [docs/internal_tls.md](../docs/internal_tls.md#who-can-issue); or
 - create the Secrets yourself. For a test cluster, from `test_scripts/generate_certs.sh`:

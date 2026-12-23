@@ -92,7 +92,7 @@ struct Args {
 
     /// With --ranges: the rack, or whatever else this Master can be lost
     /// together with. A range has its replicas in different ones if it can.
-    #[arg(long, default_value = "", requires = "ranges")]
+    #[arg(long, env = "RACK_ID", default_value = "", requires = "ranges")]
     rack_id: String,
 
     #[command(flatten)]

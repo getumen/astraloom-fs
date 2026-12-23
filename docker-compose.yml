@@ -31,6 +31,7 @@ services:
     container_name: dfs-master1
     command: /app/master --ranges --addr 0.0.0.0:50051 --id 1 --peers 2=https://master2:8080,3=https://master3:8080 --raft-url https://master1:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master1:50051 --shard-id masters --config-servers config-server:50050 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
     environment:
+      - RACK_ID=${MASTER1_RACK:-}
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
       - DFS_CA_CERT=/certs/ca.crt
       - DFS_TLS_CERT=/certs/admin.crt
@@ -74,6 +75,7 @@ services:
     container_name: dfs-master2
     command: /app/master --ranges --addr 0.0.0.0:50051 --id 2 --peers 1=https://master1:8080,3=https://master3:8080 --raft-url https://master2:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master2:50051 --shard-id masters --config-servers config-server:50050 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
     environment:
+      - RACK_ID=${MASTER2_RACK:-}
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
       - DFS_CA_CERT=/certs/ca.crt
       - DFS_TLS_CERT=/certs/admin.crt
@@ -117,6 +119,7 @@ services:
     container_name: dfs-master3
     command: /app/master --ranges --addr 0.0.0.0:50051 --id 3 --peers 1=https://master1:8080,2=https://master2:8080 --raft-url https://master3:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master3:50051 --shard-id masters --config-servers config-server:50050 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
     environment:
+      - RACK_ID=${MASTER3_RACK:-}
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
       - DFS_CA_CERT=/certs/ca.crt
       - DFS_TLS_CERT=/certs/admin.crt
@@ -162,6 +165,7 @@ services:
     container_name: dfs-master4
     command: /app/master --ranges --new-node --addr 0.0.0.0:50051 --id 4 --peers 1=https://master1:8080,2=https://master2:8080 --raft-url https://master4:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master4:50051 --shard-id masters --config-servers config-server:50050 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
     environment:
+      - RACK_ID=${MASTER4_RACK:-}
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
       - DFS_CA_CERT=/certs/ca.crt
       - DFS_TLS_CERT=/certs/admin.crt
