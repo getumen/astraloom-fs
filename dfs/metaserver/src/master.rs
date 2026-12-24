@@ -595,6 +595,15 @@ pub struct MasterState {
     /// which keeps `files` only while it looks at them.
     #[serde(skip)]
     pub named_copies: bool,
+    /// Each block has to outlive the loss of any one rack, and so must not be
+    /// brought into fewer racks for want of a word from a ChunkServer
+    /// (`may_replace`).
+    #[serde(skip)]
+    pub survive_rack_loss: bool,
+    /// The racks of the ChunkServers that this Master has ever heard, also of
+    /// those that it does not hear now.
+    #[serde(skip)]
+    pub last_racks: HashMap<String, String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1530,6 +1539,52 @@ impl MasterState {
         })
     }
 
+    /// Whether a new copy or shard on `target` may be listed in place of the
+    /// one on `lost`, when the good ones on servers that are heard are on
+    /// `held`, and `readable` of them are enough to read the block.
+    ///
+    /// The one on a server that is not heard may be there all the same, and is
+    /// deleted once it is not listed. Only the loss of the rack of `target` can
+    /// do more harm afterwards than before, so enough has to be left then
+    /// (formal/tla/HealRacks.tla, formal/tla/HealShards.tla).
+    fn may_replace(&self, lost: &str, target: &str, held: &[String], readable: usize) -> bool {
+        if !self.survive_rack_loss || self.chunk_servers.contains_key(lost) {
+            return true;
+        }
+        let rack = self.rack(target);
+        held.iter().filter(|s| self.rack(s) != rack).count() >= readable
+    }
+
+    /// A copy for a block that has enough of them, but all that are heard and
+    /// good in one rack, beside one that is not. (With all of them good, see
+    /// `spread_move`.) The target, and the location that it replaces.
+    fn copy_apart<'a>(
+        &'a self,
+        block: &'a crate::dfs::BlockInfo,
+        held: &[String],
+    ) -> Option<(&'a String, &'a String)> {
+        if !self.survive_rack_loss
+            || self.pending_copy_count(&block.block_id) > 0
+            || self.racks(held.iter().map(String::as_str)).len() != 1
+        {
+            return None;
+        }
+        let lost = |l: &&String| !held.contains(*l);
+        let free: Vec<&String> = self
+            .chunk_servers
+            .keys()
+            .filter(|s| !held.contains(s) && !self.copy_target_blocked(&block.block_id, s))
+            .collect();
+        let target = self.best_target(&free, held)?;
+        if self.rack(target) == self.rack(&held[0]) {
+            return None;
+        }
+        // On a server that has a bad copy, the new one is in its place.
+        let in_place = block.locations.iter().find(|l| *l == target);
+        let replaced = in_place.or_else(|| block.locations.iter().find(lost))?;
+        Some((target, replaced))
+    }
+
     /// A move that puts the copies of `block` in more racks, if they could be:
     /// they gather in one when the others are down as the block is written or
     /// healed. None while another copy of the block is under way.
@@ -1668,6 +1723,8 @@ impl MasterState {
                 .unwrap_or_default()
         };
 
+        self.last_racks
+            .insert(req.chunk_server_address.clone(), rack_id.clone());
         self.chunk_servers.insert(
             req.chunk_server_address.clone(),
             ChunkServerStatus {
@@ -2779,14 +2836,25 @@ pub(crate) fn heal_under_replicated_blocks(state: &mut MasterState) {
                         .collect();
                     let coming = copies.iter().filter(|(_, c)| c.block_id == block.block_id);
                     held.extend(coming.map(|(_, c)| c.target_chunk_server_address.clone()));
+                    // The shards that are coming may not arrive. In the rack of
+                    // the old one a new one does no harm.
+                    let there = &held[..live_count];
+                    let free: Vec<&String> = free
+                        .into_iter()
+                        .filter(|s| {
+                            let same = state.last_racks.get(loc);
+                            same.is_some_and(|r| r == state.rack(s))
+                                || state.may_replace(loc, s, there, k)
+                        })
+                        .collect();
                     let in_place = state.chunk_servers.contains_key(loc) && !taken(loc);
                     let target = state.best_target(&free, &held).or(in_place.then_some(loc));
                     let target = match target {
                         Some(t) => t.clone(),
                         None => {
                             tracing::warn!(
-                                "EC heal: no free CS to hold reconstructed shard {} of block {}; \
-                                 cluster may need more nodes",
+                                "EC heal: no CS that may hold reconstructed shard {} of block {} now; \
+                                 cluster may need more nodes, or more racks",
                                 shard_idx,
                                 block.block_id
                             );
@@ -2849,9 +2917,30 @@ pub(crate) fn heal_under_replicated_blocks(state: &mut MasterState) {
                 if needed == 0 {
                     // Whole; but not if one loss could take all of it.
                     // Behind every repair, and some at a time.
-                    if live_locs.len() == block.locations.len()
-                        && state.copy_tracker.copies.len() + copies.len() < MAX_SPREAD_COPIES
-                    {
+                    if state.copy_tracker.copies.len() + copies.len() >= MAX_SPREAD_COPIES {
+                        continue;
+                    }
+                    if live_locs.len() < block.locations.len() {
+                        if let Some((target, lost)) = state.copy_apart(block, &live_locs) {
+                            tracing::info!(
+                                "Healer: copying block {} to {}, in another rack, in place of {}",
+                                block.block_id,
+                                target,
+                                lost
+                            );
+                            copies.push((
+                                live_locs[0].clone(),
+                                ChunkServerCommand {
+                                    r#type: 1, // REPLICATE
+                                    block_id: block.block_id.clone(),
+                                    target_chunk_server_address: target.clone(),
+                                    replaces_location: lost.clone(),
+                                    blake3: block.blake3.clone(),
+                                    ..Default::default()
+                                },
+                            ));
+                        }
+                    } else {
                         if let Some((source, target)) = state.spread_move(block) {
                             tracing::info!(
                                 "Healer: moving a copy of block {} from {} to {}, in another rack",
@@ -2920,13 +3009,23 @@ pub(crate) fn heal_under_replicated_blocks(state: &mut MasterState) {
                     .collect();
 
                 // Replicas a new copy should replace (dead server or corrupt copy).
-                let mut lost_locs = block
+                let mut lost_locs: Vec<&String> = block
                     .locations
                     .iter()
-                    .filter(|l| !live_locs.contains(*l) && !targets.contains(*l) && !involved(l));
+                    .filter(|l| !live_locs.contains(*l) && !targets.contains(*l) && !involved(l))
+                    .collect();
 
                 for target in &targets {
-                    let in_place = block.locations.contains(target);
+                    // Listed beside the others if it may replace none: the other
+                    // new copies do not count, as they may not arrive.
+                    let replaced = if block.locations.contains(target) {
+                        None // in its place
+                    } else {
+                        lost_locs
+                            .iter()
+                            .position(|l| state.may_replace(l, target, &live_locs, 1))
+                            .map(|i| lost_locs.remove(i).clone())
+                    };
                     copies.push((
                         source.clone(),
                         ChunkServerCommand {
@@ -2939,11 +3038,7 @@ pub(crate) fn heal_under_replicated_blocks(state: &mut MasterState) {
                             ec_shard_sources: vec![],
                             original_block_size: 0,
                             master_term: 0, // Term set by heartbeat response
-                            replaces_location: if in_place {
-                                String::new()
-                            } else {
-                                lost_locs.next().cloned().unwrap_or_default()
-                            },
+                            replaces_location: replaced.unwrap_or_default(),
                             blake3: block.blake3.clone(),
                             command_id: String::new(), // set by schedule_copy
                             ..Default::default()

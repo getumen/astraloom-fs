@@ -21,6 +21,7 @@ How each check is tied to the code:
 | TLA+ `RequestRecord` | `meta::conformance` (`dfs/metaserver/src/meta/conformance.rs`) |
 | TLA+ `RaftLiveness` | none: RaftNode's timing runs on real clocks; the model is kept in step with the code by hand (see its section) |
 | Lean `Auth`, `Policy` | the Rust functions give for every input what the Lean functions give: by a test with all inputs, or, where these have no bound, by Verus about the Rust code (see its section) |
+| TLA+ and Lean `MasterList` | none yet: they specify a change that is not implemented (`docs/finding_masters.md`); the implementation has to add the tie |
 | TLA+ `Epoch`, `ShardEpoch` | none: the models are abstractions, kept in step with the code by hand; `shard_term_divergence_test.sh` runs the case of `ShardEpoch-Shared.cfg` on the Docker cluster |
 | TLA+ `ClientDedup`, `ClientSessionExpiry` | none: the models abstract Raft to an ordered log (or to attempts applied in any order); unit tests in `sessions.rs` and `master.rs` replay their cases on the real code |
 
@@ -459,6 +460,41 @@ The code (`is_removed`, `open` and `meet_unknown` in `multi.rs`) is tested by th
 `RecoverAlone.tla` models the last of two members, which goes on alone when the other is lost for good (`docs/two_machines.md`). TLC checks `NothingLost` (it has everything that was answered) in 596 distinct states. It must not if a majority was possible without it (`-Three`), it has to take its whole log and not only what it knows to be committed (`-Known`), and only one may do it (`-Both`); the code cannot prevent the last. Elections and changes of members are not modelled.
 
 `DiskId.tla` models a node whose disk is empty, which cannot tell whether it is new or has lost another disk. All first members have to write down the number of its disk before it takes part. TLC checks `Remembers` (no node takes part under an id whose votes it has forgotten) for three nodes that lose two disks, in 29,174 distinct states. The answers of a majority are not enough (`DiskId-Majority.cfg`), and the numbers must be durable (`DiskId-Forgets.cfg`). `DiskId-Begins.cfg` shows that a new cluster can begin. **The model found two holes in the code as it was first written:** a node with a new disk took part if it was the first one up after a power failure, or if it had lost its disk before it was in the list of nodes. The code is `meet_all` in `meta/server.rs` and `MultiRaft::meet`; that the numbers survive a power failure is tested, the rest only by `ranges_test.sh`.
+
+## TLC and Lean: finding the Masters
+
+```sh
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/MasterList.cfg formal/tla/MasterList.tla
+```
+
+`MasterList.tla` and `formal/lean/MasterList.lean` are the specification of a change that is **not implemented yet**: ChunkServers and clients find the Masters without a Config Server (`docs/finding_masters.md`). No code is checked against them. The implementation has to add that: a comparison of its functions with those of `MasterList.lean`, as for `Auth.lean`, and a test of the steps of the model.
+
+The Masters keep a list of themselves in the metadata, with a number that rises with every change. Each writes itself in and keeps a copy; ChunkServers and clients (readers) take a copy with a higher number from any answer, and ask all Masters of their list and all their seeds, the addresses they were started with. In the model Masters are cut off from the others but still answer, stop, come back at another address, lose their disk, come later, and are forgotten by an operator. TLC checks, for three Masters, one reader and two faults, in 54,239 distinct states:
+
+- `OneList`: lists with the same number are the same;
+- `NeverBack`: a reader's list never becomes an older one;
+- `Remembers`: no Master takes part under an id that had another disk;
+- `Learns`: a reader that can find some Master that is not cut off, from its list or its seeds, in the end knows all of these and where they are.
+
+It also passed with three faults (381,478 states) and with two readers and one fault (19,554 states), which `check.sh` does not run.
+
+What the variants show:
+
+- `MasterList-First.cfg`: a reader asks only the first Master that answers. It can be one that is cut off, and the list stays old: `Learns` fails.
+- `MasterList-SeedsOnce.cfg`: a reader that has a list does not ask its seeds any more. All Masters of its list can be cut off: `Learns` fails.
+- `MasterList-StaysOut.cfg`: a Master that was forgotten, but was only cut off, does not write itself in again. `Learns` fails.
+- `MasterList-Latest.cfg`: a reader takes whatever list comes last. `NeverBack` fails.
+- `MasterList-SameNumber.cfg`: to forget a Master does not change the number. `OneList` fails.
+- `MasterList-DropRecord.cfg`: to forget a Master deletes its record. `Remembers` fails: it comes back under its id with an empty disk.
+- `MasterList-Lost.cfg`: not a broken variant, but what the design needs. A reader loses the cluster (`NeverLost` fails) if all Masters of its list and all its seeds are replaced while it hears nothing.
+
+Not modelled: time, so neither how long a reader is behind nor when a Master counts as silent; the Raft group that has the list, which is one copy here (`Raft.tla`), and that a Master that is up reaches it, which is assumed. `Learns` is only about runs in which operators stop forgetting and Masters stop coming back at some time; faults are limited in number.
+
+`HealRacks.tla` is the rule of the same document for a Master that does not hear all ChunkServers: a new copy takes the place of one that is not heard of only if the copies that are, with the new one, are in two racks. TLC checks for five servers in two racks, any set of them heard, and one server lost, in 4,032 distinct states, that no step of the healer brings copies from two racks into one (`StaysInTwo`), that every block still gets enough copies (`Heals`), and that they get into two racks again if the silent server never returns (`Spreads`). `HealRacks-Replaces.cfg` is without the rule, and fails in one step. `HealRacks-Gathered.cfg` leaves a block alone that has three copies in one rack: `Spreads` fails. `HealRacks-Unnoticed.cfg` shows the limit: the leader counts on a server that was lost and that it has not missed yet. Not modelled: moves for balance, which only happen while all servers of the block are heard.
+
+`HealShards.tla` is the same for a block of two data and two parity shards in two racks, which cannot be listed beside each other. TLC checks that they outlive a rack after each step (`StaysApart`), that a rack that was replaced is filled again (`FillsRack`), and that a leader that once heard the lost servers repairs whatever can be read (`Repairs`): in 4,374 distinct states with four servers in one rack, and in 6,561 with three in each (`HealShards-Spares.cfg`). Variants: a new shard always takes the place (`-Replaces`, `StaysApart` fails), the shards with the new one have to outlive a rack (`-All`, `FillsRack` fails), and the racks of lost servers are not remembered (`-Forgets`, `Repairs` fails). A leader that never heard them, when one shard in each rack is lost for good, waits for ever: that is not excluded.
+
+`dfs/metaserver/src/meta/heal_conformance.rs` checks the healer against both, with the function that records a copy: from every set of locations that the code reaches and any servers heard, each of its steps is one of the model, it does nothing only where the model has nothing to do, and it reaches as many states as TLC.
 
 ## TLC: converting cold blocks to erasure coding
 

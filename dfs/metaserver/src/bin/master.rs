@@ -408,6 +408,7 @@ async fn run_ranges(args: Args, tls: ClusterTls, advertise: String) -> anyhow::R
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(2_000),
+            survive_rack_loss: args.survive_rack_loss,
             floor_ms: ms(seconds("REQUEST_RECORD_SECS", 86400)),
         },
         drain: args.shutdown.drain(),

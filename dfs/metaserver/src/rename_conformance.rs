@@ -374,14 +374,14 @@ fn explore() -> Result<Stats, String> {
         stats.deleted += usize::from(world.del == Client::Ok);
         stats.created += usize::from(world.crt == Client::Ok);
         let mut moves: Vec<(String, World)> = Vec::new();
-        for t in 0..TXS.len() {
+        for (t, tx) in TXS.iter().enumerate() {
             let mut w = world.clone();
             let before = w.pc[t];
             if w.step_tx(t) {
                 if before == Pc::Idle && w.pc[t] == Pc::Failed && world.a.files.contains_key(SRC) {
                     stats.aborted_by_lock += 1;
                 }
-                moves.push((format!("{}:{:?}", TXS[t], before), w));
+                moves.push((format!("{}:{:?}", tx, before), w));
             }
         }
         let mut w = world.clone();

@@ -1891,6 +1891,8 @@ mod tests {
             sessions: Default::default(),
             copy_tracker: Default::default(),
             named_copies: false,
+            survive_rack_loss: false,
+            last_racks: HashMap::new(),
             files: std::collections::BTreeMap::new(),
             writes: Default::default(),
             next_generation: 0,

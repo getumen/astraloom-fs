@@ -3,8 +3,9 @@
 # (Policy.lean), and that the Rust code decides as the functions they are about:
 # by a table of all inputs, or, where these have no bound, by a proof of Verus
 # about the Rust code and one of Lean about what Verus proved (Unbounded.lean).
-# Then changes to these functions, each of which a proof or the comparison has to
-# notice.
+# The proofs about the list of the Masters (MasterList.lean), for which there is
+# no Rust code yet. Then changes to all these functions, each of which a proof or
+# the comparison has to notice.
 #
 # LEAN: the executable of Lean 4.37.1, VERUS: that of Verus (formal/run_local.sh
 # downloads both).
@@ -62,7 +63,7 @@ specs_are_those_of_lean() {
     } >"$tmp/unbounded.lean" && proved "$tmp/unbounded.lean"
 }
 
-for file in Auth Policy; do
+for file in Auth Policy MasterList; do
     proved "$here/$file.lean"
     echo "$file.lean: $(grep -cE '^(private )?theorem ' "$here/$file.lean") theorems are proved"
 done
@@ -74,6 +75,9 @@ specs_are_those_of_lean "$unbounded" "$here"
 echo "Those with inputs without a bound give the same for every input"
 
 # $1: a file, $2: a line's text, that occurs once, $3: what to have instead.
+# For a file of `unimplemented`, a proof has to notice it: there is no Rust code
+# to compare with.
+unimplemented=" MasterList.lean "
 broken() {
     local file=$1 from=$2 to=$3 by
     rm -rf "$tmp/broken" && mkdir "$tmp/broken"
@@ -87,6 +91,9 @@ open(path, "w").write(text.replace(os.environ["FROM"], os.environ["TO"]))
 PY
     if ! proved "$tmp/broken/$file" >/dev/null; then
         by="a proof"
+    elif [[ $unimplemented == *" $file "* ]]; then
+        echo "No proof noticed that '$from' became '$to'" >&2
+        exit 1
     elif ! same_as_rust "$tmp/broken"; then
         by="the comparison"
     elif ! specs_are_those_of_lean "$unbounded" "$tmp/broken" >/dev/null; then
@@ -166,3 +173,18 @@ broken_rust '        Some(expires) => 0 < expires && expires' '        Some(expi
     '        0 < expires->0 &&' '        0 <= expires->0 &&'
 broken_rust "|| starts_with(header, &['x', '-', 'a', 'm', 'z', '-']);" "|| starts_with(header, &['x', '-', 'a', 'm', 'z']);" \
     "(6 <= header.len() && header.take(6) == seq!['x', '-', 'a', 'm', 'z', '-'])" "(5 <= header.len() && header.take(5) == seq!['x', '-', 'a', 'm', 'z'])"
+
+# Broken variants of MasterList.lean.
+adopt='heard.cluster = held.cluster ∧ held.number < heard.number then'
+broken MasterList.lean "$adopt" 'held.number < heard.number then'
+broken MasterList.lean "$adopt" 'heard.cluster = held.cluster then'
+broken MasterList.lean 'then m.number else m.number + 1' 'then m.number else m.number'
+broken MasterList.lean 'if r.disk = disk then (m.put' 'if r.disk = disk ∨ r.listed = false then (m.put'
+broken MasterList.lean 'if silent then (m.put id { r with listed := false }, true)' \
+    'if silent then ({ m.put id { r with listed := false } with records := fun i => if i = id then none else m.records i }, true)'
+broken MasterList.lean '| some r => if silent then (m.put' '| some r => if silent ∨ r.listed then (m.put'
+broken MasterList.lean '⟨disk, address, true⟩, true) else' '⟨disk, address, r.listed⟩, true) else'
+broken MasterList.lean '⟨disk, address, true⟩, true) else' '⟨disk, r.address, true⟩, true) else'
+broken MasterList.lean 'once (held ++ seeds)' 'once held'
+broken MasterList.lean 'once (held ++ seeds)' 'if held.isEmpty then once seeds else once held'
+broken MasterList.lean 'once (held ++ seeds)' 'held ++ seeds'

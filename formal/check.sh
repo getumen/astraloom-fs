@@ -305,7 +305,7 @@ done
 
 java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers auto -metadir "$tmp/RaftRemoval" \
     -config "$root/formal/tla/RaftRemoval.cfg" "$root/formal/tla/RaftRemoval.tla"
-for model in RangeSplit SplitSnapshots SplitQuorum SplitQuorum-Removed RequestRecord RenameLock RenameLock-Opposite BucketClose CopyNames DiskId RangeMerge RecoverAlone; do
+for model in RangeSplit SplitSnapshots SplitQuorum SplitQuorum-Removed RequestRecord RenameLock RenameLock-Opposite BucketClose CopyNames DiskId RangeMerge RecoverAlone MasterList HealRacks HealShards HealShards-Spares; do
     java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/$model" \
         -config "$root/formal/tla/$model.cfg" "$root/formal/tla/${model%%-*}.tla"
 done
@@ -327,7 +327,14 @@ for variant in "RangeSplit-NoVersion:12:Invariant RightState is violated" "Range
     "RangeMerge-Forgets:12:Invariant OneOwner is violated" "RangeMerge-Reads:12:Invariant NoOldReads is violated" "RangeMerge-Happens:12:Invariant NeverMerges is violated" \
     "RaftRemoval-Start:12:Invariant NotBegun is violated" "RaftRemoval-AsFirst:12:Invariant ElectionSafety is violated" "RaftRemoval-Votes:12:Invariant ElectionSafety is violated" \
     "RaftRemoval-Earlier:12:Invariant OnAMajority is violated" \
-    "SplitQuorum-Delete:12:Invariant OnAMajority is violated" "SplitQuorum-Jump:12:Invariant OnAMajority is violated" "SplitQuorum-LastOnly:12:Invariant OnAMajority is violated"; do
+    "SplitQuorum-Delete:12:Invariant OnAMajority is violated" "SplitQuorum-Jump:12:Invariant OnAMajority is violated" "SplitQuorum-LastOnly:12:Invariant OnAMajority is violated" \
+    "HealRacks-Replaces:13:Action property StaysInTwo is violated" "HealRacks-Unnoticed:13:Action property AlwaysInTwo is violated" \
+    "HealRacks-Gathered:13:Temporal properties were violated" "HealShards-Replaces:12:Invariant StaysApart is violated" \
+    "HealShards-All:13:Temporal properties were violated" "HealShards-Forgets:13:Temporal properties were violated" \
+    "MasterList-First:13:Temporal properties were violated" "MasterList-SeedsOnce:13:Temporal properties were violated" \
+    "MasterList-StaysOut:13:Temporal properties were violated" "MasterList-Latest:13:Action property NeverBack is violated" \
+    "MasterList-SameNumber:12:Invariant OneList is violated" "MasterList-DropRecord:12:Invariant Remembers is violated" \
+    "MasterList-Lost:12:Invariant NeverLost is violated"; do
     IFS=: read -r mode code message <<< "$variant"
     set +e
     java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/$mode" \

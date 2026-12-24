@@ -50,6 +50,8 @@ pub struct Config {
     pub split_bytes: usize,
     /// So is one with more steps than this in a second.
     pub split_steps: usize,
+    /// Whether each block has to outlive the loss of any one rack.
+    pub survive_rack_loss: bool,
     /// How far the floor of a range stays behind the clock.
     pub floor_ms: u64,
 }
@@ -117,6 +119,7 @@ impl Keeper {
     pub fn new(config: Config) -> Self {
         let mut state = MasterState {
             named_copies: true,
+            survive_rack_loss: config.survive_rack_loss,
             ..Default::default()
         };
         // Its commands have names instead of a term.

@@ -965,4 +965,6 @@ mod against_master;
 #[cfg(test)]
 mod conformance;
 #[cfg(test)]
+mod heal_conformance;
+#[cfg(test)]
 mod tests;
