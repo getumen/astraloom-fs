@@ -159,6 +159,21 @@ pub fn auth(
     })
 }
 
+/// The bytes that all reads of objects together may hold.
+pub fn read_buffer(env: impl Fn(&str) -> Option<String>) -> Result<usize, String> {
+    const NAME: &str = "S3_READ_BUFFER_BYTES";
+    let least = crate::sealed::MIN_BUDGET;
+    let Some(value) = env(NAME) else {
+        return Ok(64 * 1024 * 1024);
+    };
+    match value.parse() {
+        Ok(bytes) if bytes >= least => Ok(bytes),
+        _ => Err(format!(
+            "{NAME} is {value:?}: it has to be a number of bytes, at least {least}"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,6 +203,16 @@ mod tests {
         assert!(with(&[("S3_AUTH_ENABLED", "true")]).is_err());
         for other in ["False", "0", "no", "off"] {
             assert!(with(&[ROOT[0], ROOT[1], ("S3_AUTH_ENABLED", other)]).is_err());
+        }
+    }
+
+    #[test]
+    fn the_read_buffer_has_room_for_a_read() {
+        let with = |value: &str| read_buffer(|_| Some(value.to_string()));
+        assert_eq!(read_buffer(|_| None), Ok(67108864));
+        assert_eq!(with("1048576"), Ok(1048576));
+        for wrong in ["1048575", "0", "64M", "-1"] {
+            assert!(with(wrong).unwrap_err().contains("S3_READ_BUFFER_BYTES"));
         }
     }
 

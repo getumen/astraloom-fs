@@ -30,6 +30,8 @@ pub enum BodyError {
     TooLarge,
     /// The body could not be read (the connection failed or ended early).
     Read(String),
+    /// The body is a copy of an object, which could not be read.
+    Source(String),
 }
 
 impl std::fmt::Display for BodyError {
@@ -38,6 +40,7 @@ impl std::fmt::Display for BodyError {
             BodyError::Auth(e) => write!(f, "{}", e),
             BodyError::TooLarge => write!(f, "the request body is too large"),
             BodyError::Read(e) => write!(f, "the request body could not be read: {}", e),
+            BodyError::Source(e) => write!(f, "the source could not be read: {}", e),
         }
     }
 }
@@ -73,6 +76,15 @@ impl BodyError {
                 crate::auth_middleware::s3_error_response(e)
             }
             BodyError::TooLarge => entity_too_large(resource),
+            BodyError::Source(e) => {
+                tracing::error!("{}: reading the source of a copy failed: {}", resource, e);
+                crate::objects::error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "InternalError",
+                    "The source of the copy could not be read.",
+                    resource,
+                )
+            }
             BodyError::Read(e) => {
                 tracing::warn!("{}: reading the request body failed: {}", resource, e);
                 crate::objects::error(
@@ -136,11 +148,6 @@ pub fn with_trailers(body: Body) -> (BodyStream, Trailers) {
         }
     });
     (data.boxed(), trailers)
-}
-
-/// A body that is `data`.
-pub fn whole(data: Bytes) -> BodyStream {
-    stream::iter([Ok(data)]).boxed()
 }
 
 /// A whole body of at most `limit` bytes, read to its end so that its

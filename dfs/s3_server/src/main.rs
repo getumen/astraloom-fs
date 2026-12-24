@@ -13,6 +13,7 @@ mod listing;
 mod objects;
 mod request;
 mod s3_types;
+mod sealed;
 mod settings;
 mod state;
 mod sts_handler;
@@ -178,6 +179,9 @@ async fn main() -> anyhow::Result<()> {
     let sse_manager = sse_manager(std::env::var("SSE_MASTER_KEY").ok().as_deref())?;
     tracing::info!("SSE-S3 enabled for every object");
 
+    let read_buffer = settings::read_buffer(env).map_err(anyhow::Error::msg)?;
+    let reader = sealed::Reader::new(sse_manager.clone(), read_buffer);
+
     let state = S3AppState {
         client,
         auth_enabled,
@@ -191,6 +195,7 @@ async fn main() -> anyhow::Result<()> {
         policy_evaluator,
         audit_logger: audit_logger.clone(),
         sse_manager,
+        reader,
     };
 
     let authed_routes = Router::new()

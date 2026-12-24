@@ -14,11 +14,12 @@ use anyhow::{anyhow, bail};
 use dfs_common::integrity::{self, Hash};
 use dfs_common::masters::Masters;
 use dfs_common::security::{ClusterTls, Role};
+use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use tokio::time::{sleep, Duration};
 use tonic::transport::Channel;
 
@@ -40,6 +41,17 @@ const MASTER_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often a client asks for the list of the Masters, and for how long.
 const LIST_EVERY: Duration = Duration::from_secs(30);
 const LIST_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long reads try a ChunkServer that did not answer only after the others.
+const SILENT_FOR: Duration = Duration::from_secs(30);
+
+/// What the clones of a Client know of the ChunkServers they read from.
+#[derive(Default)]
+struct ChunkServers {
+    /// The connections, kept so that many small reads need no new handshakes.
+    channels: HashMap<String, Channel>,
+    /// The servers that did not answer, and when that was.
+    silent: HashMap<String, tokio::time::Instant>,
+}
 
 /// Gives the requests that change state their identity (ClientSession in
 /// dfs.proto): every attempt of a request has the same, so that it is done at
@@ -87,6 +99,7 @@ pub struct Client {
     /// Largest block a write creates; larger writes use several blocks.
     block_size: usize,
     session: Arc<Session>,
+    chunk_servers: Arc<Mutex<ChunkServers>>,
 }
 
 /// Default for Client::with_block_size: well below the gRPC message limit.
@@ -220,7 +233,7 @@ impl std::error::Error for Corrupt {}
 /// `length` is 0) of a ReadBlock response, after verifying the response
 /// against the block's BLAKE3.
 fn verified_range(
-    resp: &crate::dfs::ReadBlockResponse,
+    resp: crate::dfs::ReadBlockResponse,
     offset: u64,
     length: u64,
     expected: &Hash,
@@ -245,7 +258,10 @@ fn verified_range(
         ));
     }
     let from = (offset - resp.data_offset) as usize;
-    Ok(resp.data[from..from + (end - offset) as usize].to_vec())
+    let mut data = resp.data;
+    data.truncate(from + (end - offset) as usize);
+    data.drain(..from);
+    Ok(data)
 }
 
 pub const DEFAULT_BLOCK_SIZE: usize = 64 * 1024 * 1024;
@@ -334,16 +350,6 @@ impl BlockWriter {
         Ok(())
     }
 
-    /// Appends `data`; a whole block is written as it is, without a copy.
-    pub async fn write_vec(&mut self, data: Vec<u8>) -> anyhow::Result<()> {
-        if !self.pending.is_empty() || data.len() != self.client.block_size {
-            return self.write(&data).await;
-        }
-        self.md5.consume(&data);
-        self.size += data.len() as u64;
-        self.write_block(data).await
-    }
-
     async fn write_block(&mut self, block: Vec<u8>) -> anyhow::Result<()> {
         let info = self
             .client
@@ -424,6 +430,7 @@ impl Client {
             hedge_delay_ms: None,
             block_size: DEFAULT_BLOCK_SIZE,
             session: Session::new(),
+            chunk_servers: Default::default(),
         };
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let (masters, tls) = (Arc::downgrade(&client.masters), client.tls.clone());
@@ -652,11 +659,6 @@ impl Client {
             size: 0,
             md5: md5::Context::new(),
         })
-    }
-
-    /// The size of the blocks writes create.
-    pub fn block_size(&self) -> usize {
-        self.block_size
     }
 
     /// Allocates the next block of the write `writer_id` of `dest` and
@@ -1041,14 +1043,15 @@ impl Client {
     }
 
     /// Reads `length` bytes at `offset` of the version `metadata` describes
-    /// (as returned by get_file_info), whatever version is current now.
+    /// (as returned by get_file_info), whatever version is current now. A
+    /// part of an erasure-coded block is checked against the hashes of its
+    /// shards only, not of the block (docs/block_integrity.md).
     pub async fn read_version_range(
         &self,
         metadata: &crate::dfs::FileMetadata,
         offset: u64,
         length: u64,
     ) -> anyhow::Result<Vec<u8>> {
-        let path = &metadata.path;
         // Validate range
         if offset >= metadata.size {
             bail!("Offset {} exceeds file size {}", offset, metadata.size);
@@ -1058,19 +1061,10 @@ impl Client {
         let mut result = Vec::with_capacity(bytes_to_read as usize);
         let end_offset = offset + bytes_to_read;
 
-        tracing::info!(
-            "read_file_range: path={}, offset={}, length={}, bytes_to_read={}, file_size={}, blocks={}",
-            path, offset, length, bytes_to_read, metadata.size, metadata.blocks.len()
-        );
-
         // Track cumulative file position
         let mut file_position = 0u64;
 
         // 2. Read blocks from ChunkServers
-        tracing::info!(
-            "Starting block iteration: {} blocks to process",
-            metadata.blocks.len()
-        );
         for block in metadata.blocks.iter().cloned() {
             tracing::debug!(
                 "Processing block: id={}, size={}, locations={:?}",
@@ -1104,7 +1098,7 @@ impl Client {
             let block_read_end = std::cmp::min(block.size, end_offset - block_start);
             let block_length = block_read_end - block_offset;
 
-            tracing::info!(
+            tracing::debug!(
                 "Reading from block {}: block_start={}, block_end={}, offset={}, length={}",
                 block.block_id,
                 block_start,
@@ -1113,21 +1107,11 @@ impl Client {
                 block_length
             );
 
-            let data = if block.ec_data_shards > 0 {
-                // For EC blocks: read the full block and apply offset/length slice
-                let full = self.read_ec_block(&block).await?;
-                let start = block_offset as usize;
-                let end = (block_offset + block_length) as usize;
-                full.get(start..end)
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "Block {} has {} bytes, not {}",
-                            block.block_id,
-                            full.len(),
-                            block.size
-                        )
-                    })?
-                    .to_vec()
+            let data = if block.ec_data_shards > 0 && block_length == block.size {
+                self.read_ec_block(&block).await?
+            } else if block.ec_data_shards > 0 {
+                self.read_ec_range(&block, block_offset, block_length)
+                    .await?
             } else {
                 self.read_block_range(
                     &block.locations,
@@ -1141,12 +1125,14 @@ impl Client {
             result.extend_from_slice(&data);
         }
 
-        tracing::info!(
-            "read_file_range completed: returned {} bytes (expected {})",
-            result.len(),
-            bytes_to_read
-        );
-
+        if result.len() as u64 != bytes_to_read {
+            bail!(
+                "Read {} bytes of {}, not {}",
+                result.len(),
+                metadata.path,
+                bytes_to_read
+            );
+        }
         Ok(result)
     }
 
@@ -1244,27 +1230,22 @@ impl Client {
         length: u64,
         expected: Hash,
     ) -> anyhow::Result<Vec<u8>> {
+        let request = ReadBlockRequest {
+            block_id: block_id.to_string(),
+            offset,
+            length,
+        };
         // Bounded as a whole (connect, handshake and transfer), so an
         // unresponsive ChunkServer makes the caller try the next replica.
-        let resp = tokio::time::timeout(CHUNK_READ_TIMEOUT, async {
-            let channel = self.connect_endpoint(location, Role::ChunkServer).await?;
-            let mut client = ChunkServerServiceClient::with_interceptor(
-                channel,
-                dfs_common::telemetry::tracing_interceptor
-                    as fn(tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status>,
-            )
-            .max_decoding_message_size(MAX_GRPC_MESSAGE_SIZE);
-
-            let request = tonic::Request::new(ReadBlockRequest {
-                block_id: block_id.to_string(),
-                offset,
-                length,
-            });
-            anyhow::Ok(client.read_block(request).await?.into_inner())
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("Reading block {} from {} timed out", block_id, location))??;
-        match verified_range(&resp, offset, length, &expected) {
+        let read = self.request_block(location, request);
+        let resp = match tokio::time::timeout(CHUNK_READ_TIMEOUT, read).await {
+            Ok(result) => result?,
+            Err(_) => {
+                self.did_not_answer(location);
+                bail!("Reading block {} from {} timed out", block_id, location)
+            }
+        };
+        match verified_range(resp, offset, length, &expected) {
             Ok(data) => Ok(data),
             Err(e) => {
                 tracing::error!("Block {} on {} is corrupt: {}", block_id, location, e);
@@ -1272,6 +1253,78 @@ impl Client {
                 let (id, loc) = (block_id.to_string(), location.to_string());
                 tokio::spawn(async move { client.report_bad_block(&id, &loc).await });
                 Err(Corrupt(format!("block {} on {}: {}", block_id, location, e)).into())
+            }
+        }
+    }
+
+    fn chunk_servers(&self) -> MutexGuard<'_, ChunkServers> {
+        self.chunk_servers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn did_not_answer(&self, location: &str) {
+        let mut servers = self.chunk_servers();
+        servers.channels.remove(location);
+        let now = tokio::time::Instant::now();
+        servers.silent.insert(location.to_string(), now);
+    }
+
+    fn is_silent(&self, location: &str) -> bool {
+        let servers = self.chunk_servers();
+        let since = servers.silent.get(location);
+        since.is_some_and(|since| since.elapsed() < SILENT_FOR)
+    }
+
+    /// Sends a ReadBlock to `location`, on the connection there is, or else
+    /// on a new one.
+    async fn request_block(
+        &self,
+        location: &str,
+        request: ReadBlockRequest,
+    ) -> anyhow::Result<crate::dfs::ReadBlockResponse> {
+        // Not a failure of the connection or of the server.
+        let is_answer = |status: &tonic::Status| {
+            use tonic::Code::{DataLoss, InvalidArgument, NotFound, OutOfRange};
+            matches!(
+                status.code(),
+                NotFound | OutOfRange | DataLoss | InvalidArgument
+            )
+        };
+        let send = |channel: Channel| {
+            let mut client = ChunkServerServiceClient::with_interceptor(
+                channel,
+                dfs_common::telemetry::tracing_interceptor
+                    as fn(tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status>,
+            )
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_SIZE);
+            let request = tonic::Request::new(request.clone());
+            async move { client.read_block(request).await }
+        };
+        let known = self.chunk_servers().channels.get(location).cloned();
+        if let Some(channel) = known {
+            match send(channel).await {
+                Ok(resp) => return Ok(resp.into_inner()),
+                Err(status) if is_answer(&status) => return Err(status.into()),
+                // The connection may be old: the server may have restarted, or
+                // this client's certificate may have been renewed.
+                Err(_) => self.chunk_servers().channels.remove(location),
+            };
+        }
+        let connected = self.connect_endpoint(location, Role::ChunkServer).await;
+        let channel = connected.inspect_err(|_| self.did_not_answer(location))?;
+        match send(channel.clone()).await {
+            Ok(resp) => {
+                let mut servers = self.chunk_servers();
+                servers.silent.remove(location);
+                servers.channels.insert(location.to_string(), channel);
+                Ok(resp.into_inner())
+            }
+            Err(status) => {
+                if !is_answer(&status) {
+                    self.did_not_answer(location);
+                }
+                Err(status.into())
             }
         }
     }
@@ -1310,11 +1363,15 @@ impl Client {
         if locations.is_empty() {
             bail!("Block {} has no locations", block_id);
         }
+        // A read of a large object asks many times: it waits only once for a
+        // server that is down.
+        let mut locations = locations.to_vec();
+        locations.sort_by_key(|location| self.is_silent(location));
 
         let hedge_delay = match self.hedge_delay_ms {
             Some(d) if locations.len() > 1 => tokio::time::Duration::from_millis(d),
             _ => {
-                for location in locations {
+                for location in &locations {
                     match self
                         .read_block_from_location(location, block_id, offset, length, expected)
                         .await
@@ -1546,6 +1603,114 @@ impl Client {
         Ok(data)
     }
 
+    /// Reads `length` bytes at `offset` of an erasure-coded block from the
+    /// data shards that have them. What a shard does not give is computed from
+    /// the same range of the others.
+    async fn read_ec_range(
+        &self,
+        block: &crate::dfs::BlockInfo,
+        offset: u64,
+        length: u64,
+    ) -> anyhow::Result<Vec<u8>> {
+        let end = offset.saturating_add(length);
+        if end > block.original_size {
+            bail!(
+                "Block {} has {} bytes, not {}",
+                block.block_id,
+                block.original_size,
+                end
+            );
+        }
+        let data_shards = block.ec_data_shards as usize;
+        let shard_len =
+            dfs_common::erasure::shard_len(block.original_size as usize, data_shards) as u64;
+        let mut pieces = Vec::new();
+        let mut at = offset;
+        while at < end {
+            let from = at % shard_len;
+            let len = (shard_len - from).min(end - at);
+            pieces.push(self.read_shard_range(block, (at / shard_len) as usize, from, len));
+            at += len;
+        }
+        Ok(futures_util::future::try_join_all(pieces).await?.concat())
+    }
+
+    /// Reads a range of data shard `index` of `block`, or computes it.
+    async fn read_shard_range(
+        &self,
+        block: &crate::dfs::BlockInfo,
+        index: usize,
+        offset: u64,
+        length: u64,
+    ) -> anyhow::Result<Vec<u8>> {
+        let (data_shards, parity_shards) = (
+            block.ec_data_shards as usize,
+            block.ec_parity_shards as usize,
+        );
+        let read = |i: usize| async move {
+            let location = block.locations.get(i).filter(|l| !l.is_empty());
+            let hash = block.shard_blake3.get(i).and_then(|h| integrity::parse(h));
+            let (Some(location), Some(hash)) = (location, hash) else {
+                bail!("shard {} has no location or no BLAKE3", i);
+            };
+            self.read_block_from_location(location, &block.block_id, offset, length, hash)
+                .await
+        };
+        let is_silent = |i: &usize| {
+            let location = block.locations.get(*i);
+            location.is_some_and(|location| self.is_silent(location))
+        };
+        let asked = !is_silent(&index);
+        if asked {
+            match read(index).await {
+                Ok(data) => return Ok(data),
+                Err(e) => tracing::warn!("Block {}, shard {}: {:#}", block.block_id, index, e),
+            }
+        }
+        let total = data_shards + parity_shards;
+        let mut shards: Vec<Option<Vec<u8>>> = vec![None; total];
+        let mut available = 0;
+        // Those that did not answer lately are asked only if the rest is not
+        // enough.
+        let (silent, rest): (Vec<usize>, Vec<usize>) = (0..total)
+            .filter(|&i| i != index || !asked)
+            .partition(is_silent);
+        for asked in [rest, silent] {
+            let mut reads: futures_util::stream::FuturesUnordered<_> = asked
+                .into_iter()
+                .map(|i| async move { (i, read(i).await) })
+                .collect();
+            while available < data_shards {
+                let Some((i, result)) = reads.next().await else {
+                    break;
+                };
+                if let Ok(data) = result {
+                    shards[i] = Some(data);
+                    available += 1;
+                }
+            }
+        }
+        if available < data_shards {
+            bail!(
+                "EC block {} unrecoverable: only {}/{} shards available",
+                block.block_id,
+                available,
+                data_shards
+            );
+        }
+        // Each byte of a shard depends on the bytes at the same place of the
+        // others, so equal ranges decode like whole shards.
+        let length = length as usize;
+        let mut data = dfs_common::erasure::decode(
+            &mut shards,
+            data_shards,
+            parity_shards,
+            data_shards * length,
+        )?;
+        data.truncate((index + 1) * length);
+        Ok(data.split_off(index * length))
+    }
+
     /// Helper function to fetch a single block from any available location.
     /// For EC blocks, uses the EC read path (concurrent shard fetch + RS decode if needed).
     pub async fn fetch_single_block(&self, block: &dfs::BlockInfo) -> anyhow::Result<Vec<u8>> {
@@ -1614,6 +1779,22 @@ impl Client {
             })
             .await?;
         Ok(resp.into_inner().versions)
+    }
+
+    /// The version `generation` of `path`, with the places where its blocks
+    /// are now, if it is the current one or still kept.
+    pub async fn find_version(
+        &self,
+        path: &str,
+        generation: u64,
+    ) -> anyhow::Result<Option<crate::dfs::FileMetadata>> {
+        let current = self.get_file_info(path).await?;
+        if let Some(version) = current.filter(|m| m.generation == generation) {
+            return Ok(Some(version));
+        }
+        let kept = self.list_versions(path).await?;
+        let mut kept = kept.into_iter().filter_map(|old| old.metadata);
+        Ok(kept.find(|m| m.generation == generation))
     }
 
     /// Makes an old version of `path` the current one again.
@@ -2220,6 +2401,102 @@ mod tests {
             let err = client.read_ec_block(&substituted).await.unwrap_err();
             assert!(err.downcast_ref::<Corrupt>().is_some(), "{}", err);
         }
+    }
+
+    /// A range of an EC block comes from the data shards that hold it, or,
+    /// where one of them is missing or bad, from any others that are enough.
+    #[tokio::test]
+    async fn a_range_of_an_ec_block_needs_only_its_shards() {
+        let pki = dfs_common::security::test_certs::TestPki::new();
+        let data: Vec<u8> = (0..500_001).map(|i| (i * 7 % 253) as u8).collect();
+        let shards = dfs_common::erasure::encode(&data, 3, 2).unwrap();
+        let len = shards[0].len() as u64;
+        let mut locations = Vec::new();
+        for shard in &shards {
+            locations.push(serve_static(&pki, shard.clone()).await);
+        }
+        let block = crate::dfs::BlockInfo {
+            block_id: "00000000-0000-4000-8000-000000000001".into(),
+            size: data.len() as u64,
+            blake3: integrity::hash(&data).to_vec(),
+            shard_blake3: shards.iter().map(|s| integrity::hash(s).to_vec()).collect(),
+            ec_data_shards: 3,
+            ec_parity_shards: 2,
+            original_size: data.len() as u64,
+            ..Default::default()
+        };
+        let with = |servers: [Option<usize>; 5]| crate::dfs::BlockInfo {
+            locations: servers
+                .map(|s| s.map_or(String::new(), |s| locations[s].clone()))
+                .to_vec(),
+            ..block.clone()
+        };
+        let all = [Some(0), Some(1), Some(2), Some(3), Some(4)];
+        let end = data.len() as u64;
+        let ranges = [
+            (0, 1),
+            (len - 1, 2),
+            (10, 2 * len + 5),
+            (2 * len, end - 2 * len),
+        ];
+        let client = Client::new(vec![], pki.tls(&[Role::Client]));
+        for servers in [
+            all,
+            // Shards 0 and 2 are missing; shard 1 is another one's bytes.
+            [None, Some(1), None, Some(3), Some(4)],
+            [Some(0), Some(0), Some(2), Some(3), None],
+        ] {
+            for (offset, length) in ranges {
+                let read = client.read_ec_range(&with(servers), offset, length).await;
+                let expected = &data[offset as usize..(offset + length) as usize];
+                assert!(read.unwrap() == expected, "{servers:?} {offset}+{length}");
+            }
+        }
+        let first = with([Some(0), None, None, None, None]);
+        assert!(client.read_ec_range(&first, 5, len - 5).await.is_ok());
+        assert!(client.read_ec_range(&first, len - 1, 2).await.is_err());
+        let two = with([None, Some(1), None, Some(3), None]);
+        let error = client.read_ec_range(&two, 0, 1).await.unwrap_err();
+        assert!(error.to_string().contains("2/3 shards"), "{error}");
+        assert!(client.read_ec_range(&with(all), end - 1, 2).await.is_err());
+    }
+
+    /// Many reads of a block wait once, not each time, for a server that is
+    /// down, and need one connection to the server that is not.
+    #[tokio::test]
+    async fn reads_remember_the_servers() {
+        let pki = dfs_common::security::test_certs::TestPki::new();
+        let data = vec![5u8; 1000];
+        let up = serve_static(&pki, data.clone()).await;
+        // It hangs up on everybody.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let down = listener.local_addr().unwrap().to_string();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let client = Client::new(vec![], pki.tls(&[Role::Client]));
+        // A connection from before, which is lost.
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gone = free.local_addr().unwrap().to_string();
+        drop(free);
+        let old = client.tls.grpc_endpoint(&gone, Role::ChunkServer).unwrap();
+        let old = old.connect_lazy();
+        client.chunk_servers().channels.insert(up.clone(), old);
+
+        let locations = [down, up];
+        for _ in 0..5 {
+            let read = client
+                .read_block_range(&locations, "b", 0, 0, integrity::hash(&data))
+                .await;
+            assert_eq!(read.unwrap(), data);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let servers = client.chunk_servers();
+        assert_eq!(servers.channels.keys().collect::<Vec<_>>(), [&locations[1]]);
     }
 
     // Right after a failover a ChunkServer may not know the new leader's

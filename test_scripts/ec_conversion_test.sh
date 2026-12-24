@@ -7,10 +7,12 @@
 # converted. Checks that:
 #   1. the file becomes EC RS(2,1), with a new block id, and reads back intact;
 #   2. the old replicas are deleted from the ChunkServers;
-#   3. it is still readable with one shard server stopped.
+#   3. it is still readable with one shard server stopped;
+#   4. all of this also for an object of the S3 gateway, whole and in ranges.
 
 set -eu
 source "$(dirname "$0")/lib/tls.sh"
+source "$(dirname "$0")/lib/common.sh"
 
 GREEN='\033[0;32m'
 RED='\033[0;31m'
@@ -67,6 +69,28 @@ OLD_ID=$(echo "$BEFORE" | grep -oE 'ID=[^,]+' | head -1 | cut -d= -f2)
 [ -n "$OLD_ID" ] || { echo "$BEFORE"; fail "no block id in inspect output"; }
 pass "Replicated file written and read (block $OLD_ID)"
 
+# An object of several chunks, each of its two data shards too (1 MiB are read
+# at once).
+S3=(aws --endpoint-url http://localhost:9000 s3api)
+wait_s3_ready
+"${S3[@]}" create-bucket --bucket conv > /dev/null
+head -c 5000000 /dev/urandom > "$WORK/object.bin"
+"${S3[@]}" put-object --bucket conv --key object.bin --body "$WORK/object.bin" > /dev/null
+check_object() {
+    local range first last
+    "${S3[@]}" get-object --bucket conv --key object.bin "$WORK/got.bin" > /dev/null || fail "GET of the object $1"
+    cmp -s "$WORK/object.bin" "$WORK/got.bin" || fail "the object differs $1"
+    for range in 0-0 100-70000 2400000-2600000 4999990-4999999; do
+        first=${range%-*} last=${range#*-}
+        "${S3[@]}" get-object --bucket conv --key object.bin --range "bytes=$range" "$WORK/got.bin" > /dev/null \
+            || fail "GET of $range of the object $1"
+        cmp -s <(tail -c +$((first + 1)) "$WORK/object.bin" | head -c $((last - first + 1))) "$WORK/got.bin" \
+            || fail "$range of the object differs $1"
+    done
+    pass "The object and its ranges are intact $1"
+}
+check_object "before the conversion"
+
 # Test 1: converted, with a new block id, and intact.
 echo ""
 echo "⏳ Test 1: waiting for the conversion (up to 120 s)"
@@ -87,6 +111,15 @@ pass "Converted to EC RS(2,1) as block $NEW_ID"
 docker cp "$MASTER_CONTAINER:/conv_after.bin" "$WORK/after.bin"
 cmp -s "$WORK/original.bin" "$WORK/after.bin" || fail "content differs after the conversion"
 pass "Content intact after the conversion"
+for _ in $(seq 1 60); do
+    OBJECT=$("${CLI[@]}" inspect /conv/object.bin)
+    if echo "$OBJECT" | grep -q "Storage: EC RS(2,1)"; then
+        break
+    fi
+    sleep 2
+done
+echo "$OBJECT" | grep -q "Storage: EC RS(2,1)" || { echo "$OBJECT"; fail "the object was not converted"; }
+check_object "after the conversion"
 
 # Test 2: the old replicas are deleted.
 echo ""
@@ -127,6 +160,13 @@ cmp -s "$WORK/original.bin" "$WORK/degraded.bin" || fail "degraded read returned
 docker start "$STOPPED" > /dev/null
 STOPPED=""
 pass "Readable with one shard server stopped"
+# The server of the object's first data shard.
+STOPPED=$(echo "$OBJECT" | grep -oE 'Shards=\[[^]]*\]' | grep -oE '"[^"]+"' | head -1 | tr -d '"' | cut -d: -f1)
+info "Stopping $STOPPED"
+docker stop "$STOPPED" > /dev/null
+check_object "with $STOPPED stopped"
+docker start "$STOPPED" > /dev/null
+STOPPED=""
 
 echo ""
 echo -e "${GREEN}✅ EC conversion test passed${NC}"

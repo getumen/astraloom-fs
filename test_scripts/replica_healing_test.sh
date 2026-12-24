@@ -190,10 +190,17 @@ for attempt in 1 2 3 4 5; do
 done
 [ "$first" -gt 0 ] || fail "no pipeline began with the stopped server, so nothing was tested"
 pass "12 writes succeeded, $first of them past a stopped first server"
-# The Master that leads the range of /replica_healing.
-for _ in $(seq 1 30); do
-    docker logs --since 40s dfs-master2 2>&1 | grep -q "ChunkServer $GONE:50052 is dead" && break
-    sleep 1
+# Any Master may lead the range of /replica_healing, and each notices by itself.
+for master in dfs-master1 dfs-master2 dfs-master3; do
+    noticed=""
+    for _ in $(seq 1 60); do
+        if grep -q "ChunkServer $GONE:50052 is dead" <(docker logs --since 60s "$master" 2>&1); then
+            noticed=1
+            break
+        fi
+        sleep 1
+    done
+    [ -n "$noticed" ] || fail "$master does not notice that $GONE is gone"
 done
 FILE="/replica_healing/three"
 docker exec "$CLIENT" "${CLI[@]}" put /data.bin "$FILE" >/dev/null

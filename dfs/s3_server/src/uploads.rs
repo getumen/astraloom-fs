@@ -5,8 +5,9 @@
 //! part whose upload returned and no aborted or completed upload.
 
 use crate::checksum::{Algorithm, ChecksumFields, ChecksumType, Stored, PART_ATTR};
-use crate::objects::{self, failure, object_path, plain_size, upload_prefix, upload_record};
+use crate::objects::{self, failure, object_path, upload_prefix, upload_record};
 use crate::s3_types::{ListMultipartUploadsResult, ListPartsResult, PartEntry, UploadEntry};
+use crate::sealed::plain_size;
 use crate::state::AppState as S3AppState;
 use axum::body::Body;
 use axum::http::{header::CONTENT_TYPE, StatusCode};

@@ -715,7 +715,7 @@ async fn list_objects(state: S3AppState, bucket: &str, params: S3Query, v2: bool
             key: key(&info.path),
             last_modified: s3_time(info.created_at_ms),
             etag: format!("\"{}\"", info.etag_md5),
-            size: objects::plain_size(info),
+            size: crate::sealed::plain_size(info),
             storage_class: "STANDARD".into(),
             owner: Owner {
                 id: "dfs".into(),

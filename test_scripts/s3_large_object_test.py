@@ -3,9 +3,12 @@ blocks): PUT, GET, ranged GETs across block boundaries, multipart parts of
 several blocks, and a single PUT larger than a gRPC message (100 MiB).
 A PUT is written as its body arrives: the gateway's memory stays far below
 the size of a large PUT, and a body that fails after some blocks were
-written leaves the object as it was.
+written leaves the object as it was. A GET is read as the client takes it: the
+memory stays as far below the size when several clients read at once and
+others ask and take nothing.
 """
 import base64
+import concurrent.futures
 import hashlib
 import http.client
 import os
@@ -153,7 +156,43 @@ def raw_put(key, pieces, length):
         conn.close()
 
 
-def test_put_memory_is_bounded():
+def raw_get(key):
+    """A GET of /BUCKET/key whose body is not read yet: (connection, response)."""
+    url = urllib.parse.urlsplit(client().generate_presigned_url(
+        "get_object", Params={"Bucket": BUCKET, "Key": key}))
+    conn = http.client.HTTPConnection(url.netloc, timeout=600)
+    conn.request("GET", f"{url.path}?{url.query}")
+    return conn, conn.getresponse()
+
+
+def read_md5(key):
+    """The MD5 of an object that is read in pieces, or what went wrong."""
+    try:
+        conn, resp = raw_get(key)
+        md5 = hashlib.md5()
+        while piece := resp.read(MIB):
+            md5.update(piece)
+        conn.close()
+        return md5.hexdigest() if resp.status == 200 else f"status {resp.status}"
+    except (OSError, http.client.HTTPException) as e:
+        return repr(e)
+
+
+def check_get_memory(key, md5):
+    """Clients that take nothing, and others that read the object meanwhile."""
+    idle = [raw_get(key) for _ in range(4)]
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        got = list(pool.map(read_md5, [key] * 3))
+    peak = s3_server_memory_peak()
+    print(f"info: s3-server memory.peak {peak / MIB:.1f} MiB after the GETs; {s3_server_state()}")
+    check(got == [md5] * 3, f"three GETs at once return the whole object ({got}, {md5})")
+    check(peak < 128 * MIB, f"the gateway's memory peak ({peak / MIB:.1f} MiB) stays "
+                            "below 128 MiB for the GETs")
+    for conn, _ in idle:
+        conn.close()
+
+
+def test_memory_is_bounded():
     """Runs first: memory.peak covers the container's whole life."""
     size = 400 * MIB
     before = s3_server_memory_peak()
@@ -176,7 +215,14 @@ def test_put_memory_is_bounded():
     head = client().head_object(Bucket=BUCKET, Key="streamed.bin")
     check(head["ContentLength"] == size, "the streamed object has the whole size")
     check(head["ETag"].strip('"') == md5.hexdigest(), "its ETag is the MD5 of the body")
-    client().delete_object(Bucket=BUCKET, Key="streamed.bin")
+    check_get_memory("streamed.bin", md5.hexdigest())
+    client().copy_object(Bucket=BUCKET, Key="copy.bin",
+                         CopySource={"Bucket": BUCKET, "Key": "streamed.bin"})
+    peak = s3_server_memory_peak()
+    check(peak < 128 * MIB, f"nor does a copy need more ({peak / MIB:.1f} MiB)")
+    check(read_md5("copy.bin") == md5.hexdigest(), "the copy is the same")
+    for key in ("streamed.bin", "copy.bin"):
+        client().delete_object(Bucket=BUCKET, Key=key)
 
 
 def test_failed_bodies_leave_the_object():
@@ -217,7 +263,7 @@ def test_failed_bodies_leave_the_object():
 def main():
     s3 = client()
     s3.create_bucket(Bucket=BUCKET)
-    test_put_memory_is_bounded()
+    test_memory_is_bounded()
     test_failed_bodies_leave_the_object()
     test_put_get_and_ranges()
     test_multipart_parts_of_several_blocks()

@@ -3,8 +3,9 @@
 //! named in `x-amz-object-attributes`.
 
 use crate::checksum::{ChecksumFields, Stored, PARTS_ATTR};
-use crate::objects::{error, failure, object_path, plain_size};
+use crate::objects::{error, failure, object_path};
 use crate::s3_types::{GetObjectAttributesResponse, ObjectPart, ObjectParts};
+use crate::sealed::plain_size;
 use crate::state::AppState as S3AppState;
 use axum::body::Body;
 use axum::http::header::{CONTENT_TYPE, LAST_MODIFIED};

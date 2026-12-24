@@ -133,6 +133,18 @@ aws_cmd s3api head-object --bucket sse-test-bucket --key default-copy.txt | grep
     || { echo "FAIL: copy is not encrypted"; exit 1; }
 echo "✓ CopyObject result is encrypted"
 
+# What is stored for one object is not served as another one.
+CLI=(docker exec dfs-chunkserver1 /app/dfs_cli)
+"${CLI[@]}" rename /sse-test-bucket/default-copy.txt /sse-test-bucket/moved.txt >/dev/null
+if aws_cmd s3api get-object --bucket sse-test-bucket --key moved.txt "$OUTFILE" >/dev/null 2>&1; then
+    echo "FAIL: an object's stored data is served under another name"
+    exit 1
+fi
+"${CLI[@]}" rename /sse-test-bucket/moved.txt /sse-test-bucket/default-copy.txt >/dev/null
+aws_cmd s3api get-object --bucket sse-test-bucket --key default-copy.txt "$OUTFILE" >/dev/null
+[ "$(cat "$OUTFILE")" = "$DEFAULT_CONTENT" ] || { echo "FAIL: the object moved back differs"; exit 1; }
+echo "✓ Stored data is bound to its object"
+
 MP_FILE=$(mktemp)
 # 6,750,000 random bytes are exactly 9,000,000 base64 bytes; no pipe stage closes early under pipefail.
 head -c 6750000 /dev/urandom | base64 -w0 > "$MP_FILE"

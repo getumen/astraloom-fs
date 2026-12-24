@@ -19,4 +19,5 @@ pub struct AppState {
     pub policy_evaluator: Option<Arc<PolicyEvaluator>>,
     pub audit_logger: Option<Arc<crate::audit::AuditLogger>>,
     pub sse_manager: Arc<SseManager>,
+    pub reader: crate::sealed::Reader,
 }
