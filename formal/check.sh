@@ -197,7 +197,7 @@ done
 
 java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers auto -metadir "$tmp/RaftRemoval" \
     -config "$root/formal/tla/RaftRemoval.cfg" "$root/formal/tla/RaftRemoval.tla"
-for model in RangeSplit SplitSnapshots SplitQuorum SplitQuorum-Removed RequestRecord RenameLock RenameLock-Opposite BucketClose CopyNames DiskId RangeMerge RecoverAlone MasterList Contacts HealRacks HealShards HealShards-Spares; do
+for model in RangeSplit SplitSnapshots SplitQuorum SplitQuorum-Removed RequestRecord RenameLock RenameLock-Opposite BucketClose CopyNames DiskId RangeMerge RecoverAlone MasterList Contacts HealRacks HealShards HealShards-Spares PreVote PreVote-Five; do
     java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/$model" \
         -config "$root/formal/tla/$model.cfg" "$root/formal/tla/${model%%-*}.tla"
 done
@@ -228,7 +228,8 @@ for variant in "RangeSplit-NoVersion:12:Invariant RightState is violated" "Range
     "MasterList-SameNumber:12:Invariant OneList is violated" "MasterList-DropRecord:12:Invariant Remembers is violated" \
     "MasterList-Lost:12:Invariant NeverLost is violated" \
     "Contacts-Alone:12:Invariant OneKnows is violated" "Contacts-Forgets:12:Invariant OneKnows is violated" \
-    "Contacts-Silent:13:Temporal properties were violated" "Contacts-Unnamed:13:Temporal properties were violated"; do
+    "PreVote-CampaignAtOnce:12:Invariant LeaderStays is violated" "PreVote-NoContact:12:Invariant LeaderStays is violated" \
+    "PreVote-Happens:12:Invariant NeverElected is violated" "Contacts-Silent:13:Temporal properties were violated" "Contacts-Unnamed:13:Temporal properties were violated"; do
     IFS=: read -r mode code message <<< "$variant"
     set +e
     java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/$mode" \
@@ -276,7 +277,8 @@ done
 
 # Raft liveness: temporal properties under fairness. TLC exits 13 when one
 # is violated; each variant checks the one property it must violate.
-for cfg in RaftLiveness RaftLiveness-Snapshot RaftLiveness-Unreachable RaftLiveness-Unheard; do
+for cfg in RaftLiveness RaftLiveness-Snapshot RaftLiveness-Unreachable RaftLiveness-Unheard \
+    RaftLiveness-UnheardTie; do
     java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -workers auto -metadir "$tmp/$cfg" \
         -config "$root/formal/tla/$cfg.cfg" "$root/formal/tla/RaftLiveness.tla"
 done
@@ -293,6 +295,19 @@ for cfg in RaftLiveness-IgnoreHint RaftLiveness-MatchAtSnapshot RaftLiveness-Wro
         exit 1
     fi
 done
+
+# Without PreVote the terms rise for ever, which is an invariant here (exit 12).
+cfg=RaftLiveness-NoPreVote
+set +e
+java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -workers auto -metadir "$tmp/$cfg" \
+    -config "$root/formal/tla/$cfg.cfg" "$root/formal/tla/RaftLiveness.tla" > "$tmp/$cfg.log" 2>&1
+status=$?
+set -e
+cat "$tmp/$cfg.log"
+if [[ $status -ne 12 ]] || ! grep -Fq 'Invariant TermsBounded is violated' "$tmp/$cfg.log"; then
+    echo "Expected $cfg to violate TermsBounded (TLC exit 12)." >&2
+    exit 1
+fi
 
 # The code against the models: exhaustive state exploration on the Master's
 # real apply functions (see "Conformance with the code" in formal/README.md).

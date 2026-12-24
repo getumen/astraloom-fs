@@ -3,8 +3,9 @@
 //!
 //! Three nodes, each a real `RaftCore` with an in-memory `RaftStore` that
 //! keeps what the node persists, as RocksDB does. The test runs the model's
-//! actions on them: an election timeout (`start_election`), a TimeoutNow RPC
-//! (`handle_timeout_now`), a client request (`append_commands`), the leader
+//! actions on them: an election timeout (`start_pre_vote`, and `start_election`
+//! once a majority would vote), a refused PreVote (`handle_pre_vote_reply`), a
+//! TimeoutNow RPC (`handle_timeout_now`), a client request (`append_commands`), the leader
 //! sending a peer its entries or its snapshot (`replication_for`,
 //! `snapshot_args`), the delivery of a message to its receiver
 //! (`handle_request_vote`, `handle_vote_reply`, `handle_append_entries`,
@@ -141,7 +142,7 @@ fn bounds() -> Vec<Bounds> {
             Bounds {
                 name: "RaftSmall",
                 partial_appends: true,
-                tlc_states: 238_710,
+                tlc_states: 268_028,
                 ..BASE
             },
         ),
@@ -152,7 +153,7 @@ fn bounds() -> Vec<Bounds> {
                 partial_appends: true,
                 max_term: 1,
                 max_reads: 1,
-                tlc_states: 92_005,
+                tlc_states: 92_022,
                 ..BASE
             },
         ),
@@ -165,7 +166,7 @@ fn bounds() -> Vec<Bounds> {
                 init_members: 2,
                 max_config_changes: 1,
                 max_in_flight: 1,
-                tlc_states: 43_481,
+                tlc_states: 56_888,
                 ..BASE
             },
         ),
@@ -176,7 +177,7 @@ fn bounds() -> Vec<Bounds> {
                 partial_appends: true,
                 max_term: 1,
                 max_snapshots: 1,
-                tlc_states: 39_741,
+                tlc_states: 39_758,
                 ..BASE
             },
         ),
@@ -186,7 +187,7 @@ fn bounds() -> Vec<Bounds> {
                 name: "Raft",
                 max_term: 3,
                 max_restarts: 1,
-                tlc_states: 2_502_206,
+                tlc_states: 3_586_339,
                 ..BASE
             },
         ),
@@ -197,7 +198,7 @@ fn bounds() -> Vec<Bounds> {
                 max_log_len: 2,
                 max_reads: 1,
                 quorum_step_down: false,
-                tlc_states: 4_044_725,
+                tlc_states: 4_174_063,
                 ..BASE
             },
         ),
@@ -211,7 +212,7 @@ fn bounds() -> Vec<Bounds> {
                 max_config_changes: 1,
                 max_snapshots: 1,
                 max_in_flight: 1,
-                tlc_states: 535_238,
+                tlc_states: 677_208,
                 ..BASE
             },
         ),
@@ -223,7 +224,7 @@ fn bounds() -> Vec<Bounds> {
                 max_log_len: 3,
                 init_members: 2,
                 max_config_changes: 1,
-                tlc_states: 27_665,
+                tlc_states: 28_828,
                 ..BASE
             },
         ),
@@ -237,7 +238,7 @@ fn bounds() -> Vec<Bounds> {
                 max_config_changes: 1,
                 max_in_flight: 1,
                 max_reads: 1,
-                tlc_states: 266_060,
+                tlc_states: 328_483,
                 ..BASE
             },
         ),
@@ -246,7 +247,7 @@ fn bounds() -> Vec<Bounds> {
             Bounds {
                 name: "RaftSnapshot",
                 max_snapshots: 1,
-                tlc_states: 408_513,
+                tlc_states: 463_492,
                 ..BASE
             },
         ),
@@ -262,7 +263,7 @@ fn bounds() -> Vec<Bounds> {
 
 /// What a node persists: RocksDB's keys and values, in memory.
 #[derive(Clone, Default)]
-struct MemStore(RefCell<BTreeMap<Vec<u8>, Vec<u8>>>);
+pub(super) struct MemStore(RefCell<BTreeMap<Vec<u8>, Vec<u8>>>);
 
 impl RaftStore for MemStore {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -565,6 +566,8 @@ struct World {
 enum Step {
     Timeout(usize),
     TimeoutNow(usize),
+    /// The node, and the term.
+    LearnTerm(usize, u64),
     CheckQuorum(usize),
     ClientRequest(usize),
     ReadIndex(usize),
@@ -1117,6 +1120,7 @@ impl Step {
         match self {
             Step::Timeout(i)
             | Step::TimeoutNow(i)
+            | Step::LearnTerm(i, _)
             | Step::CheckQuorum(i)
             | Step::ClientRequest(i)
             | Step::ReadIndex(i)
@@ -1134,6 +1138,33 @@ impl Step {
     }
 }
 
+/// The election timer of a node fires and all the others would vote for it: it
+/// takes the next term then, and not before. Returns the RequestVote to send.
+fn ask_and_campaign(node: &mut Node) -> Option<RequestVoteArgs> {
+    let term = node.core.current_term;
+    let Some(asked) = node.core.start_pre_vote().expect("a voter") else {
+        return node.core.start_election(&node.store).expect("store");
+    };
+    let mut vote = None;
+    for addr in node.core.peers.clone() {
+        assert_eq!(node.core.current_term, term, "it only asks");
+        let reply = RequestVoteReply {
+            term: asked.term,
+            vote_granted: true,
+            peer_id: id_of(&addr),
+        };
+        vote = node
+            .core
+            .handle_pre_vote_reply(&reply, &node.store)
+            .expect("store");
+        if vote.is_some() {
+            break;
+        }
+    }
+    assert!(vote.is_some(), "all would vote for it");
+    vote
+}
+
 /// Every step the model allows from `w`.
 fn successors(w: &World, b: &Bounds) -> Vec<(Step, World, Events)> {
     let mut out = Vec::new();
@@ -1142,15 +1173,14 @@ fn successors(w: &World, b: &Bounds) -> Vec<(Step, World, Events)> {
         let term = core.current_term;
         let commit = core.commit_index;
         let leader = core.role == Role::Leader;
-        // Timeout: tick (a member) then start_election.
+        // Timeout: tick (a member), with a majority that would vote for it.
         if matches!(core.role, Role::Follower | Role::Candidate)
             && core.may_campaign()
             && term < b.max_term
         {
             let mut v = w.clone();
             let node = v.node(i);
-            let args = node.core.start_election(&node.store).expect("store");
-            if let Some(args) = args {
+            if let Some(args) = ask_and_campaign(node) {
                 for addr in node.core.peers.clone() {
                     v.send(Msg::Vote(id_of(&addr), args.clone()));
                 }
@@ -1163,7 +1193,25 @@ fn successors(w: &World, b: &Bounds) -> Vec<(Step, World, Events)> {
             // A node that is not a voter does not campaign.
             let mut v = w.clone();
             let node = v.node(i);
+            assert!(node.core.start_pre_vote().is_err());
             assert!(node.core.start_election(&node.store).is_err());
+        }
+        // LearnTerm: a PreVote refused by a node of a higher term, now or
+        // before.
+        let highest = w.nodes.iter().map(|n| n.core.current_term).max();
+        for learnt in term + 1..=highest.expect("nodes") {
+            let mut v = w.clone();
+            let node = v.node(i);
+            let refusal = RequestVoteReply {
+                term: learnt,
+                vote_granted: false,
+                peer_id: i % NODES.len() + 1,
+            };
+            let vote = node.core.handle_pre_vote_reply(&refusal, &node.store);
+            assert!(vote.expect("store").is_none());
+            let mut events = Events::default();
+            v.observe(i, commit, term, false, &mut events);
+            out.push((Step::LearnTerm(i, learnt), v, events));
         }
         // TimeoutNow of the receiver's term, from another voter of its
         // configuration (the leader of the term, in the code).

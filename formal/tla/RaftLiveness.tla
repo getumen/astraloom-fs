@@ -25,8 +25,8 @@
      TimeoutNow, or steps down by check-quorum (restart_election_timer). An
      AppendEntries or InstallSnapshot of a term not below the node's, and a
      vote granted, restart it without a new draw. NodeTick of a follower or
-     candidate whose timer ran out starts an election (RaftCore::
-     start_election). The leader's timer runs on, so a leader deposed by a
+     candidate whose timer ran out asks for votes (RaftCore::
+     start_pre_vote). The leader's timer runs on, so a leader deposed by a
      higher term campaigns at its next tick, as in the code;
    - leader contact (last_leader_contact, heard_leader_recently): `leaseAge`
      ticks since an AppendEntries or InstallSnapshot of the node's term;
@@ -49,6 +49,11 @@
    faulty server draws the longest timeout.
 
    RPCs, as RaftCore handles them:
+   - start_pre_vote, handle_pre_vote, handle_pre_vote_reply (MultiRaft): a
+     node asks who would vote for it in the next term, and campaigns, with a
+     new timer, with a majority; who hears from a leader, or could not vote,
+     refuses, with its term, which the node takes if it is higher. Nothing
+     else changes by it. The node waits for the next timeout otherwise;
    - start_election (campaign): term + 1, a vote for itself, RequestVote to
      every peer with its last index and term. A node whose term is already
      above every other server's keeps its term (a liveness abstraction: the
@@ -106,11 +111,18 @@
                 10's fix);
    RefusalHint  a refusal raises matchIndex, and so nextIndex, to the
                 follower's commit index (escape 44's fix).
+   PreVote      a node asks for votes before it takes the next term.
    MatchFromSnapshot (TRUE breaks the code, escape 49) a new leader takes
                 every peer to hold its snapshot: matchIndex starts at the
                 snapshot's index, and a refusal keeps nextIndex above it,
                 so a peer behind the snapshot is never sent it. FALSE is
                 the code and the dissertation's 0.
+
+   AskAtOnce is not a variant but a bound: a pre-vote request is handled and
+   its reply taken in one step, which leaves out an answer that grows old on
+   its way. Several nodes may ask in one tick, and the orders of all requests
+   and replies multiply the states. The configs with a fault, which are the
+   ones about elections, keep the two apart.
 
    No symmetry reduction or VIEW: TLC's liveness checking is not sound
    with them, and the servers are not symmetric anyway (Fixed, phases,
@@ -120,13 +132,15 @@ EXTENDS Naturals, Sequences, FiniteSets
 CONSTANTS
     Server,         \* 1..N
     Tmin, Tmax,     \* election timeout, in ticks
-    Starter,        \* 0: the first timeouts are any; else server Starter's is Tmin, the others' Fixed
+    Starter,        \* 0: the first timeouts are any; a server: its is Tmin, the others' Fixed;
+                    \* else all are Tmax
     AnyPhase,       \* the nodes' tick phases are in any order (else by id)
     MaxTimeoutNow,  \* TimeoutNow RPCs an operator sends
     MaxCompactions, \* log compactions in all
     Unreachable,    \* after the fault: requests to these are lost
     Unheard,        \* after the fault: replies to their requests are lost
-    Lease, CheckQuorum, RefusalHint, MatchFromSnapshot,
+    Lease, CheckQuorum, RefusalHint, MatchFromSnapshot, PreVote,
+    AskAtOnce,      \* a pre-vote request and its reply are one step
     MaxTermBound    \* only for the diagnostic invariant TermsBounded
 
 ASSUME Server = 1..Cardinality(Server) /\ 1 <= Tmin /\ Tmin < Tmax
@@ -136,7 +150,7 @@ Healthy == Server \ (Unreachable \cup Unheard)
 HasFault == Unreachable \cup Unheard # {}
 
 VARIABLES
-    role, term, votedFor, votes,         \* RaftCore
+    role, term, votedFor, votes, preVotes, \* RaftCore
     log, snapIdx, snapTerm, snapReq, commit,
     nextIndex, matchIndex,
     elapsed, timeout, leaseAge,           \* RaftNode's timers
@@ -144,7 +158,7 @@ VARIABLES
     msgs,                                 \* in flight
     faulty, timeoutNows, compactions
 
-vars == <<role, term, votedFor, votes, log, snapIdx, snapTerm, snapReq, commit,
+vars == <<role, term, votedFor, votes, preVotes, log, snapIdx, snapTerm, snapReq, commit,
           nextIndex, matchIndex, elapsed, timeout, leaseAge, replyAge, ledFor,
           due, phase, msgs, faulty, timeoutNows, compactions>>
 
@@ -235,6 +249,7 @@ Init ==
     /\ term = [i \in Server |-> 0]
     /\ votedFor = [i \in Server |-> Nil]
     /\ votes = [i \in Server |-> {}]
+    /\ preVotes = [i \in Server |-> {}]
     /\ log = [i \in Server |-> <<>>]
     /\ snapIdx = [i \in Server |-> 0]
     /\ snapTerm = [i \in Server |-> 0]
@@ -244,7 +259,8 @@ Init ==
     /\ matchIndex = [i \in Server |-> NoNext]
     /\ elapsed = [i \in Server |-> 0]
     /\ timeout \in IF Starter = 0 THEN [Server -> Tmin..Tmax]
-                   ELSE {[i \in Server |-> IF i = Starter THEN Tmin ELSE Fixed(i)]}
+                   ELSE {[i \in Server |-> IF Starter \notin Server THEN Tmax
+                                          ELSE IF i = Starter THEN Tmin ELSE Fixed(i)]}
     /\ leaseAge = [i \in Server |-> Tmin]
     /\ replyAge = [i \in Server |-> NoReplies]
     /\ ledFor = [i \in Server |-> 0]
@@ -272,7 +288,7 @@ Tick ==
     \* Only a node whose tick handler does something runs it: a leader, or a
     \* node whose election timer ran out.
     /\ due' = [i \in Server |-> role[i] = "Leader" \/ elapsed'[i] >= timeout[i]]
-    /\ UNCHANGED <<role, term, votedFor, votes, log, snapIdx, snapTerm, snapReq,
+    /\ UNCHANGED <<role, term, votedFor, votes, preVotes, log, snapIdx, snapTerm, snapReq,
                    commit, nextIndex, matchIndex, timeout, msgs, faulty,
                    timeoutNows, compactions, phase>>
 
@@ -281,19 +297,31 @@ Redraw(i) ==
     /\ elapsed' = [elapsed EXCEPT ![i] = 0]
     /\ timeout' = [timeout EXCEPT ![i] = Fixed(i)]
 
-\* campaign: i becomes a candidate of the next term.
-Campaign(i, transfer) ==
+\* campaign: i becomes a candidate of the next term. ms: what stays in flight.
+CampaignWith(i, transfer, ms) ==
     LET t == Min(term[i] + 1, MaxOther(i) + 1)
     IN /\ role' = [role EXCEPT ![i] = "Candidate"]
        /\ term' = [term EXCEPT ![i] = t]
        /\ votedFor' = [votedFor EXCEPT ![i] = i]
        /\ votes' = [votes EXCEPT ![i] = {i}]
+       /\ preVotes' = [preVotes EXCEPT ![i] = {}]
        /\ leaseAge' = [leaseAge EXCEPT ![i] = Tmin]
        /\ Redraw(i)
-       /\ msgs' = msgs \cup SendAll({[type |-> "RV", kind |-> "vote", src |-> i, dst |-> j,
+       /\ msgs' = ms \cup SendAll({[type |-> "RV", kind |-> "vote", src |-> i, dst |-> j,
                                       term |-> t, lastIdx |-> LastIdx(i),
                                       lastTerm |-> LastTerm(i), transfer |-> transfer]
                                      : j \in Server \ {i}})
+
+Campaign(i, transfer) == CampaignWith(i, transfer, msgs)
+
+\* start_pre_vote: i asks whether it would get the votes for the next term.
+AskVotes(i) ==
+    /\ preVotes' = [preVotes EXCEPT ![i] = {i}]
+    /\ Redraw(i)
+    /\ msgs' = msgs \cup SendAll({[type |-> "PV", kind |-> "prevote", src |-> i, dst |-> j,
+                                   term |-> term[i] + 1, lastIdx |-> LastIdx(i),
+                                   lastTerm |-> LastTerm(i)] : j \in Server \ {i}})
+    /\ UNCHANGED <<role, term, votedFor, votes, leaseAge>>
 
 \* A leader that steps down (or a node that learns a higher term) drops its
 \* leader state.
@@ -309,6 +337,7 @@ HigherTerm(i, t) ==
     /\ term' = [term EXCEPT ![i] = t]
     /\ votedFor' = [votedFor EXCEPT ![i] = Nil]
     /\ votes' = [votes EXCEPT ![i] = {}]
+    /\ preVotes' = [preVotes EXCEPT ![i] = {}]
     /\ leaseAge' = [leaseAge EXCEPT ![i] = Tmin]
     /\ LeaderState(i, FALSE)
 
@@ -328,17 +357,17 @@ NodeTick(i) ==
                  /\ role' = [role EXCEPT ![i] = "Follower"]
                  /\ LeaderState(i, FALSE)
                  /\ Redraw(i)
-                 /\ UNCHANGED <<term, votedFor, votes, log, snapIdx, snapTerm, snapReq,
+                 /\ UNCHANGED <<term, votedFor, votes, preVotes, log, snapIdx, snapTerm, snapReq,
                                 commit, leaseAge, msgs>>
             ELSE /\ msgs' = msgs \cup Heartbeats(i, log[i])
-                 /\ UNCHANGED <<role, term, votedFor, votes, log, snapIdx, snapTerm,
+                 /\ UNCHANGED <<role, term, votedFor, votes, preVotes, log, snapIdx, snapTerm,
                                 snapReq, commit, nextIndex, matchIndex, elapsed, timeout,
                                 leaseAge, replyAge, ledFor>>
        ELSE IF elapsed[i] >= timeout[i]
-            THEN /\ Campaign(i, FALSE)
+            THEN /\ IF PreVote THEN AskVotes(i) ELSE Campaign(i, FALSE)
                  /\ UNCHANGED <<log, snapIdx, snapTerm, snapReq, commit, nextIndex,
                                 matchIndex, replyAge, ledFor>>
-            ELSE UNCHANGED <<role, term, votedFor, votes, log, snapIdx, snapTerm, snapReq,
+            ELSE UNCHANGED <<role, term, votedFor, votes, preVotes, log, snapIdx, snapTerm, snapReq,
                              commit, nextIndex, matchIndex, elapsed, timeout, leaseAge,
                              replyAge, ledFor, msgs>>
     /\ UNCHANGED <<faulty, timeoutNows, compactions, phase>>
@@ -356,24 +385,58 @@ TimeoutNow(i) ==
     /\ UNCHANGED <<compactions, log, snapIdx, snapTerm, snapReq, commit, nextIndex, matchIndex,
                    replyAge, ledFor, due, phase, faulty>>
 
+\* leader_recent
+Recent(j) == Lease /\ (role[j] = "Leader" \/ leaseAge[j] < Tmin)
+UpToDate(j, m) == \/ m.lastTerm > LastTerm(j)
+                  \/ m.lastTerm = LastTerm(j) /\ m.lastIdx >= LastIdx(j)
+
+\* A majority starts the election; a refusal of a higher term is learnt.
+\* rest: what stays in flight.
+HandlePreVoteReply(m, rest) ==
+    LET i == m.dst
+        ps == preVotes[i] \cup {m.src}
+        counts == m.granted /\ preVotes[i] # {} /\ m.term = term[i] + 1
+    IN /\ IF counts /\ Majority(ps)
+          THEN CampaignWith(i, FALSE, rest) /\ UNCHANGED <<nextIndex, matchIndex, replyAge, ledFor>>
+          ELSE /\ msgs' = rest
+               /\ UNCHANGED <<elapsed, timeout>>
+               /\ IF ~m.granted /\ m.term > term[i]
+                  THEN HigherTerm(i, m.term)
+                  ELSE /\ preVotes' = [preVotes EXCEPT ![i] = IF counts THEN ps ELSE @]
+                       /\ UNCHANGED <<role, term, votedFor, votes, leaseAge, nextIndex,
+                                      matchIndex, replyAge, ledFor>>
+       /\ UNCHANGED <<log, snapIdx, snapTerm, snapReq, commit>>
+
+HandlePreVote(m) ==
+    LET j == m.dst
+        free == m.term > term[j] \/ (m.term = term[j] /\ votedFor[j] \in {Nil, m.src})
+        grant == ~Recent(j) /\ free /\ UpToDate(j, m)
+        reply == [type |-> "PVR", kind |-> "prevote", src |-> j, dst |-> m.src,
+                  term |-> IF grant THEN m.term ELSE term[j], granted |-> grant]
+    IN IF AskAtOnce /\ CanReply(m.src)
+       THEN HandlePreVoteReply(reply, msgs \ {m})
+       ELSE /\ msgs' = Answer(m, {reply})
+            /\ UNCHANGED <<role, term, votedFor, votes, preVotes, log, snapIdx, snapTerm, snapReq,
+                           commit, nextIndex, matchIndex, elapsed, timeout, leaseAge, replyAge,
+                           ledFor>>
+
 HandleRequestVote(m) ==
     LET j == m.dst
-        recent == Lease /\ (role[j] = "Leader" \/ leaseAge[j] < Tmin)
+        recent == Recent(j)
         higher == m.term > term[j]
         t == Max(term[j], m.term)
         vf == IF higher THEN Nil ELSE votedFor[j]
-        upToDate == \/ m.lastTerm > LastTerm(j)
-                    \/ m.lastTerm = LastTerm(j) /\ m.lastIdx >= LastIdx(j)
-        grant == m.term >= term[j] /\ vf \in {Nil, m.src} /\ upToDate
+        grant == m.term >= term[j] /\ vf \in {Nil, m.src} /\ UpToDate(j, m)
     IN /\ IF recent /\ ~m.transfer /\ higher
           THEN \* Ignored: the reply, of a lower term, changes nothing at the candidate.
                /\ msgs' = msgs \ {m}
-               /\ UNCHANGED <<role, term, votedFor, votes, nextIndex, matchIndex, elapsed,
+               /\ UNCHANGED <<role, term, votedFor, votes, preVotes, nextIndex, matchIndex, elapsed,
                               leaseAge, replyAge, ledFor>>
           ELSE /\ role' = [role EXCEPT ![j] = IF higher THEN "Follower" ELSE @]
                /\ term' = [term EXCEPT ![j] = t]
                /\ votedFor' = [votedFor EXCEPT ![j] = IF grant THEN m.src ELSE vf]
                /\ votes' = [votes EXCEPT ![j] = IF higher THEN {} ELSE @]
+               /\ preVotes' = [preVotes EXCEPT ![j] = IF higher \/ grant THEN {} ELSE @]
                /\ leaseAge' = [leaseAge EXCEPT ![j] = IF higher THEN Tmin ELSE @]
                /\ LeaderState(j, role[j] = "Leader" /\ ~higher)
                /\ elapsed' = [elapsed EXCEPT ![j] = IF grant THEN 0 ELSE @]
@@ -390,6 +453,7 @@ HandleVoteReply(m) ==
                THEN \* become_leader
                     /\ role' = [role EXCEPT ![i] = "Leader"]
                     /\ votes' = [votes EXCEPT ![i] = {}]
+                    /\ preVotes' = [preVotes EXCEPT ![i] = {}]
                     /\ log' = [log EXCEPT ![i] = Append(@, Entry(term[i], FALSE))]
                     /\ nextIndex' = [nextIndex EXCEPT ![i] =
                                        [j \in Server |-> IF j = i THEN 0 ELSE LastIdx(i) + 2]]
@@ -400,11 +464,11 @@ HandleVoteReply(m) ==
                     /\ ledFor' = [ledFor EXCEPT ![i] = 0]
                     /\ UNCHANGED <<term, votedFor, leaseAge>>
                ELSE /\ votes' = [votes EXCEPT ![i] = vs]
-                    /\ UNCHANGED <<role, term, votedFor, log, nextIndex, matchIndex,
+                    /\ UNCHANGED <<preVotes, role, term, votedFor, log, nextIndex, matchIndex,
                                    leaseAge, replyAge, ledFor>>
           ELSE IF m.term > term[i]
           THEN HigherTerm(i, m.term) /\ UNCHANGED log
-          ELSE UNCHANGED <<role, term, votedFor, votes, log, nextIndex, matchIndex,
+          ELSE UNCHANGED <<role, term, votedFor, votes, preVotes, log, nextIndex, matchIndex,
                            leaseAge, replyAge, ledFor>>
     /\ UNCHANGED <<snapIdx, snapTerm, snapReq, commit, elapsed, timeout>>
 
@@ -421,7 +485,7 @@ HandleAppendEntries(m) ==
     IN /\ IF m.term < term[j]
           THEN /\ msgs' = Answer(m, {[type |-> "AER", kind |-> m.kind, src |-> j, dst |-> m.src,
                                        term |-> term[j], success |-> FALSE, match |-> 0]})
-               /\ UNCHANGED <<role, term, votedFor, votes, log, commit, nextIndex, matchIndex,
+               /\ UNCHANGED <<role, term, votedFor, votes, preVotes, log, commit, nextIndex, matchIndex,
                               elapsed, leaseAge, replyAge, ledFor>>
           ELSE LET ok == /\ m.prev >= snapIdx[j] /\ m.prev <= LastIdx(j)
                          /\ TermAt(j, m.prev) = m.prevTerm
@@ -430,6 +494,7 @@ HandleAppendEntries(m) ==
                   /\ term' = [term EXCEPT ![j] = m.term]
                   /\ votedFor' = [votedFor EXCEPT ![j] = IF m.term > term[j] THEN Nil ELSE @]
                   /\ votes' = [votes EXCEPT ![j] = {}]
+                  /\ preVotes' = [preVotes EXCEPT ![j] = {}]
                   /\ LeaderState(j, FALSE)
                   /\ elapsed' = [elapsed EXCEPT ![j] = 0]
                   /\ leaseAge' = [leaseAge EXCEPT ![j] = 0]
@@ -462,12 +527,12 @@ HandleAppendReply(m) ==
                /\ replyAge' = [replyAge EXCEPT ![i][j] = 0]
                /\ commit' = [commit EXCEPT ![i] = ci]
                /\ msgs' = rest \cup more
-               /\ UNCHANGED <<role, term, votedFor, votes, leaseAge, ledFor>>
+               /\ UNCHANGED <<role, term, votedFor, votes, preVotes, leaseAge, ledFor>>
           ELSE /\ msgs' = rest
                /\ UNCHANGED commit
                /\ IF m.term > term[i]
                   THEN HigherTerm(i, m.term)
-                  ELSE UNCHANGED <<role, term, votedFor, votes, leaseAge, nextIndex,
+                  ELSE UNCHANGED <<role, term, votedFor, votes, preVotes, leaseAge, nextIndex,
                                    matchIndex, replyAge, ledFor>>
        /\ UNCHANGED <<log, snapIdx, snapTerm, snapReq, elapsed, timeout>>
 
@@ -476,7 +541,7 @@ HandleInstallSnapshot(m) ==
     IN /\ IF m.term < term[j]
           THEN /\ msgs' = Answer(m, {[type |-> "ISR", kind |-> m.kind, src |-> j, dst |-> m.src,
                                        term |-> term[j], idx |-> snapIdx[j]]})
-               /\ UNCHANGED <<role, term, votedFor, votes, log, snapIdx, snapTerm, snapReq,
+               /\ UNCHANGED <<role, term, votedFor, votes, preVotes, log, snapIdx, snapTerm, snapReq,
                               commit, nextIndex, matchIndex, elapsed, leaseAge, replyAge, ledFor>>
           ELSE LET newer == m.idx > snapIdx[j]
                    holds == m.idx <= LastIdx(j) /\ TermAt(j, m.idx) = m.sterm
@@ -484,6 +549,7 @@ HandleInstallSnapshot(m) ==
                   /\ term' = [term EXCEPT ![j] = m.term]
                   /\ votedFor' = [votedFor EXCEPT ![j] = IF m.term > term[j] THEN Nil ELSE @]
                   /\ votes' = [votes EXCEPT ![j] = {}]
+                  /\ preVotes' = [preVotes EXCEPT ![j] = {}]
                   /\ LeaderState(j, FALSE)
                   /\ elapsed' = [elapsed EXCEPT ![j] = 0]
                   /\ leaseAge' = [leaseAge EXCEPT ![j] = 0]
@@ -508,15 +574,17 @@ HandleSnapshotReply(m) ==
           THEN /\ nextIndex' = [nextIndex EXCEPT ![i][j] = Max(@, m.idx + 1)]
                /\ matchIndex' = [matchIndex EXCEPT ![i][j] = Max(@, m.idx)]
                /\ replyAge' = [replyAge EXCEPT ![i][j] = 0]
-               /\ UNCHANGED <<role, term, votedFor, votes, leaseAge, ledFor>>
+               /\ UNCHANGED <<role, term, votedFor, votes, preVotes, leaseAge, ledFor>>
           ELSE IF m.term > term[i]
                THEN HigherTerm(i, m.term)
-               ELSE UNCHANGED <<role, term, votedFor, votes, leaseAge, nextIndex,
+               ELSE UNCHANGED <<role, term, votedFor, votes, preVotes, leaseAge, nextIndex,
                                 matchIndex, replyAge, ledFor>>
     /\ UNCHANGED <<log, snapIdx, snapTerm, snapReq, commit, elapsed, timeout>>
 
 Receive(m) ==
-    /\ CASE m.type = "RV" -> HandleRequestVote(m)
+    /\ CASE m.type = "PV" -> HandlePreVote(m)
+         [] m.type = "PVR" -> HandlePreVoteReply(m, msgs \ {m})
+         [] m.type = "RV" -> HandleRequestVote(m)
          [] m.type = "RVR" -> HandleVoteReply(m)
          [] m.type = "AE" -> HandleAppendEntries(m)
          [] m.type = "AER" -> HandleAppendReply(m)
@@ -534,7 +602,7 @@ ClientRequest(i) ==
     /\ LET lg == Append(log[i], Entry(term[i], TRUE))
        IN /\ log' = [log EXCEPT ![i] = lg]
           /\ msgs' = msgs \cup Heartbeats(i, lg)
-    /\ UNCHANGED <<role, term, votedFor, votes, snapIdx, snapTerm, snapReq, commit,
+    /\ UNCHANGED <<role, term, votedFor, votes, preVotes, snapIdx, snapTerm, snapReq, commit,
                    nextIndex, matchIndex, elapsed, timeout, leaseAge, replyAge, ledFor,
                    due, phase, faulty, timeoutNows, compactions>>
 
@@ -548,7 +616,7 @@ Compact(i) ==
           /\ snapReq' = [snapReq EXCEPT ![i] = @ \/ HasReq(SubSeq(log[i], 1, k))]
           /\ log' = [log EXCEPT ![i] = SubSeq(@, k + 1, Len(@))]
           /\ snapIdx' = [snapIdx EXCEPT ![i] = commit[i]]
-    /\ UNCHANGED <<role, term, votedFor, votes, commit, nextIndex, matchIndex, elapsed,
+    /\ UNCHANGED <<role, term, votedFor, votes, preVotes, commit, nextIndex, matchIndex, elapsed,
                    timeout, leaseAge, replyAge, ledFor, due, phase, msgs, faulty,
                    timeoutNows>>
 
@@ -558,7 +626,7 @@ Fault ==
     /\ faulty' = TRUE
     \* What is in flight to a server now unreachable is lost.
     /\ msgs' = {m \in msgs : m.dst \notin Unreachable}
-    /\ UNCHANGED <<role, term, votedFor, votes, log, snapIdx, snapTerm, snapReq, commit,
+    /\ UNCHANGED <<role, term, votedFor, votes, preVotes, log, snapIdx, snapTerm, snapReq, commit,
                    nextIndex, matchIndex, elapsed, timeout, leaseAge, replyAge, ledFor,
                    due, phase, timeoutNows, compactions>>
 

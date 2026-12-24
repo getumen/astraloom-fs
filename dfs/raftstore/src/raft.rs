@@ -8,7 +8,8 @@
 //!
 //! The implementation follows the Raft paper (Ongaro & Ousterhout, 2014) and includes:
 //!
-//! - **Leader Election**: Randomized election timeouts with majority voting
+//! - **Leader Election**: Randomized election timeouts with majority voting,
+//!   and PreVote (`MultiRaft`)
 //! - **Log Replication**: Append-only log with strong consistency guarantees
 //! - **Persistence**: RocksDB-backed storage for term, vote, and log entries
 //! - **Snapshotting**: Automatic log compaction with state machine snapshots
@@ -309,6 +310,10 @@ pub struct TimeoutNowReply {
 pub enum RpcMessage<C> {
     RequestVote(RequestVoteArgs),
     RequestVoteResponse(RequestVoteReply),
+    /// Of `MultiRaft` only: whether the receiver would give its vote
+    /// (`RaftCore::start_pre_vote`).
+    PreVote(RequestVoteArgs),
+    PreVoteResponse(RequestVoteReply),
     AppendEntries(AppendEntriesArgs<C>),
     AppendEntriesResponse(AppendEntriesReply),
     InstallSnapshot(InstallSnapshotArgs),
@@ -341,6 +346,8 @@ pub enum RpcMessage<C> {
     },
 }
 
+/// Of a RequestVote, or a PreVote, whose `term` is the one that the sender
+/// would campaign in, not its own.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestVoteArgs {
     pub term: u64,
@@ -355,6 +362,7 @@ pub struct RequestVoteArgs {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestVoteReply {
+    /// The receiver's term; of a PreVote that it grants, the term asked for.
     pub term: u64,
     pub vote_granted: bool,
     pub peer_id: usize,
@@ -818,6 +826,10 @@ pub struct RaftCore<C> {
     pub votes_received: usize,
     /// IDs of servers that voted for us in the current election.
     pub voters: HashSet<usize>,
+    /// Who would vote for this node in the next term, itself included, while
+    /// it asks (`start_pre_vote`); empty otherwise. Not persisted: it
+    /// promises nothing.
+    pub pre_voters: HashSet<usize>,
     /// The configuration of the last configuration entry in the log,
     /// committed or not, or `snapshot_config` if the log has none: a server
     /// uses a configuration as soon as it stores its entry, and falls back
@@ -886,6 +898,7 @@ impl<C: Entry> RaftCore<C> {
             last_included_term,
             votes_received: 0,
             voters: HashSet::new(),
+            pre_voters: HashSet::new(),
             cluster_config: snapshot_config.clone(),
             snapshot_config,
             non_voting_members: HashMap::new(),
@@ -983,6 +996,7 @@ impl<C: Entry> RaftCore<C> {
     ) {
         let was_leader = self.role == Role::Leader;
         self.role = Role::Follower;
+        self.pre_voters.clear();
         if term > self.current_term {
             self.current_term = term;
             self.voted_for = None;
@@ -1006,7 +1020,91 @@ impl<C: Entry> RaftCore<C> {
         }
     }
 
-    /// The election timer fired: becomes a candidate of the next term and
+    /// The election timer fired: asks the others whether they would vote for
+    /// this node in the next term, before it takes that term (PreVote, Raft
+    /// dissertation 9.6). A node that was away would otherwise come back with
+    /// a higher term, and depose a leader that works. Returns the PreVote to
+    /// send to every peer, or None if nobody else is needed: then
+    /// `start_election` is next. A leadership transfer does without.
+    pub fn start_pre_vote(&mut self) -> Result<Option<RequestVoteArgs>> {
+        anyhow::ensure!(
+            self.may_campaign() && self.role != Role::Leader,
+            "Node {} is not to campaign",
+            self.id
+        );
+        self.pre_voters = HashSet::from([self.id]);
+        if self.cluster_config.has_joint_majority(&self.pre_voters) {
+            return Ok(None);
+        }
+        tracing::info!(
+            "Node {} asks for votes in term {}",
+            self.id,
+            self.current_term + 1
+        );
+        Ok(Some(RequestVoteArgs {
+            term: self.current_term + 1,
+            candidate_id: self.id,
+            last_log_index: self.last_log_index(),
+            last_log_term: self.term_at(self.last_log_index()),
+            transfer: false,
+        }))
+    }
+
+    /// PreVote: whether this node would vote as `args` asks, which changes
+    /// nothing here. It would not if it heard from a leader recently
+    /// (`leader_recent`, as in `handle_request_vote`). A refusal has this
+    /// node's term, so that one behind it can catch up.
+    pub fn handle_pre_vote(&self, args: &RequestVoteArgs, leader_recent: bool) -> RequestVoteReply {
+        let free = args.term > self.current_term
+            || args.term == self.current_term
+                && self.voted_for.is_none_or(|id| id == args.candidate_id);
+        let vote_granted = !leader_recent && free && self.is_up_to_date(args);
+        RequestVoteReply {
+            term: if vote_granted {
+                args.term
+            } else {
+                self.current_term
+            },
+            vote_granted,
+            peer_id: self.id,
+        }
+    }
+
+    /// A reply to this node's PreVote. With a majority it campaigns: returns
+    /// the RequestVote to send to every peer. Replies to an earlier question
+    /// for the same term count, too: whether there is a vote is decided by
+    /// the RequestVote.
+    pub fn handle_pre_vote_reply<S: RaftStore + ?Sized>(
+        &mut self,
+        reply: &RequestVoteReply,
+        store: &S,
+    ) -> Result<Option<RequestVoteArgs>> {
+        if !reply.vote_granted {
+            if reply.term > self.current_term {
+                self.step_down(store, reply.term, None);
+                self.current_leader = None;
+                self.current_leader_address = None;
+            }
+            return Ok(None);
+        }
+        if self.pre_voters.is_empty() || reply.term != self.current_term + 1 {
+            return Ok(None);
+        }
+        self.pre_voters.insert(reply.peer_id);
+        if !self.cluster_config.has_joint_majority(&self.pre_voters) {
+            return Ok(None);
+        }
+        self.start_election(store)
+    }
+
+    /// The Raft election restriction: whether the log of who sent `args` is at
+    /// least as up to date as this node's.
+    fn is_up_to_date(&self, args: &RequestVoteArgs) -> bool {
+        let last = self.last_log_index();
+        (args.last_log_term, args.last_log_index) >= (self.term_at(last), last)
+    }
+
+    /// The election starts: becomes a candidate of the next term and
     /// votes for itself. Returns the RequestVote to send to every peer, or
     /// None if this node is the only member and became leader at once.
     pub fn start_election<S: RaftStore + ?Sized>(
@@ -1035,6 +1133,7 @@ impl<C: Entry> RaftCore<C> {
         self.voted_for = Some(self.id);
         save_term_and_vote(store, self.current_term, self.voted_for);
 
+        self.pre_voters.clear();
         self.votes_received = 1;
         self.voters = HashSet::new();
         self.voters.insert(self.id); // Vote for self
@@ -1066,6 +1165,7 @@ impl<C: Entry> RaftCore<C> {
             self.current_term
         );
         self.role = Role::Leader;
+        self.pre_voters.clear();
         self.current_leader = Some(self.id);
         self.current_leader_address = Some(self.client_address.clone());
         self.elected = true;
@@ -1161,13 +1261,7 @@ impl<C: Entry> RaftCore<C> {
                 self.current_leader_address = None;
             }
 
-            let last_log_index_local = self.last_log_index();
-            let last_log_term_local = self.log[self.log.len() - 1].term;
-
-            // Raft election restriction: candidate's log must be at least as up-to-date
-            let log_is_up_to_date = args.last_log_term > last_log_term_local
-                || (args.last_log_term == last_log_term_local
-                    && args.last_log_index >= last_log_index_local);
+            let log_is_up_to_date = self.is_up_to_date(args);
 
             if (self.voted_for.is_none() || self.voted_for == Some(args.candidate_id))
                 && log_is_up_to_date
@@ -1179,6 +1273,8 @@ impl<C: Entry> RaftCore<C> {
                     args.term
                 );
                 self.voted_for = Some(args.candidate_id);
+                // It would compete with the one it votes for.
+                self.pre_voters.clear();
                 save_vote(store, args.candidate_id);
                 vote_granted = true;
             } else {
@@ -3510,7 +3606,9 @@ impl<M: StateMachine> RaftNode<M> {
                 );
                 Ok(RpcMessage::TimeoutNowResponse(reply))
             }
-            RpcMessage::Removed { .. }
+            RpcMessage::PreVote(_)
+            | RpcMessage::PreVoteResponse(_)
+            | RpcMessage::Removed { .. }
             | RpcMessage::AskRemoved { .. }
             | RpcMessage::GiveUp { .. } => {
                 anyhow::bail!("a message for MultiRaft")
@@ -3602,6 +3700,8 @@ impl<M: StateMachine> RaftNode<M> {
 
 #[cfg(test)]
 mod conformance;
+#[cfg(test)]
+mod pre_vote_conformance;
 #[cfg(test)]
 mod tests {
     use super::*;

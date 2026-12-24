@@ -992,6 +992,66 @@ fn a_leader_hands_over_right_after_a_write() {
     }
 }
 
+/// A member that was cut off, or off, comes back: the leader goes on in its term
+/// (formal/tla/PreVote.tla). Before, the member had campaigned all the while, and
+/// its higher term ended the leader's. If the leader itself is away, another one
+/// is elected.
+#[test]
+fn a_node_that_was_away_does_not_disturb_the_leader() {
+    for seed in 0..20 {
+        let mut sim = Sim::new(seed, 1);
+        sim.loss = 0.0;
+        let wait = |sim: &mut Sim, ticks: u64| {
+            for _ in 0..ticks {
+                (1..=NODES).for_each(|n| sim.step(n, 1, vec![]));
+                sim.deliver_all();
+            }
+        };
+        let term_of = |sim: &Sim, n: NodeId| {
+            let node = sim.nodes[n - 1].as_ref().unwrap();
+            node.ranges[&1].core.current_term
+        };
+        let last_leader = |sim: &Sim| {
+            let elected = sim.leaders.iter().map(|((_, term), n)| (*term, *n));
+            elected.max().expect("nothing is lost")
+        };
+        wait(&mut sim, 200);
+        let (term, leader) = last_leader(&sim);
+        for away in (1..NODES).filter(|n| *n != leader) {
+            for off in [false, true] {
+                if off {
+                    sim.power_failure(away);
+                } else {
+                    sim.cut_off.insert(away);
+                }
+                wait(&mut sim, 10 * ELECTION_TICKS.end);
+                if off {
+                    sim.start(away);
+                } else {
+                    assert_eq!(term_of(&sim, away), term, "seed {seed}: it only asked");
+                    // Its questions still arrive, before it hears anything.
+                    sim.cut_off.clear();
+                    let node = sim.nodes[away - 1].as_mut().unwrap();
+                    node.ranges.get_mut(&1).unwrap().election_at = 0;
+                    sim.step(away, 1, vec![]);
+                    sim.deliver_all();
+                }
+                wait(&mut sim, 2 * ELECTION_TICKS.end);
+                assert_eq!(last_leader(&sim), (term, leader), "seed {seed}");
+                assert_eq!(term_of(&sim, away), term, "seed {seed}");
+            }
+        }
+        sim.cut_off.insert(leader);
+        wait(&mut sim, 10 * ELECTION_TICKS.end);
+        let (next, other) = last_leader(&sim);
+        assert!(next > term && other != leader, "seed {seed}");
+        sim.cut_off.clear();
+        wait(&mut sim, 2 * ELECTION_TICKS.end);
+        assert_eq!(last_leader(&sim), (next, other), "seed {seed}");
+        assert_eq!(term_of(&sim, leader), next, "seed {seed}");
+    }
+}
+
 /// Members change while no log was ever cut, as in a cluster that has just been
 /// set up: a new member has to get a snapshot although the leader still has
 /// every entry.

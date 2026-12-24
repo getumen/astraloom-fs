@@ -14,7 +14,7 @@ use crate::kv::WriteBatch;
 use crate::raft::{
     load_raft_state, write_synced, AppendEntriesArgs, AppendEntriesReply, CatchUpProgress,
     ClusterConfiguration, Command, ConfigChangeState, InstallSnapshotArgs, LogEntry, PendingRead,
-    RaftCore, RaftStore, Rejection, Replication, RequestVoteArgs, Role, RpcMessage, TimeoutNowArgs,
+    RaftCore, RaftStore, Rejection, Replication, Role, RpcMessage, TimeoutNowArgs,
 };
 use crate::range_disk::{
     descriptor_of, ranges_on_disk, Bounds, Descriptor, DiskView, Merged, RangeDisk,
@@ -1063,15 +1063,17 @@ impl Replica {
         let reply = match m.message {
             RpcMessage::RequestVote(args) => {
                 self.tell_if_removed((m.range, m.to, m.from), None, out);
-                let leader_recent = self.core.role == Role::Leader
-                    || self.leader_contact.is_some_and(|(term, at)| {
-                        term == self.core.current_term && now < at + ELECTION_TICKS.start
-                    });
+                let leader_recent = self.leader_recent(now);
                 let reply = self.core.handle_request_vote(&args, leader_recent, store)?;
                 if reply.vote_granted {
                     self.restart_election_timer(now, rng);
                 }
                 Some(RpcMessage::RequestVoteResponse(reply))
+            }
+            RpcMessage::PreVote(args) => {
+                self.tell_if_removed((m.range, m.to, m.from), None, out);
+                let reply = self.core.handle_pre_vote(&args, self.leader_recent(now));
+                Some(RpcMessage::PreVoteResponse(reply))
             }
             RpcMessage::AppendEntries(args) => {
                 self.heard_leader(args.term, now, rng);
@@ -1108,6 +1110,13 @@ impl Replica {
             }
             RpcMessage::RequestVoteResponse(reply) => {
                 self.core.handle_vote_reply(&reply, store);
+                None
+            }
+            RpcMessage::PreVoteResponse(reply) => {
+                if let Some(args) = self.core.handle_pre_vote_reply(&reply, store)? {
+                    self.restart_election_timer(now, rng);
+                    self.ask_all(m.range, RpcMessage::RequestVote(args), out);
+                }
                 None
             }
             RpcMessage::AppendEntriesResponse(_) if !self.members().contains(&m.from) => None,
@@ -1152,7 +1161,7 @@ impl Replica {
                 let (_, vote) = self.core.handle_timeout_now(&args, store);
                 if let Some(args) = vote {
                     self.restart_election_timer(now, rng);
-                    self.ask_votes(m.range, args, out);
+                    self.ask_all(m.range, RpcMessage::RequestVote(args), out);
                 }
                 None
             }
@@ -1220,6 +1229,13 @@ impl Replica {
         }
     }
 
+    /// Whether this replica leads, or heard from the leader of its term within
+    /// the shortest election timeout: then it helps no other one to lead.
+    fn leader_recent(&self, now: u64) -> bool {
+        let heard = |(term, at)| term == self.core.current_term && now < at + ELECTION_TICKS.start;
+        self.core.role == Role::Leader || self.leader_contact.is_some_and(heard)
+    }
+
     /// A member answered a message of this leader.
     fn heard_member(&mut self, from: NodeId, term: u64, read_round: u64, now: u64) {
         if !self.core.leads_in(term) {
@@ -1283,8 +1299,10 @@ impl Replica {
             }
         } else if now >= self.election_at && self.core.may_campaign() {
             self.restart_election_timer(now, rng);
-            if let Some(args) = self.core.start_election(store)? {
-                self.ask_votes(range, args, out);
+            if let Some(args) = self.core.start_pre_vote()? {
+                self.ask_all(range, RpcMessage::PreVote(args), out);
+            } else if let Some(args) = self.core.start_election(store)? {
+                self.ask_all(range, RpcMessage::RequestVote(args), out);
             }
         }
         self.ask_if_removed(range, now, rng, out);
@@ -1292,13 +1310,13 @@ impl Replica {
         Ok(())
     }
 
-    fn ask_votes(&self, range: RangeId, args: RequestVoteArgs, out: &mut Vec<Output>) {
+    fn ask_all(&self, range: RangeId, message: RpcMessage<RangeCommand>, out: &mut Vec<Output>) {
         for to in self.members() {
             out.push(Output::Send(RangeMessage {
                 range,
                 from: self.core.id,
                 to,
-                message: RpcMessage::RequestVote(args.clone()),
+                message: message.clone(),
             }));
         }
     }

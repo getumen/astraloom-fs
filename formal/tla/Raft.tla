@@ -3,7 +3,15 @@
    membership changes and snapshots of the Raft in
    dfs/raftstore/src/raft.rs, as RaftCore does them:
 
-   - start_election: a member whose timer fires increments its term, votes
+   - start_pre_vote, handle_pre_vote: a member whose timer fires first asks
+     whether a majority would vote for it. The question and its answer
+     change nothing that this model has, and only hold elections back: here
+     an election begins at any time, also without them, so what holds here
+     holds with them. What they are for is in PreVote.tla;
+   - handle_pre_vote_reply: a refusal has the term of who refuses, and if
+     that is higher it makes the receiver a follower of the term, with no
+     vote (LearnTerm);
+   - start_election: a member that may begin an election increments its term, votes
      for itself (both persisted) and sends RequestVote to its peers; the
      only member of its configuration becomes leader at once;
    - handle_request_vote: a higher term makes the receiver a follower of
@@ -421,6 +429,13 @@ Timeout(i) ==
                  /\ UNCHANGED <<elected, committed, served>>
        /\ UNCHANGED counts
 
+(* handle_pre_vote_reply, with a refusal of a higher term. The model has no
+   message for it: it may be old, so its term is any up to that of a server. *)
+LearnTerm(i) ==
+    /\ \E j \in Servers : \E t \in (srv[i].term + 1)..srv[j].term :
+         srv' = [srv EXCEPT ![i] = StepDownTo(srv[i], i, t)]
+    /\ UNCHANGED <<messages, counts, elected, committed, served>>
+
 (* handle_timeout_now: a TimeoutNow of the receiver's term from another
    voter of its configuration, to a voter that is not the leader, starts an
    election at once. That is an election timeout of a server with other
@@ -818,6 +833,7 @@ ReadIndex(i) ==
 
 Next ==
     \/ \E i \in Servers : \/ ReadIndex(i) \/ Timeout(i) \/ TimeoutNow(i) \/ CheckQuorum(i)
+                         \/ LearnTerm(i)
                          \/ ClientRequest(i) \/ Restart(i) \/ Snapshot(i)
                          \/ Promote(i) \/ Abandon(i) \/ Finalize(i)
     \/ \E i, j \in Servers : \/ SendAppendEntries(i, j) \/ BeginAdd(i, j)
