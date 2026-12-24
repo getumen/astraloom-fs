@@ -10,7 +10,7 @@
 #
 # Requires the default docker-compose cluster (4 ChunkServers needed for RS(2,2)).
 
-set -e
+set -eu
 source "$(dirname "$0")/lib/tls.sh"
 
 GREEN='\033[0;32m'

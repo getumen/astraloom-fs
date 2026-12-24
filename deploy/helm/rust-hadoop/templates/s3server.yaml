@@ -40,10 +40,16 @@ spec:
         {{- include "rust-hadoop.selectorLabels" . | nindent 8 }}
         component: s3server
     spec:
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
         - name: s3server
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ "ALL" ]
           command:
             - /app/s3-server
           env:
@@ -62,6 +68,12 @@ spec:
               value: {{ .Values.s3server.auth.enabled | quote }}
             - name: S3_REQUIRE_TLS
               value: {{ .Values.s3server.auth.requireTls | quote }}
+            - name: S3_TRUSTED_PROXIES
+              value: {{ join "," .Values.s3server.auth.trustedProxies | quote }}
+            - name: AUDIT_LOG_ENABLED
+              value: "false"
+            - name: OIDC_JWKS_URL
+              value: {{ .Values.s3server.auth.oidc.jwksUrl | quote }}
             - name: OIDC_ISSUER_URL
               value: {{ .Values.s3server.auth.oidc.issuerUrl | quote }}
             - name: OIDC_CLIENT_ID
@@ -132,13 +144,13 @@ spec:
         - name: tls
           secret:
             secretName: {{ include "rust-hadoop.tlsSecret" (list . "client") }}
-            # Readable by the owner only; the containers run as root.
-            defaultMode: 0400
+            # Readable by the group of the pod (podSecurityContext.fsGroup) only.
+            defaultMode: 0440
         {{- if include "rust-hadoop.s3KeysFile" . }}
         - name: s3-keys
           secret:
             secretName: {{ include "rust-hadoop.s3AuthSecret" . }}
-            defaultMode: 0400
+            defaultMode: 0440
             items:
               - key: keys.json
                 path: keys.json

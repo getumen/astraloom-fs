@@ -1,4 +1,6 @@
 
+# The image runs as an ordinary user. Here the servers run as root, because the
+# keys in ./certs are readable only by the user who made them.
 services:
   # Masters: the metadata is in ranges, each on all three (docs/multi_raft.md)
   master1:
@@ -7,6 +9,7 @@ services:
       secrets:
         - ca_cert
     container_name: dfs-master1
+    user: root
     command: /app/master --addr 0.0.0.0:50051 --id 1 --peers 2=https://master2:8080,3=https://master3:8080 --raft-url https://master1:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master1:50051 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
     environment:
       - RACK_ID=${MASTER1_RACK:-}
@@ -39,10 +42,11 @@ services:
       - master1-data:/data/raft
     mem_limit: 512m
     healthcheck:
-      test: [ "CMD", "sh", "-c", "netstat -an | grep 50051 || exit 1" ]
-      interval: 5s
+      # The gRPC port is open and the HTTPS port answers.
+      test: [ "CMD", "bash", "-ec", ": > /dev/tcp/127.0.0.1/50051; curl -fsS --max-time 2 --cacert /certs/ca.crt -o /dev/null https://localhost:8080/health" ]
+      interval: 2s
       timeout: 3s
-      retries: 3
+      retries: 30
 
   master2:
     build:
@@ -50,6 +54,7 @@ services:
       secrets:
         - ca_cert
     container_name: dfs-master2
+    user: root
     command: /app/master --addr 0.0.0.0:50051 --id 2 --peers 1=https://master1:8080,3=https://master3:8080 --raft-url https://master2:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master2:50051 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
     environment:
       - RACK_ID=${MASTER2_RACK:-}
@@ -82,10 +87,11 @@ services:
       - master2-data:/data/raft
     mem_limit: 512m
     healthcheck:
-      test: [ "CMD", "sh", "-c", "netstat -an | grep 50051 || exit 1" ]
-      interval: 5s
+      # The gRPC port is open and the HTTPS port answers.
+      test: [ "CMD", "bash", "-ec", ": > /dev/tcp/127.0.0.1/50051; curl -fsS --max-time 2 --cacert /certs/ca.crt -o /dev/null https://localhost:8080/health" ]
+      interval: 2s
       timeout: 3s
-      retries: 3
+      retries: 30
 
   master3:
     build:
@@ -93,6 +99,7 @@ services:
       secrets:
         - ca_cert
     container_name: dfs-master3
+    user: root
     command: /app/master --addr 0.0.0.0:50051 --id 3 --peers 1=https://master1:8080,2=https://master2:8080 --raft-url https://master3:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master3:50051 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
     environment:
       - RACK_ID=${MASTER3_RACK:-}
@@ -125,10 +132,11 @@ services:
       - master3-data:/data/raft
     mem_limit: 512m
     healthcheck:
-      test: [ "CMD", "sh", "-c", "netstat -an | grep 50051 || exit 1" ]
-      interval: 5s
+      # The gRPC port is open and the HTTPS port answers.
+      test: [ "CMD", "bash", "-ec", ": > /dev/tcp/127.0.0.1/50051; curl -fsS --max-time 2 --cacert /certs/ca.crt -o /dev/null https://localhost:8080/health" ]
+      interval: 2s
       timeout: 3s
-      retries: 3
+      retries: 30
 
   # Not started by default: takes the place of a Master that is lost.
   master4:
@@ -138,6 +146,7 @@ services:
       secrets:
         - ca_cert
     container_name: dfs-master4
+    user: root
     command: /app/master --new-node --addr 0.0.0.0:50051 --id 4 --peers 1=https://master1:8080,2=https://master2:8080 --raft-url https://master4:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master4:50051 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
     environment:
       - RACK_ID=${MASTER4_RACK:-}
@@ -170,10 +179,11 @@ services:
       - master4-data:/data/raft
     mem_limit: 512m
     healthcheck:
-      test: [ "CMD", "sh", "-c", "netstat -an | grep 50051 || exit 1" ]
-      interval: 5s
+      # The gRPC port is open and the HTTPS port answers.
+      test: [ "CMD", "bash", "-ec", ": > /dev/tcp/127.0.0.1/50051; curl -fsS --max-time 2 --cacert /certs/ca.crt -o /dev/null https://localhost:8080/health" ]
+      interval: 2s
       timeout: 3s
-      retries: 3
+      retries: 30
 
   chunkserver1:
     build:
@@ -181,6 +191,7 @@ services:
       secrets:
         - ca_cert
     container_name: dfs-chunkserver1
+    user: root
     command: /app/chunkserver --addr 0.0.0.0:50052 --storage-dir /data/cs1 --cold-storage-dir /data/cold --advertise-addr dfs-chunkserver1:50052 --ca-cert /certs/ca.crt --tls-cert /certs/chunkserver.crt --tls-key /certs/chunkserver.key
     environment:
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
@@ -191,7 +202,8 @@ services:
     networks:
       - dfs-network
     depends_on:
-      - master1
+      master1:
+        condition: service_healthy
     volumes:
       - ./certs:/certs:ro
       - cs1-data:/data/cs1
@@ -205,6 +217,7 @@ services:
       secrets:
         - ca_cert
     container_name: dfs-chunkserver2
+    user: root
     command: /app/chunkserver --addr 0.0.0.0:50052 --storage-dir /data/cs1 --cold-storage-dir /data/cold --advertise-addr dfs-chunkserver2:50052 --ca-cert /certs/ca.crt --tls-cert /certs/chunkserver.crt --tls-key /certs/chunkserver.key
     environment:
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
@@ -215,7 +228,8 @@ services:
     networks:
       - dfs-network
     depends_on:
-      - master2
+      master2:
+        condition: service_healthy
     volumes:
       - ./certs:/certs:ro
       - cs2-data:/data/cs1
@@ -228,6 +242,7 @@ services:
       secrets:
         - ca_cert
     container_name: dfs-chunkserver-extra
+    user: root
     command: /app/chunkserver --addr 0.0.0.0:50052 --storage-dir /data/cs-extra --cold-storage-dir /data/cold --advertise-addr dfs-chunkserver-extra:50052 --ca-cert /certs/ca.crt --tls-cert /certs/chunkserver.crt --tls-key /certs/chunkserver.key
     environment:
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
@@ -249,6 +264,7 @@ services:
       secrets:
         - ca_cert
     container_name: dfs-chunkserver-extra2
+    user: root
     command: /app/chunkserver --addr 0.0.0.0:50052 --storage-dir /data/cs-extra2 --cold-storage-dir /data/cold --advertise-addr dfs-chunkserver-extra2:50052 --ca-cert /certs/ca.crt --tls-cert /certs/chunkserver.crt --tls-key /certs/chunkserver.key
     environment:
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
@@ -270,6 +286,7 @@ services:
       secrets:
         - ca_cert
     container_name: dfs-s3-server
+    user: root
     command: /app/s3-server
     volumes:
       - ./certs:/certs:ro
@@ -280,7 +297,7 @@ services:
       - DFS_TLS_KEY=/certs/client.key
       # Some Masters of the cluster; the others are found from them.
       - MASTERS=dfs-master1:50051,dfs-master2:50051,dfs-master3:50051
-      - AUDIT_HMAC_SECRET=chaos_test_audit_secret_key_16bytes
+      - AUDIT_HMAC_SECRET=${AUDIT_HMAC_SECRET:?set AUDIT_HMAC_SECRET, e.g. export AUDIT_HMAC_SECRET=$(openssl rand -hex 32)}
       # Required (64 hex chars): the gateway encrypts every object and does not
       # start without it. Generate one with `openssl rand -hex 32`; the test
       # scripts do so themselves (test_scripts/lib/gateway.sh).
@@ -295,7 +312,8 @@ services:
     networks:
       - dfs-network
     depends_on:
-      - master1
+      master1:
+        condition: service_healthy
     mem_limit: 512m
 
 networks:

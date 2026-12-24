@@ -59,7 +59,7 @@ cargo build --release
 
 ## Quick start (Docker Compose)
 
-`docker-compose.yml` starts three Masters that hold the metadata together, four ChunkServers and the S3 gateway. It needs three secrets, which have no defaults; `docker compose` reads them from `.env` in this directory:
+`docker-compose.yml` starts three Masters that hold the metadata together, four ChunkServers and the S3 gateway. It needs four secrets, which have no defaults; `docker compose` reads them from `.env` in this directory:
 
 ```bash
 bash test_scripts/generate_certs.sh   # throwaway cluster CA and certificates in certs/
@@ -67,11 +67,12 @@ cat > .env <<END
 S3_ACCESS_KEY=admin
 S3_SECRET_KEY=$(openssl rand -hex 20)
 SSE_MASTER_KEY=$(openssl rand -hex 32)
+AUDIT_HMAC_SECRET=$(openssl rand -hex 32)
 END
 docker compose up -d --build
 ```
 
-`S3_ACCESS_KEY` and `S3_SECRET_KEY` are the key pair for the S3 API. `SSE_MASTER_KEY` encrypts the objects: without it they cannot be read again.
+`S3_ACCESS_KEY` and `S3_SECRET_KEY` are the key pair for the S3 API. `SSE_MASTER_KEY` encrypts the objects: without it they cannot be read again. `AUDIT_HMAC_SECRET` is the key of the audit log.
 
 | Host port | Service |
 | :-- | :-- |

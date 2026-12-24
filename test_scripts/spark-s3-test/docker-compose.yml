@@ -8,12 +8,15 @@ volumes:
   cs2-data:
 
 
+# The image runs as an ordinary user. Here the servers run as root, because the
+# keys in certs/ are readable only by the user who made them.
 services:
   # One Master alone
   master1:
     build:
       context: ../..
       dockerfile: Dockerfile
+    user: root
     command: [ "/app/master", "--id", "1", "--addr", "0.0.0.0:50051", "--http-port", "8080", "--peers", "", "--raft-url", "https://master1:8080", "--storage-dir", "/data/raft", "--advertise-addr", "dfs-master1:50051", "--ca-cert", "/certs/ca.crt", "--tls-cert", "/certs/master.crt", "--tls-key", "/certs/master.key" ]
     environment:
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
@@ -33,6 +36,7 @@ services:
     build:
       context: ../..
       dockerfile: Dockerfile
+    user: root
     command: [ "/app/chunkserver", "--addr", "0.0.0.0:50052", "--storage-dir", "/data/chunks", "--advertise-addr", "dfs-chunkserver1:50052", "--ca-cert", "/certs/ca.crt", "--tls-cert", "/certs/chunkserver.crt", "--tls-key", "/certs/chunkserver.key" ]
     environment:
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
@@ -54,6 +58,7 @@ services:
     build:
       context: ../..
       dockerfile: Dockerfile
+    user: root
     command: [ "/app/chunkserver", "--addr", "0.0.0.0:50052", "--storage-dir", "/data/chunks", "--advertise-addr", "dfs-chunkserver2:50052", "--ca-cert", "/certs/ca.crt", "--tls-cert", "/certs/chunkserver.crt", "--tls-key", "/certs/chunkserver.key" ]
     environment:
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
@@ -76,6 +81,7 @@ services:
     build:
       context: ../..
       dockerfile: Dockerfile
+    user: root
     command: [ "/app/s3-server" ]
     volumes:
       - ../../certs:/certs:ro
@@ -86,7 +92,7 @@ services:
       - DFS_TLS_KEY=/certs/client.key
       - MASTERS=dfs-master1:50051
       - RUST_LOG=dfs_client=debug,s3_server=debug,tower_http=debug
-      - AUDIT_HMAC_SECRET=spark_test_audit_secret_key_16bytes
+      - AUDIT_HMAC_SECRET=${AUDIT_HMAC_SECRET:?}
       # From test_scripts/lib/gateway.sh.
       - SSE_MASTER_KEY=${SSE_MASTER_KEY:?}
       - S3_ACCESS_KEY=${S3_ACCESS_KEY:?}

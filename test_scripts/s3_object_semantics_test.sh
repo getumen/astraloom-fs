@@ -1,7 +1,7 @@
 #!/bin/bash
 # S3 object semantics: atomic overwrite, conditional PUT, multipart upload
 # publishing exactly the listed parts, metadata stored with the object.
-set -e
+set -eu
 source "$(dirname "$0")/lib/tls.sh"
 
 cd "$(dirname "$0")/.."

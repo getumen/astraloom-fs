@@ -3,7 +3,7 @@
 # Script to run all test scripts in test_scripts/ directory sequentially
 # Stops on first failure due to set -e
 
-set -e
+set -eu
 
 # -------------------------------------------------------
 # Preflight: fail fast when a required tool is missing,

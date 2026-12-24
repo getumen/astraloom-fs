@@ -2672,7 +2672,7 @@ impl<M: StateMachine> RaftNode<M> {
             http_client,
         } = config;
         let path = format!("{}/raft_node_{}", storage_dir, id);
-        let db = DB::open_default(&path).expect("Failed to open RocksDB");
+        let db = crate::open_db(&path).unwrap_or_else(|e| panic!("{e:#}"));
         let db = RangeStore::new(Arc::new(db), ONLY_RANGE);
 
         let persisted = Self::load_state(&db, &app_state)

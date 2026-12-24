@@ -7,6 +7,7 @@ use axum::{
 };
 use dfs_common::auth::audit::AuditRecord;
 use dfs_common::auth::sts::StsSessionData;
+use quick_xml::escape::escape;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -410,10 +411,12 @@ pub async fn handle_sts(
 const DEFAULT_SESSION_SECS: u64 = 3600;
 const MAX_SESSION_SECS: u64 = 12 * 3600;
 
-fn sts_error(status: StatusCode, code: &str, message: &str) -> Response {
+/// `message` may repeat what the request said.
+pub(crate) fn sts_error(status: StatusCode, code: &str, message: &str) -> Response {
     let xml = format!(
         r#"<ErrorResponse><Error><Code>{}</Code><Message>{}</Message></Error><RequestId></RequestId></ErrorResponse>"#,
-        code, message
+        escape(code),
+        escape(message)
     );
     Response::builder()
         .status(status)

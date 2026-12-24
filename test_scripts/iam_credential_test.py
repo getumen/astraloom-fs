@@ -608,28 +608,28 @@ def main():
             results.fail("TC-14: Invalid static creds → denied (403)", f"status={st}")
 
         # The body: SigV4 signs only its hash, or the seed of its chunk signatures.
-        # CreateBucket (PUT /b) reads its body at once; s3_integration_test.py
+        # CreateBucket (PUT /body) reads its body at once; s3_integration_test.py
         # covers the body checks of a PutObject, which streams it.
         data = b"0123456789" * 1000
         payload_cases = [
             ("TC-15: a body that is not the signed one is refused",
-             signed_put("/b", data, data[:-1] + b"X"), (400, "XAmzContentSHA256Mismatch")),
+             signed_put("/body", data, data[:-1] + b"X"), (400, "XAmzContentSHA256Mismatch")),
             ("TC-16: a signed aws-chunked body passes authentication",
-             signed_put("/b", data, None, chunk_size=4096), None),
+             signed_put("/body", data, None, chunk_size=4096), None),
             ("TC-17: a changed chunk of an aws-chunked body is refused",
-             signed_put("/b", data, None, chunk_size=4096,
+             signed_put("/body", data, None, chunk_size=4096,
                         tamper=lambda i, c: c[:-1] + b"X" if i == 1 else c),
              (403, "SignatureDoesNotMatch")),
             ("TC-18: an aws-chunked body without its final chunk is refused",
-             signed_put("/b", data, None, chunk_size=4096, drop_final=True),
+             signed_put("/body", data, None, chunk_size=4096, drop_final=True),
              (400, "IncompleteBody")),
             ("TC-19: a request time that does not parse is refused",
-             signed_put("/b", data, data, amz_date="yesterday"), (403, "AccessDenied")),
+             signed_put("/body", data, data, amz_date="yesterday"), (403, "AccessDenied")),
         ]
         # TC-23: a CORS preflight carries no signature; it is answered by the
         # bucket's CORS rules (none here: AccessForbidden), not by SigV4.
         pre = urllib.request.Request(
-            f"http://127.0.0.1:{S3_PORT}/b/k", method="OPTIONS",
+            f"http://127.0.0.1:{S3_PORT}/body/k", method="OPTIONS",
             headers={"Origin": "https://app.example.com", "Access-Control-Request-Method": "GET"})
         try:
             urllib.request.urlopen(pre)

@@ -1,11 +1,14 @@
-use dfs_common::auth::audit::AuditRecord;
+use anyhow::Context;
+use dfs_common::auth::audit::{AuditRecord, RECORDS_LOST};
 use hmac::{Hmac, Mac};
 use prometheus::{IntCounter, Registry};
 use rocksdb::{ColumnFamilyDescriptor, DBCompressionType, Options, WriteBatch, DB};
 use sha2::Sha256;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio::time::{self, Duration, Instant};
 use tracing::{error, info, warn};
 
@@ -39,11 +42,184 @@ pub static AUDIT_LOG_FLUSH_ERRORS: LazyLock<IntCounter> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// Records that wait for the worker. Those that find it full are counted, and
+/// the log says how many are missing.
+const QUEUE: usize = 10_000;
+const FLUSH_EVERY: Duration = Duration::from_secs(5);
+/// How often a write is tried when the gateway is to stop. Before that it is
+/// tried until it succeeds.
+const LAST_ATTEMPTS: u32 = 3;
+
+/// A record and the time in its key, which orders the log.
+type Keyed = (u64, AuditRecord);
+
 pub struct AuditLogger {
     tx: mpsc::Sender<AuditRecord>,
+    /// How many records were dropped since the last batch.
+    lost: Arc<AtomicU64>,
+    stop: watch::Sender<bool>,
+    /// The worker, and what deletes old records.
+    tasks: tokio::sync::Mutex<Option<(JoinHandle<()>, JoinHandle<()>)>>,
     /// Held to keep RocksDB handle alive for the background worker task.
     #[allow(dead_code)]
     db: Arc<DB>,
+}
+
+/// Where the chain of hashes ends.
+struct Chain {
+    secret: String,
+    last_hash: Option<String>,
+    last_key_ts: u64,
+}
+
+impl Chain {
+    /// Continues the chain in the log.
+    fn recover(db: &DB, secret: String) -> anyhow::Result<Self> {
+        let cf = db
+            .cf_handle(CF_LOGS)
+            .ok_or_else(|| anyhow::anyhow!("Missing CF logs"))?;
+        let mut chain = Self {
+            secret,
+            last_hash: None,
+            last_key_ts: 0,
+        };
+        if let Some(last) = db.iterator_cf(cf, rocksdb::IteratorMode::End).next() {
+            let (key, record) = last?;
+            let record: AuditRecord = serde_json::from_slice(&record)?;
+            let ts = key.get(1..9).and_then(|ts| ts.try_into().ok());
+            chain.last_key_ts =
+                u64::from_be_bytes(ts.ok_or_else(|| anyhow::anyhow!("Malformed audit log key"))?);
+            chain.last_hash = record.record_hash;
+            info!(
+                "The audit log continues after key time {}",
+                chain.last_key_ts
+            );
+        }
+        Ok(chain)
+    }
+
+    /// Links the records, in the order of their times. The time in the key of
+    /// each is later than the one before, so the log has them in this order,
+    /// too.
+    fn seal(&mut self, mut records: Vec<AuditRecord>) -> Vec<Keyed> {
+        records
+            .sort_by(|a, b| (a.timestamp_ms, &a.request_id).cmp(&(b.timestamp_ms, &b.request_id)));
+        let link = |mut record: AuditRecord| {
+            self.last_key_ts = record.timestamp_ms.max(self.last_key_ts + 1);
+            record.previous_hash = self.last_hash.take();
+            record.record_hash = Some(AuditLogger::compute_hmac(&record, &self.secret));
+            self.last_hash = record.record_hash.clone();
+            (self.last_key_ts, record)
+        };
+        records.into_iter().map(link).collect()
+    }
+}
+
+/// Writes the records, one batch after the other.
+struct Worker<W> {
+    write: Arc<W>,
+    chain: Chain,
+    batch_size: usize,
+    lost: Arc<AtomicU64>,
+    stop: watch::Receiver<bool>,
+    stopping: bool,
+}
+
+impl<W: Fn(&[Keyed]) -> anyhow::Result<()> + Send + Sync + 'static> Worker<W> {
+    async fn run(mut self, mut rx: mpsc::Receiver<AuditRecord>) {
+        let mut open = true;
+        while open {
+            let mut batch = Vec::new();
+            open = self.gather(&mut rx, &mut batch).await;
+            let lost = self.lost.swap(0, Ordering::Relaxed);
+            if lost > 0 {
+                batch.push(records_lost(lost));
+            }
+            if !batch.is_empty() {
+                let batch = self.chain.seal(batch);
+                self.persist(batch).await;
+            }
+        }
+        info!("The audit log is closed");
+    }
+
+    /// Waits for a batch. False when no record can follow.
+    async fn gather(
+        &mut self,
+        rx: &mut mpsc::Receiver<AuditRecord>,
+        batch: &mut Vec<AuditRecord>,
+    ) -> bool {
+        let deadline = Instant::now() + FLUSH_EVERY;
+        while batch.len() < self.batch_size {
+            if self.stopping {
+                // Those in the queue still come.
+                rx.close();
+            }
+            tokio::select! {
+                record = rx.recv() => match record {
+                    Some(record) => batch.push(record),
+                    None => return false,
+                },
+                _ = self.stop.changed(), if !self.stopping => self.stopping = true,
+                _ = time::sleep_until(deadline) => break,
+            }
+        }
+        true
+    }
+
+    /// Writes the batch, however long that takes: without it the chain would
+    /// not show that records are missing. What comes meanwhile waits in the
+    /// queue.
+    async fn persist(&mut self, batch: Vec<Keyed>) {
+        let batch = Arc::new(batch);
+        for attempt in 1.. {
+            let (write, records) = (self.write.clone(), batch.clone());
+            match tokio::task::spawn_blocking(move || write(&records)).await {
+                Ok(Ok(())) => return,
+                Ok(Err(e)) => error!("Writing the audit log failed (attempt {attempt}): {e:#}"),
+                Err(e) => error!("Writing the audit log panicked (attempt {attempt}): {e}"),
+            }
+            AUDIT_LOG_FLUSH_ERRORS.inc();
+            if self.stopping && attempt >= LAST_ATTEMPTS {
+                error!("{} audit records are lost", batch.len());
+                return;
+            }
+            let pause = Duration::from_millis(500 * u64::from(attempt.min(20)));
+            tokio::select! {
+                _ = time::sleep(pause) => {}
+                _ = self.stop.changed(), if !self.stopping => self.stopping = true,
+            }
+        }
+    }
+}
+
+/// Says in the log that `n` records are not in it.
+fn records_lost(n: u64) -> AuditRecord {
+    let now = chrono::Utc::now();
+    AuditRecord {
+        timestamp: now.to_rfc3339(),
+        timestamp_ms: now.timestamp_millis() as u64,
+        request_id: uuid::Uuid::new_v4().to_string(),
+        remote_ip: String::new(),
+        user_id: "s3-server".to_string(),
+        role_arn: None,
+        action: RECORDS_LOST.to_string(),
+        resource: n.to_string(),
+        status_code: 0,
+        error_code: None,
+        user_agent: None,
+        duration_ms: None,
+        previous_hash: None,
+        record_hash: None,
+    }
+}
+
+/// Only this user may read the log: it says who did what.
+fn private_dir(path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(path)
+        .and_then(|()| std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)))
+        .with_context(|| format!("The audit log directory {}", path.display()))
 }
 
 impl AuditLogger {
@@ -53,6 +229,7 @@ impl AuditLogger {
         batch_size: usize,
         hmac_secret: String,
     ) -> anyhow::Result<Self> {
+        private_dir(db_path.as_ref())?;
         let mut opts = Options::default();
         opts.create_if_missing(true);
         opts.create_missing_column_families(true);
@@ -71,192 +248,23 @@ impl AuditLogger {
         ];
 
         let db = Arc::new(DB::open_cf_descriptors(&opts, db_path, cfs)?);
-        let (tx, mut rx) = mpsc::channel::<AuditRecord>(10000);
-
-        let db_clone = db.clone();
-
-        // Single Worker Task for sequential write and HMAC chaining
-        tokio::spawn(async move {
-            let mut batch_buffer = Vec::with_capacity(batch_size);
-            let mut interval = time::interval(Duration::from_secs(5));
-            let mut committed_last_hash: Option<String> = None;
-            let mut global_last_ts_ms: u64 = 0;
-
-            // Recover the last hash & timestamp from DB on startup
-            if let Some(cf) = db_clone.cf_handle(CF_LOGS) {
-                let mut iter = db_clone.iterator_cf(cf, rocksdb::IteratorMode::End);
-                if let Some(Ok((_, val))) = iter.next() {
-                    if let Ok(last_rec) = serde_json::from_slice::<AuditRecord>(&val) {
-                        committed_last_hash = last_rec.record_hash;
-                        global_last_ts_ms = last_rec.timestamp_ms;
-                        info!("Recovered last audit log hash for chaining ({}). Sequence starting at TS: {}", committed_last_hash.as_deref().unwrap_or("None"), global_last_ts_ms);
-                    }
-                }
-            }
-
-            loop {
-                tokio::select! {
-                    res = rx.recv() => {
-                        match res {
-                            Some(record) => {
-                                batch_buffer.push(record);
-                                if batch_buffer.len() >= batch_size {
-                                    let mut records = std::mem::replace(
-                                        &mut batch_buffer,
-                                        Vec::with_capacity(batch_size),
-                                    );
-
-                                    // Keep original timestamp immutable, compute monotonic key_ts for DB sorting
-                                    records.sort_by(|a, b| {
-                                        a.timestamp_ms.cmp(&b.timestamp_ms).then_with(|| a.request_id.cmp(&b.request_id))
-                                    });
-                                    let mut keyed_records = Vec::with_capacity(records.len());
-
-                                    // Compute HMAC chaining correctly across the batch
-                                    let mut temp_hash = committed_last_hash.clone();
-                                    for mut rec in records.into_iter() {
-                                        let key_ts = std::cmp::max(rec.timestamp_ms, global_last_ts_ms);
-                                        global_last_ts_ms = key_ts;
-                                        rec.previous_hash = temp_hash.clone();
-                                        temp_hash = Some(Self::compute_hmac(&rec, &hmac_secret));
-                                        rec.record_hash = temp_hash.clone();
-                                        keyed_records.push((key_ts, rec));
-                                    }
-
-                                    let db_ref = db_clone.clone();
-
-                                    // Serialize DB writes in the same worker to guarantee order
-                                    let mut success = false;
-                                    for attempt in 1..=3 {
-                                        let recs_inner = keyed_records.clone();
-                                        match tokio::task::spawn_blocking({
-                                            let db_inner = db_ref.clone();
-                                            move || Self::flush_batch(&db_inner, &recs_inner)
-                                        }).await {
-                                            Ok(Ok(_)) => {
-                                                success = true;
-                                                break;
-                                            },
-                                            Ok(Err(e)) => {
-                                                error!("Failed to flush audit logs (attempt {}): {}", attempt, e);
-                                                AUDIT_LOG_FLUSH_ERRORS.inc();
-                                            }
-                                            Err(e) => {
-                                                error!("Flush task panicked (attempt {}): {}", attempt, e);
-                                                AUDIT_LOG_FLUSH_ERRORS.inc();
-                                            }
-                                        }
-                                        time::sleep(Duration::from_millis(500 * attempt)).await;
-                                    }
-                                    if success {
-                                        committed_last_hash = temp_hash; // Advance only on persistance
-                                    } else {
-                                        error!("Critical: Failed to flush audit logs after 3 attempts. Data lost.");
-                                    }
-                                }
-                            }
-                            None => break, // Channel closed (Logger dropped)
-                        }
-                    }
-                    _ = interval.tick() => {
-                        if !batch_buffer.is_empty() {
-                            let mut records = std::mem::replace(
-                                &mut batch_buffer,
-                                Vec::with_capacity(batch_size),
-                            );
-
-                            // Keep original timestamp immutable, compute monotonic key_ts for DB sorting
-                            records.sort_by(|a, b| {
-                                a.timestamp_ms.cmp(&b.timestamp_ms).then_with(|| a.request_id.cmp(&b.request_id))
-                            });
-                            let mut keyed_records = Vec::with_capacity(records.len());
-
-                            // Compute HMAC chaining correctly across the batch
-                            let mut temp_hash = committed_last_hash.clone();
-                            for mut rec in records.into_iter() {
-                                let key_ts = std::cmp::max(rec.timestamp_ms, global_last_ts_ms);
-                                global_last_ts_ms = key_ts;
-                                rec.previous_hash = temp_hash.clone();
-                                temp_hash = Some(Self::compute_hmac(&rec, &hmac_secret));
-                                rec.record_hash = temp_hash.clone();
-                                keyed_records.push((key_ts, rec));
-                            }
-
-                            let db_ref = db_clone.clone();
-                            let mut success = false;
-                            for attempt in 1..=3 {
-                                let recs_inner = keyed_records.clone();
-                                match tokio::task::spawn_blocking({
-                                    let db_inner = db_ref.clone();
-                                    move || Self::flush_batch(&db_inner, &recs_inner)
-                                }).await {
-                                    Ok(Ok(_)) => {
-                                        success = true;
-                                        break;
-                                    },
-                                    Ok(Err(e)) => {
-                                        error!("Failed to flush audit logs (interval, attempt {}): {}", attempt, e);
-                                        AUDIT_LOG_FLUSH_ERRORS.inc();
-                                    }
-                                    Err(e) => {
-                                        error!("Flush task panicked (interval, attempt {}): {}", attempt, e);
-                                        AUDIT_LOG_FLUSH_ERRORS.inc();
-                                    }
-                                }
-                                time::sleep(Duration::from_millis(500 * attempt)).await;
-                            }
-                            if success {
-                                committed_last_hash = temp_hash;
-                            } else {
-                                error!("Critical: Failed to flush audit logs after 3 attempts (interval). Data lost.");
-                            }
-                        }
-                    }
-                }
-            }
-
-            // --- Graceful Shutdown ---
-            info!("S3 AuditLogger shutting down, draining remaining records...");
-            while let Ok(record) = rx.try_recv() {
-                batch_buffer.push(record);
-            }
-
-            if !batch_buffer.is_empty() {
-                // Keep original timestamp immutable, compute monotonic key_ts
-                batch_buffer.sort_by(|a, b| {
-                    a.timestamp_ms
-                        .cmp(&b.timestamp_ms)
-                        .then_with(|| a.request_id.cmp(&b.request_id))
-                });
-
-                let mut keyed_records = Vec::with_capacity(batch_buffer.len());
-                // Determine final chain
-                let mut temp_hash = committed_last_hash.clone();
-                for mut rec in batch_buffer.into_iter() {
-                    let key_ts = std::cmp::max(rec.timestamp_ms, global_last_ts_ms);
-                    global_last_ts_ms = key_ts;
-                    rec.previous_hash = temp_hash.clone();
-                    temp_hash = Some(Self::compute_hmac(&rec, &hmac_secret));
-                    rec.record_hash = temp_hash.clone();
-                    keyed_records.push((key_ts, rec));
-                }
-
-                let db_ref = db_clone.clone();
-                match tokio::task::spawn_blocking(move || {
-                    Self::flush_batch(&db_ref, &keyed_records)
-                })
-                .await
-                {
-                    Ok(Ok(_)) => info!("Final audit log flush completed."),
-                    Ok(Err(e)) => error!("Failed to perform final audit log flush: {}", e),
-                    Err(e) => error!("Final flush task panicked: {}", e),
-                }
-            }
-        });
+        let (tx, rx) = mpsc::channel::<AuditRecord>(QUEUE);
+        let (stop, stopped) = watch::channel(false);
+        let lost = Arc::new(AtomicU64::new(0));
+        let to = db.clone();
+        let worker = Worker {
+            write: Arc::new(move |records: &[Keyed]| Self::flush_batch(&to, records)),
+            chain: Chain::recover(&db, hmac_secret)?,
+            batch_size,
+            lost: lost.clone(),
+            stop: stopped,
+            stopping: false,
+        };
+        let worker = tokio::spawn(worker.run(rx));
 
         // TTL cleanup task
         let db_cleanup = db.clone();
-        tokio::spawn(async move {
+        let cleanup = tokio::spawn(async move {
             let start = Instant::now() + Duration::from_secs(3600);
             let mut cleanup_interval = time::interval_at(start, Duration::from_secs(3600));
 
@@ -278,7 +286,25 @@ impl AuditLogger {
             }
         });
 
-        Ok(Self { tx, db })
+        Ok(Self {
+            tx,
+            lost,
+            stop,
+            tasks: tokio::sync::Mutex::new(Some((worker, cleanup))),
+            db,
+        })
+    }
+
+    /// Writes what is queued. Records that come later are not taken.
+    pub async fn close(&self) {
+        let _ = self.stop.send(true);
+        if let Some((worker, cleanup)) = self.tasks.lock().await.take() {
+            cleanup.abort();
+            let _ = cleanup.await;
+            if let Err(e) = worker.await {
+                error!("The audit log worker panicked: {e}");
+            }
+        }
     }
 
     /// Register audit-specific Prometheus metrics. Available for explicit registry setup.
@@ -294,6 +320,7 @@ impl AuditLogger {
         AUDIT_LOG_TOTAL.inc();
         if let Err(e) = self.tx.try_send(record) {
             AUDIT_LOG_DROPPED.inc();
+            self.lost.fetch_add(1, Ordering::Relaxed);
             warn!("Audit log channel full or closed, dropping record: {}", e);
         }
     }
@@ -370,11 +397,7 @@ impl AuditLogger {
             batch.put_cf(cf_resource, res_idx_key, &key);
         }
 
-        if let Err(e) = db.write(batch) {
-            AUDIT_LOG_FLUSH_ERRORS.inc();
-            return Err(e.into());
-        }
-        Ok(())
+        Ok(db.write(batch)?)
     }
 
     fn cleanup_old_logs(db: &DB, retention_days: u32) -> anyhow::Result<()> {
@@ -513,5 +536,126 @@ mod tests {
             }
         }
         assert_eq!(res_found, 3);
+    }
+
+    const SECRET: &str = "secret";
+
+    /// All records of the log, whose chain has to be whole.
+    fn verified(db: &DB) -> Vec<AuditRecord> {
+        let cf = db.cf_handle(CF_LOGS).unwrap();
+        let mut last = None;
+        let entries = db.iterator_cf(cf, rocksdb::IteratorMode::Start);
+        let entries = entries.map(|entry| {
+            let (_, record) = entry.unwrap();
+            let record: AuditRecord = serde_json::from_slice(&record).unwrap();
+            assert_eq!(record.previous_hash, last, "{}", record.request_id);
+            last = Some(AuditLogger::compute_hmac(&record, SECRET));
+            assert_eq!(record.record_hash, last);
+            record
+        });
+        entries.collect()
+    }
+
+    fn ids(records: &[AuditRecord]) -> Vec<&str> {
+        records.iter().map(|r| r.request_id.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn the_chain_is_whole_when_batches_have_the_same_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = "2026-03-13T10:00:00+00:00";
+        for id in ["c", "a"] {
+            let log = AuditLogger::new(tmp.path(), 30, 1, SECRET.to_string()).unwrap();
+            log.log(make_record(at, id, "u"));
+            log.log(make_record(at, "b", "u"));
+            log.close().await;
+        }
+        let log = AuditLogger::new(tmp.path(), 30, 1, SECRET.to_string()).unwrap();
+        assert_eq!(ids(&verified(log.db())), ["c", "b", "a", "b"]);
+    }
+
+    #[tokio::test]
+    async fn closing_writes_what_is_queued() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = AuditLogger::new(tmp.path(), 30, 100, SECRET.to_string()).unwrap();
+        for i in 0..250 {
+            log.log(make_record(
+                "2026-03-13T10:00:00+00:00",
+                &format!("{i:03}"),
+                "u",
+            ));
+        }
+        log.close().await;
+        assert_eq!(verified(log.db()).len(), 250);
+    }
+
+    #[tokio::test]
+    async fn the_log_says_how_many_records_are_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = AuditLogger::new(tmp.path(), 30, 100, SECRET.to_string()).unwrap();
+        // The worker does not run before the first await.
+        for i in 0..QUEUE + 7 {
+            log.log(make_record(
+                "2026-03-13T10:00:00+00:00",
+                &i.to_string(),
+                "u",
+            ));
+        }
+        log.close().await;
+        let records = verified(log.db());
+        assert_eq!(records.len(), QUEUE + 1);
+        let gap: Vec<_> = records
+            .iter()
+            .filter(|r| r.action == RECORDS_LOST)
+            .collect();
+        assert_eq!(gap.len(), 1);
+        assert_eq!(gap[0].resource, "7");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_write_is_repeated_until_it_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = AuditLogger::new(tmp.path(), 30, 1, SECRET.to_string()).unwrap();
+        let (tx, rx) = mpsc::channel(10);
+        let (stop, stopped) = watch::channel(false);
+        let failures = AtomicU64::new(5);
+        let to = log.db.clone();
+        let write = move |records: &[Keyed]| {
+            let left = failures.load(Ordering::Relaxed);
+            if left > 0 {
+                failures.store(left - 1, Ordering::Relaxed);
+                anyhow::bail!("no space left");
+            }
+            AuditLogger::flush_batch(&to, records)
+        };
+        let worker = Worker {
+            write: Arc::new(write),
+            chain: Chain::recover(&log.db, SECRET.to_string()).unwrap(),
+            batch_size: 1,
+            lost: Arc::default(),
+            stop: stopped,
+            stopping: false,
+        };
+        let worker = tokio::spawn(worker.run(rx));
+        for id in ["1", "2"] {
+            let record = make_record("2026-03-13T10:00:00+00:00", id, "u");
+            tx.send(record).await.unwrap();
+        }
+        drop(tx);
+        worker.await.unwrap();
+        drop(stop);
+        assert_eq!(ids(&verified(&log.db)), ["1", "2"]);
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_may_read_the_log() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("audit");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _log = AuditLogger::new(&dir, 30, 1, SECRET.to_string()).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 }

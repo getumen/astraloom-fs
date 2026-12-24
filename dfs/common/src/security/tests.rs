@@ -339,3 +339,34 @@ fn a_reload_keeps_the_files_in_use_when_the_new_ones_are_refused() {
     assert!(tls.reload().is_err());
     assert_eq!(tls.roles(), vec![Role::Master]);
 }
+
+/// Without it a connection whose other end is gone stays until the process
+/// ends.
+#[tokio::test]
+async fn a_grpc_connection_that_does_not_answer_is_closed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let pki = TestPki::new();
+    let tls = pki.tls(&[Role::Master, Role::Client]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = tls.grpc_incoming(listener).unwrap();
+    let (interval, timeout) = (Duration::from_millis(200), Duration::from_millis(200));
+    tokio::spawn(
+        grpc_server_with_keepalive(interval, timeout)
+            .add_routes(tonic::service::Routes::default())
+            .serve_with_incoming(incoming),
+    );
+    let config = tls.client_config(Role::Master, &[b"h2"]).unwrap();
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(Role::Master.server_name(), tcp)
+        .await
+        .unwrap();
+    // The start of HTTP/2 with empty settings, and then nothing.
+    let hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
+    stream.write_all(hello).await.unwrap();
+    let mut answer = Vec::new();
+    let closed = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut answer));
+    // How it ends does not matter.
+    let _ = closed.await.expect("the connection is still open");
+}

@@ -1118,7 +1118,16 @@ impl Client {
                 let full = self.read_ec_block(&block).await?;
                 let start = block_offset as usize;
                 let end = (block_offset + block_length) as usize;
-                full[start..end.min(full.len())].to_vec()
+                full.get(start..end)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "Block {} has {} bytes, not {}",
+                            block.block_id,
+                            full.len(),
+                            block.size
+                        )
+                    })?
+                    .to_vec()
             } else {
                 self.read_block_range(
                     &block.locations,

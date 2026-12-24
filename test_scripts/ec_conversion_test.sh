@@ -9,7 +9,7 @@
 #   2. the old replicas are deleted from the ChunkServers;
 #   3. it is still readable with one shard server stopped.
 
-set -e
+set -eu
 source "$(dirname "$0")/lib/tls.sh"
 
 GREEN='\033[0;32m'

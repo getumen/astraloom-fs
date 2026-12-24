@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set -eu
 source "$(dirname "$0")/lib/tls.sh"
 
 # Change to project root
@@ -10,8 +10,8 @@ source "test_scripts/lib/common.sh"
 # Cleanup function
 cleanup() {
     echo "Cleaning up..."
-    [ ! -z "$S3_PID" ] && kill $S3_PID 2>/dev/null || true
-    [ ! -z "$MOCK_PID" ] && kill $MOCK_PID 2>/dev/null || true
+    [ -n "${S3_PID-}" ] && kill "$S3_PID" 2>/dev/null || true
+    [ -n "${MOCK_PID-}" ] && kill "$MOCK_PID" 2>/dev/null || true
     rm -f /tmp/iam_config.json /tmp/hello.txt
     # Kill any remaining processes on our ports (skip SSH to avoid breaking Lima's Docker socket forwarding)
     for _port in 8085 9000; do free_port $_port; done
@@ -96,7 +96,7 @@ S3_REGION=us-east-1 \
 MASTERS=localhost:50051 \
 DFS_TLS_CERT="$CERTS_DIR/client.crt" \
 DFS_TLS_KEY="$CERTS_DIR/client.key" \
-AUDIT_HMAC_SECRET=test_audit_hmac_secret_key_16bytes \
+AUDIT_HMAC_SECRET=$(openssl rand -hex 32) \
 ./target/debug/s3-server &
 S3_PID=$!
 

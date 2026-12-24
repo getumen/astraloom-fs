@@ -89,3 +89,47 @@ fn test_complete_request_parts_carry_their_checksums() {
     );
     assert!(req.parts[1].checksums().given().is_empty());
 }
+
+#[test]
+fn test_names_of_buckets() {
+    use crate::handlers::is_bucket_name;
+    let longest = "a".repeat(63);
+    for name in ["abc", "my-bucket.2024", "1-2", "1.2.3", longest.as_str()] {
+        assert!(is_bucket_name(name), "{name}");
+    }
+    let too_long = "a".repeat(64);
+    for name in [
+        "",
+        "ab",
+        "..",
+        "...",
+        ".s3_mpu",
+        "-ab",
+        "ab-",
+        "a..b",
+        "My-bucket",
+        "a_b",
+        "a/b",
+        "192.168.0.1",
+        "bücket",
+        "a b",
+        too_long.as_str(),
+    ] {
+        assert!(!is_bucket_name(name), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn test_what_the_request_said_is_escaped_in_errors() {
+    use axum::http::StatusCode;
+    let text = "<Code>&\"";
+    for response in [
+        crate::handlers::bucket_policy_not_found(text),
+        crate::sts_handler::sts_error(StatusCode::BAD_REQUEST, "Code", text),
+    ] {
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16);
+        let body = String::from_utf8(body.await.unwrap().to_vec()).unwrap();
+        assert!(body.contains("&lt;Code&gt;&amp;"), "{body}");
+        assert!(!body.contains(text), "{body}");
+    }
+}

@@ -8,12 +8,14 @@ use rand::RngExt;
 use zeroize::Zeroizing;
 
 pub struct SseManager {
-    kek: [u8; 32],
+    kek: Zeroizing<[u8; 32]>,
 }
 
 impl SseManager {
     pub fn new(kek: [u8; 32]) -> Self {
-        Self { kek }
+        Self {
+            kek: Zeroizing::new(kek),
+        }
     }
 
     /// A new data key for the segments of one write.
@@ -25,7 +27,7 @@ impl SseManager {
             .map_err(|e| AuthError::InternalError(format!("Invalid DEK: {}", e)))?;
 
         // Encrypt DEK with KEK
-        let kek_cipher = Aes256Gcm::new_from_slice(&self.kek)
+        let kek_cipher = Aes256Gcm::new_from_slice(self.kek.as_ref())
             .map_err(|e| AuthError::InternalError(format!("Invalid KEK: {}", e)))?;
 
         let mut kek_nonce_bytes = [0u8; 12];
@@ -68,7 +70,7 @@ impl SseManager {
         let (kek_nonce_bytes, encrypted_dek) = dek_blob.split_at(12);
         let kek_nonce = Nonce::from_slice(kek_nonce_bytes);
 
-        let kek_cipher = Aes256Gcm::new_from_slice(&self.kek)
+        let kek_cipher = Aes256Gcm::new_from_slice(self.kek.as_ref())
             .map_err(|e| AuthError::InternalError(format!("Invalid KEK: {}", e)))?;
 
         let dek = Zeroizing::new(

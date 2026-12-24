@@ -2,7 +2,7 @@
 # S3 additional checksums (x-amz-checksum-*) through boto3 and the AWS CLI,
 # over HTTPS with SigV4 authentication on, so the SDKs send their checksums
 # as aws-chunked trailers as they do against S3.
-set -e
+set -eu
 source "$(dirname "$0")/lib/tls.sh"
 
 cd "$(dirname "$0")/.."

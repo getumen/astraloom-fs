@@ -495,11 +495,12 @@ pub fn policy_path(bucket: &str) -> String {
     format!("/{bucket}/.s3_bucket_policy")
 }
 
-fn bucket_policy_not_found(bucket: &str) -> Response {
+pub(crate) fn bucket_policy_not_found(bucket: &str) -> Response {
     xml_response(
         StatusCode::NOT_FOUND,
         format!(
-            "<Error><Code>NoSuchBucketPolicy</Code><Message>The bucket policy does not exist</Message><BucketName>{bucket}</BucketName></Error>"
+            "<Error><Code>NoSuchBucketPolicy</Code><Message>The bucket policy does not exist</Message><BucketName>{}</BucketName></Error>",
+            quick_xml::escape::escape(bucket)
         ),
     )
 }
@@ -541,7 +542,29 @@ async fn require_bucket(state: &S3AppState, bucket: &str) -> Result<(), Response
     }
 }
 
+/// The names that S3 allows. They are also all right in a path and a host name.
+pub(crate) fn is_bucket_name(name: &str) -> bool {
+    let alphanumeric = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let bytes = name.as_bytes();
+    (3..=63).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|&b| alphanumeric(b) || b == b'-' || b == b'.')
+        && bytes.first().copied().is_some_and(alphanumeric)
+        && bytes.last().copied().is_some_and(alphanumeric)
+        && !name.contains("..")
+        && name.parse::<std::net::Ipv4Addr>().is_err()
+}
+
 async fn create_bucket(state: S3AppState, bucket: &str) -> Response {
+    if !is_bucket_name(bucket) {
+        return objects::error(
+            StatusCode::BAD_REQUEST,
+            "InvalidBucketName",
+            "The specified bucket is not valid.",
+            &format!("/{bucket}"),
+        );
+    }
     // Creating a bucket that exists succeeds, as in us-east-1; the marker is
     // not replaced.
     let opts = dfs_client::WriteOptions {

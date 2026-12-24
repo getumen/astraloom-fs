@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use clap::Parser;
-use dfs_common::auth::audit::AuditRecord;
+use dfs_common::auth::audit::{AuditRecord, RECORDS_LOST};
 use hmac::{Hmac, Mac};
 use rocksdb::{ColumnFamilyDescriptor, DBCompressionType, Options, DB};
 use sha2::Sha256;
@@ -274,6 +274,12 @@ fn verify_chain(db: &DB, secret: &str) -> anyhow::Result<()> {
             return Err(anyhow::anyhow!("Audit log record is tampered!"));
         }
 
+        if record.action == RECORDS_LOST {
+            println!(
+                "⚠️ {} records before {} could not be kept",
+                record.resource, record.timestamp
+            );
+        }
         last_hash = record.record_hash;
         verified_count += 1;
     }

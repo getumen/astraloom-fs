@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+/// The action of a record that stands for others that could not be kept. Its
+/// resource is their number.
+pub const RECORDS_LOST: &str = "audit:RecordsLost";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditRecord {
     pub timestamp: String,  // ISO8601 (e.g. 2024-03-13T10:00:00Z)

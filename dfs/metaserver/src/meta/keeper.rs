@@ -9,7 +9,7 @@
 //! another one leads the range. This is safe, because copies have names
 //! (formal/tla/CopyNames.tla): whatever comes late does nothing wrong.
 
-use super::blocks::{heal_under_replicated_blocks, Blocks, PendingCopy};
+use super::blocks::{heal_under_replicated_blocks, uptime_ms, Blocks, PendingCopy};
 use super::change::{Change, Changed};
 use super::step::{Done, Load, Sample, Step, Steps};
 use super::*;
@@ -152,14 +152,13 @@ impl Keeper {
         &self,
         steps: &impl Steps,
         mut req: HeartbeatRequest,
-        now: u64,
     ) -> Vec<ChunkServerCommand> {
         let server = req.chunk_server_address.clone();
         let mut converted = Vec::new();
         let mut copied = Vec::new();
         {
             let mut state = self.state();
-            state.observe_heartbeat(&mut req, now);
+            state.observe_heartbeat(&mut req, uptime_ms());
             for report in req.new_replicas {
                 copied.extend(state.take_pending_copy(&report));
             }
@@ -274,7 +273,7 @@ impl Keeper {
             let heal = due(&mut healed, self.config.heal_every);
             let audit = due(&mut audited, self.config.audit_every);
             {
-                let now = now_ms().unwrap_or_default();
+                let now = uptime_ms();
                 let mut state = self.state();
                 let lost = state.drop_dead_servers(now);
                 state.expire_pending_copies(now, PENDING_MS);

@@ -24,7 +24,8 @@ use crate::state::{
     AppState as S3AppState, OidcValidator, PolicyEvaluator, SseManager, StsTokenManager,
 };
 use axum::{
-    http::StatusCode,
+    body::Body,
+    http::{header, HeaderValue, Request, StatusCode},
     middleware,
     response::{IntoResponse, Response},
     routing::{any, get},
@@ -35,6 +36,9 @@ use dfs_common::auth::cache::SigningKeyCache;
 use prometheus::{Encoder, IntCounterVec, Registry, TextEncoder};
 use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock};
+use tower_http::classify::{ServerErrorsAsFailures, SharedClassifier};
+use tower_http::set_header::SetResponseHeaderLayer;
+use tower_http::trace::TraceLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 // Prometheus metrics for S3 server
@@ -110,18 +114,17 @@ async fn main() -> anyhow::Result<()> {
         access_keys,
         policies,
         sts_key,
+        transport,
+        allow_unsigned_payload,
     } = settings::auth(env, |path| std::fs::read_to_string(path)).map_err(anyhow::Error::msg)?;
     let server_region = std::env::var("S3_REGION").unwrap_or_else(|_| "us-east-1".to_string());
-    let require_tls = std::env::var("S3_REQUIRE_TLS").unwrap_or_default() == "true";
-    let allow_unsigned_payload =
-        std::env::var("S3_ALLOW_UNSIGNED_PAYLOAD").unwrap_or_else(|_| "true".to_string()) == "true";
 
     let signing_key_cache = Arc::new(SigningKeyCache::default());
 
     let oidc_validator = if let (Some(issuer), Some(client_id)) =
         (env("OIDC_ISSUER_URL"), env("OIDC_CLIENT_ID"))
     {
-        let validator = Arc::new(OidcValidator::new(issuer, client_id));
+        let validator = Arc::new(OidcValidator::new(issuer, client_id, env("OIDC_JWKS_URL"))?);
         // Fetch JWKS in the background periodically with metrics
         let v_clone = validator.clone();
         tokio::spawn(async move {
@@ -162,44 +165,14 @@ async fn main() -> anyhow::Result<()> {
     });
     let policy_evaluator = policies.map(|config| Arc::new(PolicyEvaluator::new(config)));
 
-    let audit_logger = if std::env::var("AUDIT_LOG_ENABLED").unwrap_or_else(|_| "true".to_string())
-        == "true"
-    {
-        let log_dir =
-            std::env::var("AUDIT_LOG_DIR").unwrap_or_else(|_| "/tmp/s3_audit_log".to_string());
-        let retention = std::env::var("AUDIT_LOG_RETENTION_DAYS")
-            .ok()
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(30);
-        let batch_size = std::env::var("AUDIT_LOG_BATCH_SIZE")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(100);
-        let hmac_secret = match std::env::var("AUDIT_HMAC_SECRET") {
-            Ok(s) if s.len() >= 16 => Some(s),
-            Ok(_) => {
-                tracing::error!("AUDIT_HMAC_SECRET must be at least 16 bytes for secure tamper-evidence. Disabling AuditLogger.");
-                None
-            }
-            Err(_) => {
-                tracing::error!("AUDIT_HMAC_SECRET must be set when AUDIT_LOG_ENABLED=true. Disabling AuditLogger.");
-                None
-            }
-        };
-
-        if let Some(secret) = hmac_secret {
-            match crate::audit::AuditLogger::new(log_dir, retention, batch_size, secret) {
-                Ok(logger) => Some(Arc::new(logger)),
-                Err(e) => {
-                    tracing::error!("Failed to initialize AuditLogger: {}", e);
-                    None
-                }
-            }
-        } else {
-            None
-        }
-    } else {
-        None
+    let audit_logger = match settings::audit(env).map_err(anyhow::Error::msg)? {
+        Some(audit) => Some(Arc::new(audit::AuditLogger::new(
+            audit.dir,
+            audit.retention_days,
+            audit.batch_size,
+            audit.secret,
+        )?)),
+        None => None,
     };
 
     let sse_manager = sse_manager(std::env::var("SSE_MASTER_KEY").ok().as_deref())?;
@@ -211,12 +184,12 @@ async fn main() -> anyhow::Result<()> {
         access_keys,
         signing_key_cache,
         server_region,
-        require_tls,
+        transport,
         allow_unsigned_payload,
         oidc_validator,
         sts_token_manager,
         policy_evaluator,
-        audit_logger,
+        audit_logger: audit_logger.clone(),
         sse_manager,
     };
 
@@ -236,15 +209,18 @@ async fn main() -> anyhow::Result<()> {
         .merge(authed_routes)
         .with_state(state)
         .layer(middleware::from_fn(unread_body::layer))
-        .layer(tower_http::trace::TraceLayer::new_for_http());
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ))
+        .layer(trace_layer());
 
     let port = std::env::var("PORT")
         .ok()
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(9000);
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let tls_cert = std::env::var("TLS_CERT").ok();
-    let tls_key = std::env::var("TLS_KEY").ok();
+    let (tls_cert, tls_key) = (env("TLS_CERT"), env("TLS_KEY"));
 
     tracing::info!("S3 Server listening on {}", addr);
 
@@ -276,8 +252,21 @@ async fn main() -> anyhow::Result<()> {
         })
         .await?;
     }
+    if let Some(log) = audit_logger {
+        log.close().await;
+    }
 
     Ok(())
+}
+
+type MakeSpan = fn(&Request<Body>) -> tracing::Span;
+
+/// Logs requests without their query: in a presigned URL it is what lets
+/// anybody make the request.
+fn trace_layer() -> TraceLayer<SharedClassifier<ServerErrorsAsFailures>, MakeSpan> {
+    TraceLayer::new_for_http().make_span_with(|req: &Request<Body>| {
+        tracing::debug_span!("request", method = %req.method(), path = %req.uri().path())
+    })
 }
 
 async fn handle_health() -> impl IntoResponse {
@@ -361,5 +350,44 @@ mod tests {
     #[test]
     fn test_parse_sse_master_key_too_short() {
         assert!(parse_sse_master_key("deadbeef").is_err());
+    }
+
+    #[test]
+    fn the_query_of_a_request_is_not_logged() {
+        use std::sync::Mutex;
+        use tower::ServiceExt;
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let to = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || to.clone())
+            .finish();
+        let app = Router::new()
+            .route("/b/k", get(|| async {}))
+            .layer(trace_layer());
+        let request = Request::get("/b/k?X-Amz-Signature=placeholder")
+            .body(Body::empty())
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        tracing::subscriber::with_default(subscriber, || {
+            runtime.block_on(app.oneshot(request)).unwrap();
+        });
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("/b/k"), "{log}");
+        assert!(!log.contains("placeholder"), "{log}");
+        assert!(!log.contains("X-Amz"), "{log}");
     }
 }

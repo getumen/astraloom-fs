@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set -eu
 source "$(dirname "$0")/lib/tls.sh"
 
 # ============================================================================
@@ -21,8 +21,8 @@ fail() { echo "  ❌ $1"; FAIL=$((FAIL+1)); }
 cleanup() {
     echo ""
     echo "Cleaning up..."
-    kill $MASTER_PID $CHUNKSERVER_PID 2>/dev/null || true
-    wait $MASTER_PID $CHUNKSERVER_PID 2>/dev/null || true
+    kill ${MASTER_PID-} ${CHUNKSERVER_PID-} 2>/dev/null || true
+    wait ${MASTER_PID-} ${CHUNKSERVER_PID-} 2>/dev/null || true
     rm -f /tmp/tls_test_*.log
     rm -rf "$OTHER_CA_DIR"
 }

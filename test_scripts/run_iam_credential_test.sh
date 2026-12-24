@@ -3,7 +3,7 @@
 # needs to start, access keys with rights per bucket, OIDC, STS
 # (AssumeRoleWithWebIdentity), role and bucket policies, and what a signature
 # has to cover. See iam_credential_test.py and s3_keys_test.py.
-set -e
+set -eu
 source "$(dirname "$0")/lib/tls.sh"
 cd "$(dirname "$0")/.."
 source test_scripts/lib/common.sh

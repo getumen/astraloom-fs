@@ -85,7 +85,7 @@ fn hosted(args: &Args, db: Arc<rocksdb::DB>) -> Result<MultiRaft> {
 /// See `MultiRaft::recover_alone`. The node must not run: the database is
 /// locked while it does.
 pub fn recover_alone(args: &Args) -> Result<()> {
-    let db = Arc::new(rocksdb::DB::open_default(args.storage.join("ranges"))?);
+    let db = Arc::new(raftstore::open_db(args.storage.join("ranges"))?);
     anyhow::ensure!(
         !MultiRaft::is_empty(&db)?,
         "there is no metadata in {:?}",
@@ -129,7 +129,7 @@ fn contacts(
 
 pub async fn run(args: Args) -> Result<()> {
     std::fs::create_dir_all(&args.storage)?;
-    let db = Arc::new(rocksdb::DB::open_default(args.storage.join("ranges"))?);
+    let db = Arc::new(raftstore::open_db(args.storage.join("ranges"))?);
     let disk = MultiRaft::disk_id(&db)?;
     let masters = {
         let on_disk = db.clone();

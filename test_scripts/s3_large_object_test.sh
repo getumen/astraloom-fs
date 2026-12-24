@@ -2,7 +2,7 @@
 # Objects and parts larger than one block: the gateway runs with 1 MiB
 # blocks, so every object here spans several blocks; one PUT is larger than
 # a gRPC message (100 MiB).
-set -e
+set -eu
 source "$(dirname "$0")/lib/tls.sh"
 
 cd "$(dirname "$0")/.."

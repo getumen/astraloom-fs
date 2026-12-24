@@ -67,10 +67,16 @@ COPY --from=builder /app/target/release/chunkserver /app/chunkserver
 COPY --from=builder /app/target/release/dfs_cli /app/dfs_cli
 COPY --from=builder /app/target/release/s3-server /app/s3-server
 
-# Create storage directory
-RUN mkdir -p /data
+# The programs run as this user, not as root. A new volume mounted at one of
+# these directories takes its owner, so the program can write there. The number
+# is written out for Kubernetes, which checks runAsNonRoot by it.
+RUN useradd --uid 10001 --user-group --no-create-home --shell /usr/sbin/nologin dfs && \
+    mkdir -p /data/raft /data/chunks /data/cs1 /data/cold && \
+    chown -R dfs:dfs /data
 
 # Default port documentation
 EXPOSE 50051 50052 8080 9000
+
+USER 10001:10001
 
 CMD ["/app/master"]

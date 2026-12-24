@@ -72,6 +72,7 @@ docker compose up -d s3-server
 # or
 DFS_CA_CERT=certs/ca.crt DFS_TLS_CERT=certs/client.crt DFS_TLS_KEY=certs/client.key \
   S3_ACCESS_KEY=admin S3_SECRET_KEY=$(openssl rand -hex 20) SSE_MASTER_KEY=$(openssl rand -hex 32) \
+  AUDIT_HMAC_SECRET=$(openssl rand -hex 32) \
   MASTERS=localhost:50051 ./target/release/s3-server
 ```
 
@@ -83,12 +84,14 @@ SigV4 is described in [docs/auth_v4_spec.md](docs/auth_v4_spec.md).
 | :-- | :-- | :-- |
 | `MASTERS` | `127.0.0.1:50051` | Addresses of some Masters, separated by commas; the gateway finds the others from them. |
 | `S3_AUTH_ENABLED` | `true` | `false` turns authentication and authorization off: everybody who can reach the gateway may do everything. Any other value is refused. |
-| `S3_REQUIRE_TLS` | `false` | Require TLS for authenticated requests. |
+| `S3_REQUIRE_TLS` | `false` | Refuse requests that do not come over TLS. Needs `TLS_CERT` and `TLS_KEY`, or `S3_TRUSTED_PROXIES`. |
+| `S3_TRUSTED_PROXIES` | (empty) | Addresses and networks of the proxies that end TLS, with commas between them (`10.1.0.0/16,192.168.0.7`). `X-Forwarded-Proto` counts only from these. |
 | `S3_ALLOW_UNSIGNED_PAYLOAD` | `true` | Accept `UNSIGNED-PAYLOAD`. |
 | `S3_REGION` | `us-east-1` | Region expected in the credential scope. |
 | `S3_ACCESS_KEY`, `S3_SECRET_KEY` | (required, or one of the next two) | The key pair that may do everything. |
 | `S3_KEYS_FILE` | (empty) | JSON file with more keys, for single buckets; see [Access keys](#access-keys). |
 | `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID` | (empty) | OIDC provider for `AssumeRoleWithWebIdentity`. |
+| `OIDC_JWKS_URL` | (empty) | Where the keys of the provider are, if on another server than the issuer. For Google: `https://www.googleapis.com/oauth2/v3/certs`. |
 | `STS_SIGNING_KEY` | (empty) | Secret that encrypts STS session tokens: at least 32 characters, e.g. `openssl rand -hex 32`. |
 | `IAM_CONFIG_PATH` | (empty) | `iam_config.json` with roles and policies. |
 | `DFS_CA_CERT`, `DFS_TLS_CERT`, `DFS_TLS_KEY` | (required) | Cluster CA and the gateway's client certificate (role `client`) for its calls to the cluster; see [docs/internal_tls.md](docs/internal_tls.md). |
@@ -96,6 +99,7 @@ SigV4 is described in [docs/auth_v4_spec.md](docs/auth_v4_spec.md).
 | `S3_BLOCK_SIZE_BYTES` | `67108864` | Largest block a PUT or part is split into. |
 | `SSE_MASTER_KEY` | (required) | 64 hex chars (32 bytes), e.g. `openssl rand -hex 32`. Every object is encrypted (SSE-S3) with a data key of its own, wrapped by this key. The gateway does not start without it; losing the key loses the data. |
 | `AUDIT_LOG_ENABLED` | `true` | Record authentication and authorization events. |
+| `AUDIT_HMAC_SECRET` | (required, unless the log is off) | Key of the audit log, at least 32 characters, e.g. `openssl rand -hex 32`. |
 | `AUDIT_LOG_DIR` | `/tmp/s3_audit_log` | RocksDB directory of the audit log. |
 | `AUDIT_LOG_RETENTION_DAYS` | `30` | Days the audit log is kept. |
 | `AUDIT_LOG_BATCH_SIZE` | `100` | Audit log write batch size. |
@@ -156,7 +160,6 @@ What the keys, roles and policies allow is proved in Lean ([formal/README.md](fo
 ./target/debug/audit_reader /tmp/s3_audit_log --json
 ```
 
-When a signature does not match (`SignatureDoesNotMatch`), the middleware logs the `CanonicalRequest` and `StringToSign` at debug level.
 
 ### Clients
 

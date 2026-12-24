@@ -41,6 +41,8 @@ spec:
         {{- include "rust-hadoop.selectorLabels" . | nindent 8 }}
         component: chunkserver
     spec:
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
       affinity:
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
@@ -55,6 +57,10 @@ spec:
         - name: chunkserver
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ "ALL" ]
           command:
             - /bin/bash
             - -c
@@ -107,8 +113,8 @@ spec:
         - name: tls
           secret:
             secretName: {{ include "rust-hadoop.tlsSecret" (list . "chunkserver") }}
-            # Readable by the owner only; the containers run as root.
-            defaultMode: 0400
+            # Readable by the group of the pod (podSecurityContext.fsGroup) only.
+            defaultMode: 0440
   volumeClaimTemplates:
     - metadata:
         name: data

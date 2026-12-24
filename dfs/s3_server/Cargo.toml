@@ -16,8 +16,8 @@ path = "src/bin/audit_reader.rs"
 axum = { version = "0.8", features = ["macros"] }
 axum-server = { version = "0.7", features = ["tls-rustls"] }
 tokio = { version = "1.0", features = ["full"] }
-tower = "0.5"
-tower-http = { version = "0.6", features = ["trace", "cors", "normalize-path"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["trace", "cors", "normalize-path", "set-header"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 quick-xml = { version = "0.39", features = ["serialize"] }
@@ -47,9 +47,11 @@ crc32c = "0.6"
 crc64fast-nvme = "1.2"
 sha1 = "0.10"
 http-body = "1"
+ipnet = "2"
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1.0", features = ["test-util"] }
 
 [lints]
 workspace = true

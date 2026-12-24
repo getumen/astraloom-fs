@@ -8,7 +8,7 @@ md5_of() {
 # Chaos Monkey Test Script for Rust Hadoop DFS
 # This script tests replication resilience
 
-set -e
+set -eu
 source "$(dirname "$0")/lib/tls.sh"
 
 # Configuration

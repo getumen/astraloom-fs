@@ -12,7 +12,7 @@ pub struct AppState {
     pub access_keys: AccessKeys,
     pub signing_key_cache: Arc<SigningKeyCache>,
     pub server_region: String,
-    pub require_tls: bool,
+    pub transport: crate::settings::Transport,
     pub allow_unsigned_payload: bool,
     pub oidc_validator: Option<Arc<OidcValidator>>,
     pub sts_token_manager: Option<Arc<StsTokenManager>>,

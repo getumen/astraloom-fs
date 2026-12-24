@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set -eu
 source "$(dirname "$0")/lib/tls.sh"
 
 # Setup
@@ -17,7 +17,7 @@ export MASTERS="localhost:50051"
 # The gateway's identity in the cluster (lib/tls.sh set the CA).
 export DFS_TLS_CERT="$CERTS_DIR/client.crt"
 export DFS_TLS_KEY="$CERTS_DIR/client.key"
-export AUDIT_HMAC_SECRET="test_audit_hmac_secret_key_16bytes"
+export AUDIT_HMAC_SECRET="$(openssl rand -hex 32)"
 
 echo "=== Audit Log Test ==="
 

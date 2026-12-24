@@ -2,7 +2,7 @@
 # S3 gateway integration test (boto3 API coverage) plus presigned URL checks.
 # Runs against the default cluster with SigV4 authentication ENABLED, so signatures
 # (including presigned URLs) are really verified.
-set -e
+set -eu
 source "$(dirname "$0")/lib/tls.sh"
 
 cd "$(dirname "$0")/.."

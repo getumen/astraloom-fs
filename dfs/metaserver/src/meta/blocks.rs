@@ -68,11 +68,13 @@ const MAX_SPREAD_COPIES: usize = 1_000;
 /// The most blocks one CHECK command names.
 const CHECK_BLOCKS: usize = 10_000;
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("Time went backwards")
-        .as_millis() as u64
+/// Milliseconds since the process started, for what only this process measures:
+/// how long a ChunkServer was silent, or a copy is under way. The clock of the
+/// machine may be set, and all servers would seem dead at once.
+pub fn uptime_ms() -> u64 {
+    static STARTED: std::sync::LazyLock<std::time::Instant> =
+        std::sync::LazyLock::new(std::time::Instant::now);
+    STARTED.elapsed().as_millis() as u64
 }
 
 /// A block never has two copies under way: only one counts for a version of its
@@ -287,7 +289,7 @@ impl Blocks {
                 cmd.replaces_location.clone()
             },
             target,
-            scheduled_at_ms: now_ms(),
+            scheduled_at_ms: uptime_ms(),
             path: file.path.clone(),
             version: block.locations_version,
         };
@@ -311,7 +313,8 @@ impl Blocks {
         self.copies.remove(&report.command_id)
     }
 
-    /// Takes in what a ChunkServer says of itself and of its copies.
+    /// Takes in what a ChunkServer says of itself and of its copies. `now` is
+    /// `uptime_ms`.
     pub fn observe_heartbeat(&mut self, req: &mut HeartbeatRequest, now: u64) {
         // Use rack_id from heartbeat if provided, otherwise preserve existing
         let rack_id = if !req.rack_id.is_empty() {
@@ -358,7 +361,7 @@ impl Blocks {
     }
 
     /// Forgets the ChunkServers that have not sent a heartbeat for 15 seconds.
-    /// Whether there were any.
+    /// Whether there were any. `now` is `uptime_ms`.
     pub fn drop_dead_servers(&mut self, now: u64) -> bool {
         let dead_servers: Vec<String> = self
             .chunk_servers
@@ -526,7 +529,7 @@ impl Blocks {
                 ec_block,
                 encoder: source.clone(),
                 verify: None,
-                scheduled_at_ms: now_ms(),
+                scheduled_at_ms: uptime_ms(),
             },
         );
         self.pending_commands.entry(source).or_default().push(cmd);
@@ -1978,5 +1981,44 @@ mod tests {
         assert!(all_cmds
             .iter()
             .any(|c| c.shard_index == 2 && c.replaces_location == "cs2:50052"));
+    }
+
+    #[test]
+    fn test_a_silent_chunk_server_is_dropped_after_15_seconds() {
+        let mut state = Blocks::default();
+        let mut heartbeat = HeartbeatRequest {
+            chunk_server_address: "cs1:50055".to_string(),
+            ..Default::default()
+        };
+        state.observe_heartbeat(&mut heartbeat, 1_000);
+        assert!(!state.drop_dead_servers(16_000));
+        assert_eq!(state.chunk_servers.len(), 1);
+        assert!(state.drop_dead_servers(16_001));
+        assert!(state.chunk_servers.is_empty());
+    }
+
+    /// A clock that is set must not end them: their times are of `uptime_ms`,
+    /// not of the clock.
+    #[test]
+    fn test_copies_under_way_are_timed_since_the_start() {
+        let mut state = Blocks::default();
+        let block = BlockInfo {
+            block_id: "blk-1".to_string(),
+            ..Default::default()
+        };
+        let file = FileMetadata {
+            blocks: vec![block],
+            ..Default::default()
+        };
+        state.files.insert("/a".to_string(), file);
+        let command = ChunkServerCommand {
+            block_id: "blk-1".to_string(),
+            ..Default::default()
+        };
+        state.schedule_copy("cs1:50055", command);
+        let mut copies = state.copies.values();
+        assert!(copies.next().unwrap().scheduled_at_ms <= uptime_ms());
+        state.expire_pending_copies(uptime_ms(), 10 * 60 * 1000);
+        assert_eq!(state.copies.len(), 1);
     }
 }

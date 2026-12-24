@@ -35,8 +35,9 @@ wait_members() {
 }
 
 # A new Master with the id $1, which enters through the peers $2 ("3=https://...").
+# It runs as root, as those of docker-compose.yml do, to read the keys in certs/.
 new_master() {
-    docker run -d --name "dfs-master$1" --network "$NETWORK" --network-alias "master$1" \
+    docker run -d --user root --name "dfs-master$1" --network "$NETWORK" --network-alias "master$1" \
         -v "$PWD/certs:/certs:ro" -e RUST_LOG=info,raftstore=warn \
         -e RANGE_SPLIT_BYTES -e NODE_DEAD_SECS -e HEAL_SETTLE_SECS -e HEAL_INTERVAL_SECS \
         "$(docker inspect -f '{{.Config.Image}}' dfs-master4)" \

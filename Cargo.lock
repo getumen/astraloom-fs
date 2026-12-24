@@ -3139,6 +3139,7 @@ dependencies = [
  "hmac",
  "http-body",
  "http-body-util",
+ "ipnet",
  "md-5",
  "percent-encoding",
  "prometheus",

@@ -6,7 +6,7 @@ use axum::{
     extract::State,
     http::{Request, StatusCode},
     middleware::Next,
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use chrono::{DateTime, Utc};
 use dfs_common::auth::audit::AuditRecord;
@@ -66,7 +66,7 @@ pub async fn auth_middleware(
     let start_time = Utc::now();
     let auth_timer = Instant::now();
     let request_id = Uuid::new_v4().to_string();
-    let remote_ip = extract_remote_ip(&req);
+    let remote_ip = peer(&req).map_or_else(|| "unknown".to_string(), |ip| ip.to_string());
     let user_agent = req
         .headers()
         .get(axum::http::header::USER_AGENT)
@@ -87,19 +87,17 @@ pub async fn auth_middleware(
         resource: about.resource(),
     };
 
-    // 1.5 Skip auth for STS requests (they authenticate via OIDC JWT internally)
-    if is_sts_request(&path, req.uri().query()) {
-        return next.run(req).await;
+    let is_sts = is_sts_request(&path, req.uri().query());
+    if is_sts {
+        audit_ctx.action = "AssumeRoleWithWebIdentity";
+        audit_ctx.resource = "arn:dfs:sts:::*".to_string();
     }
 
     // 2. TLS check
-    if state.require_tls {
-        let is_tls = req.uri().scheme_str() == Some("https")
-            || req
-                .headers()
-                .get("X-Forwarded-Proto")
-                .and_then(|v| v.to_str().ok())
-                == Some("https");
+    if state.transport.tls_required {
+        let proto = req.headers().get("x-forwarded-proto");
+        let proto = proto.and_then(|v| v.to_str().ok());
+        let is_tls = state.transport.is_secure(peer(&req), proto);
 
         if !is_tls {
             let res = s3_error_response(&AuthError::InsecureTransport);
@@ -116,6 +114,11 @@ pub async fn auth_middleware(
             );
             return res;
         }
+    }
+
+    // STS requests authenticate by the token of the OIDC provider, in the handler.
+    if is_sts {
+        return next.run(req).await;
     }
 
     // 3. Extract Query parameters
@@ -293,17 +296,6 @@ pub async fn auth_middleware(
             res
         }
         Err(e) => {
-            if let AuthError::SignatureDoesNotMatch {
-                canonical_request,
-                string_to_sign,
-            } = &e
-            {
-                tracing::warn!(
-                    "Signature mismatch. CR: {}, S2S: {}",
-                    canonical_request,
-                    string_to_sign
-                );
-            }
             audit_ctx.role_arn = role_arn_from_token;
             auth_failure(&e, &auth_timer, &audit_ctx, &state)
         }
@@ -568,17 +560,7 @@ pub(crate) fn s3_error_response(err: &AuthError) -> Response {
         AuthError::UnsupportedPayload(_) => StatusCode::NOT_IMPLEMENTED,
     };
 
-    let xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<Error>
-  <Code>{}</Code>
-  <Message>{}</Message>
-  <Resource>/</Resource>
-</Error>"#,
-        code, message
-    );
-
-    (status, [("Content-Type", "application/xml")], xml).into_response()
+    crate::objects::error(status, &code, &message, "/")
 }
 
 struct AuditContext {
@@ -619,24 +601,13 @@ impl AuditContext {
     }
 }
 
-fn extract_remote_ip(req: &Request<Body>) -> String {
-    req.extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|axum::extract::ConnectInfo(addr)| addr.ip().to_string())
-        .or_else(|| {
-            req.headers()
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string())
-        })
-        .or_else(|| {
-            req.headers()
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.split(',').next())
-                .map(|s| s.trim().to_string())
-        })
-        .unwrap_or_else(|| "unknown".to_string())
+/// The other end of the connection. Headers that name another are not used:
+/// anybody can write them.
+fn peer(req: &Request<Body>) -> Option<std::net::IpAddr> {
+    let info = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>();
+    info.map(|info| info.0.ip())
 }
 
 fn normalize_query_string(query_string_raw: &str) -> String {

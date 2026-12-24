@@ -1,13 +1,38 @@
 use anyhow::{bail, Result};
-use reed_solomon_erasure::galois_8::ReedSolomon;
+use reed_solomon_erasure::galois_8::{self, ReedSolomon};
+use reed_solomon_erasure::Field;
+
+/// The most shards that the code over bytes can tell apart.
+const MAX_SHARDS: usize = galois_8::Field::ORDER;
+
+fn check(data_shards: usize, parity_shards: usize) -> Result<()> {
+    if data_shards == 0 || parity_shards == 0 {
+        bail!("data_shards and parity_shards must both be > 0");
+    }
+    match data_shards.checked_add(parity_shards) {
+        Some(all) if all <= MAX_SHARDS => Ok(()),
+        _ => bail!(
+            "data_shards and parity_shards must be {MAX_SHARDS} at most together, not \
+             {data_shards} and {parity_shards}"
+        ),
+    }
+}
+
+/// Whether a request may ask for these numbers. Both are 0 for copies.
+pub fn check_requested(data_shards: i32, parity_shards: i32) -> Result<()> {
+    if (data_shards, parity_shards) == (0, 0) {
+        return Ok(());
+    }
+    // A negative number is refused as 0 is.
+    let count = |n: i32| usize::try_from(n).unwrap_or(0);
+    check(count(data_shards), count(parity_shards))
+}
 
 /// Encodes `data` into `data_shards + parity_shards` equal-sized shards.
 /// Returns Vec of (data_shards + parity_shards) byte vectors.
 /// The last `parity_shards` entries are parity.
 pub fn encode(data: &[u8], data_shards: usize, parity_shards: usize) -> Result<Vec<Vec<u8>>> {
-    if data_shards == 0 || parity_shards == 0 {
-        bail!("data_shards and parity_shards must both be > 0");
-    }
+    check(data_shards, parity_shards)?;
     if data.is_empty() {
         bail!("data must not be empty");
     }
@@ -33,6 +58,7 @@ pub fn decode(
     parity_shards: usize,
     original_len: usize,
 ) -> Result<Vec<u8>> {
+    check(data_shards, parity_shards)?;
     let r = ReedSolomon::new(data_shards, parity_shards)
         .map_err(|e| anyhow::anyhow!("RS init error: {:?}", e))?;
     r.reconstruct(shards)
@@ -105,5 +131,41 @@ mod tests {
         // empty shards are rejected by reed-solomon-erasure
         let result = encode(&[], 4, 2);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_numbers_of_shards() {
+        let max = MAX_SHARDS;
+        let numbers = [(0, 1), (1, 0), (1, max), (max, 1), (usize::MAX, 1)];
+        for (data, parity) in numbers {
+            let error = encode(b"x", data, parity).unwrap_err().to_string();
+            assert!(error.contains("must b"), "{error}");
+            let error = decode(&mut [], data, parity, 1).unwrap_err().to_string();
+            assert!(error.contains("must b"), "{error}");
+        }
+        for (data, parity) in [(0, 0), (6, 3), (1, 255), (255, 1)] {
+            assert!(check_requested(data, parity).is_ok());
+        }
+        for (data, parity) in [
+            (6, 0),
+            (0, 3),
+            (-1, 3),
+            (6, -3),
+            (-6, -3),
+            (i32::MAX, 1),
+            (1, 256),
+        ] {
+            assert!(check_requested(data, parity).is_err(), "{data} {parity}");
+        }
+    }
+
+    #[test]
+    fn test_as_many_shards_as_there_can_be() {
+        let shards = encode(b"at the limit", 1, MAX_SHARDS - 1).unwrap();
+        assert_eq!(shards.len(), MAX_SHARDS);
+        let mut shards: Vec<_> = shards.into_iter().map(Some).collect();
+        shards[0] = None;
+        let data = decode(&mut shards, 1, MAX_SHARDS - 1, 12).unwrap();
+        assert_eq!(data, b"at the limit");
     }
 }

@@ -8,6 +8,15 @@ image:
   # Overrides the image tag whose default is the chart appVersion.
   tag: "latest"
 
+# The user of the image. The group gets the volumes and reads the certificates.
+# Kubernetes does not change the owner of hostPath volumes: the directories
+# there must belong to this user or group already.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+
 # Mutual TLS for every internal connection (required: the servers do not start
 # without it). Each role has a Secret with ca.crt (the cluster CA), tls.crt and
 # tls.key, the layout cert-manager writes. A certificate grants its role by a
@@ -134,10 +143,15 @@ s3server:
     # `sts-signing-key` for OIDC, and `keys.json` if existingSecretHasKeys.
     existingSecret: ""
     existingSecretHasKeys: false
+    # Refuse requests that did not come over TLS. The pod serves plain HTTP, so
+    # name the ingress that ends TLS in trustedProxies.
     requireTls: false
+    # Addresses or networks whose X-Forwarded-Proto counts, e.g. ["10.42.0.0/16"].
+    trustedProxies: []
     oidc:
       issuerUrl: "" # e.g. https://keycloak.example.com/realms/master
       clientId: ""   # e.g. rust-hadoop-s3
+      jwksUrl: ""    # only if the keys are on another server than the issuer
     sts:
       # Needed with oidc.issuerUrl, and secret: who has it makes sessions of any
       # role. At least 32 characters, e.g. $(openssl rand -hex 32).

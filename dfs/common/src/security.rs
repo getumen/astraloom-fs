@@ -211,6 +211,27 @@ pub const RELOAD_PERIOD: Duration = Duration::from_secs(60);
 /// How long a TLS handshake may take on a gRPC port.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How often a gRPC server asks whether the other end is there, and how long it
+/// waits for the answer before it closes the connection.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Requests at one time on one connection; more wait at the client. Far above
+/// what one needs: writes wait for each other along the replication pipeline,
+/// so a limit that is reached could hold them all up.
+const MAX_STREAMS: u32 = 1024;
+
+type GrpcServer =
+    tonic::transport::Server<tower_layer::Stack<GrpcRoleGuardLayer, tower_layer::Identity>>;
+
+fn grpc_server_with_keepalive(interval: Duration, timeout: Duration) -> GrpcServer {
+    tonic::transport::Server::builder()
+        .http2_keepalive_interval(Some(interval))
+        .http2_keepalive_timeout(Some(timeout))
+        .max_concurrent_streams(MAX_STREAMS)
+        .layer(GrpcRoleGuardLayer)
+}
+
 impl Material {
     /// Fails unless the certificate is a client certificate issued by the CA
     /// and the key is a private key of it.
@@ -430,14 +451,12 @@ impl ClusterTls {
 
     // ---- gRPC ----
 
-    /// A gRPC server builder with the per-method role check. Serve it with
+    /// A gRPC server builder with the per-method role check, which closes a
+    /// connection whose other end is gone. Serve it with
     /// `serve_with_incoming(tls.grpc_incoming(..))`, which requires mutual
     /// TLS.
-    pub fn grpc_server(
-        &self,
-    ) -> tonic::transport::Server<tower_layer::Stack<GrpcRoleGuardLayer, tower_layer::Identity>>
-    {
-        tonic::transport::Server::builder().layer(GrpcRoleGuardLayer)
+    pub fn grpc_server(&self) -> GrpcServer {
+        grpc_server_with_keepalive(KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT)
     }
 
     /// Mutual-TLS connections accepted on `listener`, for

@@ -2,7 +2,7 @@
 
 # Quick start script for Rust Hadoop DFS
 
-set -e
+set -eu
 
 echo "🚀 Starting Rust Hadoop DFS Cluster"
 echo "===================================="

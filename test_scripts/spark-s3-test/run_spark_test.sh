@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set -eu
 source "$(dirname "$0")/../lib/tls.sh"
 
 # Change to the directory containing this script

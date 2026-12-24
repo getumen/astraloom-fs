@@ -103,7 +103,7 @@ Every request has to be signed with a key that the gateway knows. The chart keep
 
 - **Keys for single buckets** ([S3_COMPATIBILITY.md](../S3_COMPATIBILITY.md#access-keys)): `--set-file s3server.auth.keys=keys.json`; or the entry `keys.json` in your own Secret, with `s3server.auth.existingSecretHasKeys=true`. After a change, restart the gateway.
 - **OIDC:** `s3server.auth.oidc.issuerUrl`, `oidc.clientId` and `iamConfig` (the roles). It needs `s3server.auth.sts.signingKey` (the entry `sts-signing-key`), which has no default.
-- `s3server.auth.requireTls` is `S3_REQUIRE_TLS`. Other gateway settings (the audit log) are not exposed by the chart.
+- `s3server.auth.requireTls` is `S3_REQUIRE_TLS`, and needs `s3server.auth.trustedProxies` (`S3_TRUSTED_PROXIES`). `s3server.auth.oidc.jwksUrl` is `OIDC_JWKS_URL`. The chart turns the audit log off.
 - `s3server.auth.enabled=false` serves everybody who can reach the gateway, without any check.
 
 **Server-side encryption.** The gateway encrypts every object (SSE-S3, `x-amz-server-side-encryption: AES256`) with a data key wrapped by a master key, and does not start without one, so `helm install` fails unless you give one. Generate it once and keep it (a lost or changed key makes the stored objects unreadable; it is not rotated by the chart):

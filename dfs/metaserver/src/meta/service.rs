@@ -295,6 +295,8 @@ impl<T: Steps + 'static> MasterService for Service<T> {
         if req.writer_id.is_empty() {
             return Err(Status::invalid_argument("writer_id is required"));
         }
+        dfs_common::erasure::check_requested(req.ec_data_shards, req.ec_parity_shards)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let op = Op::Create {
             writer_id: req.writer_id,
             ec: (req.ec_data_shards, req.ec_parity_shards),
@@ -501,8 +503,7 @@ impl<T: Steps + 'static> MasterService for Service<T> {
                 req.chunk_server_address, req.cluster
             )));
         }
-        let now = now_ms().map_err(|e| Status::internal(e.to_string()))?;
-        let heartbeat = self.keeper.heartbeat(&*self.steps, req, now);
+        let heartbeat = self.keeper.heartbeat(&*self.steps, req);
         Ok(Response::new(HeartbeatResponse {
             commands: heartbeat.await,
             master_term: TERM,

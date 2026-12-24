@@ -55,10 +55,10 @@ issue admin admin clientAuth
 # The CA signs nothing more: its key is not kept, so no container (they all
 # mount certs/) can issue certificates. Run this script again for new ones.
 rm -f ca.key ca.srl
-# Only the owner may read the keys. The containers run as root, which reads
-# them anyway (with rootless Docker, container root is the owner); so do the
-# binaries the tests run on the host as this user. Docker with userns-remap
-# maps container root to another user, which cannot read them.
+# Only the owner may read the keys. The compose files run the containers as
+# root, which reads them anyway (with rootless Docker, container root is the
+# owner); so do the binaries the tests run on the host as this user. Docker
+# with userns-remap maps container root to another user, which cannot read them.
 chmod 600 ./*.key
 
 echo "Certificates generated:"

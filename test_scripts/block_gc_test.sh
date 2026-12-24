@@ -3,7 +3,7 @@
 # Masters run with a 5 s grace period, a 2 s GC interval and a 5 s limit on
 # uncompleted single writes; see
 # block_gc_test.py for the checks.
-set -e
+set -eu
 source "$(dirname "$0")/lib/tls.sh"
 
 cd "$(dirname "$0")/.."

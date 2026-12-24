@@ -2,7 +2,7 @@
 
 # Simple chaos test - kills one server at a time
 
-set -e
+set -eu
 source "$(dirname "$0")/lib/tls.sh"
 
 echo "🧪 Simple Chaos Test"

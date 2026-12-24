@@ -77,7 +77,7 @@ The comparison with the received signature is constant-time.
 
 ### 4.1 Middleware Checks
 In order:
-- **TLS**: if `S3_REQUIRE_TLS=true`, the request must have an `https` URI scheme or the header `X-Forwarded-Proto: https`; otherwise `AccessDenied`.
+- **TLS**: if `S3_REQUIRE_TLS=true`, the gateway must serve TLS itself (`TLS_CERT`, `TLS_KEY`), or the request must come from one of `S3_TRUSTED_PROXIES` with the header `X-Forwarded-Proto: https`; otherwise `AccessDenied`. From anybody else the header does not count.
 - **Credentials**: parsed from the `Authorization` header, or from `X-Amz-Algorithm`, `X-Amz-Credential`, `X-Amz-SignedHeaders`, `X-Amz-Signature` and `X-Amz-Date` query parameters.
 - **Presigned expiry**: `X-Amz-Date` must parse and `X-Amz-Expires` must be between 1 and 604800 seconds; a URL used after `X-Amz-Date + X-Amz-Expires` is rejected with `ExpiredToken`, and one dated more than 15 minutes ahead with `RequestTimeTooSkewed`.
 - **Date of the key**: the date in the credential must be the day of the timestamp; otherwise `AccessDenied`.
@@ -94,7 +94,7 @@ In order:
 - `S3_AUTH_ENABLED` (default `true`): only `false` turns authentication off. The gateway does not start if it is on and there is no key.
 - `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_KEYS_FILE`: see [S3_COMPATIBILITY.md](../S3_COMPATIBILITY.md#access-keys).
 - `S3_REGION` (default `us-east-1`): the region expected in the credential scope.
-- `S3_REQUIRE_TLS` (default off): see 4.1.
+- `S3_REQUIRE_TLS` (default off), `S3_TRUSTED_PROXIES` (default none): see 4.1. The gateway does not start if the first is on and no request could pass.
 - `S3_ALLOW_UNSIGNED_PAYLOAD` (default `true`): see 4.1.
 
 ### 4.3 Payload Integrity

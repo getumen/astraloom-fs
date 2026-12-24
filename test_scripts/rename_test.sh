@@ -2,7 +2,7 @@
 
 # Rename Test Script - renames a file twice and checks its content
 
-set -e
+set -eu
 source "$(dirname "$0")/lib/tls.sh"
 
 echo "🧪 Rename Test"
