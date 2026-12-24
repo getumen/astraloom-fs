@@ -444,10 +444,10 @@ def test_cors():
     st, _ = cors_request("OPTIONS", "cors.txt", preflight)
     check(st == 403, f"after DeleteBucketCors a preflight is refused (got {st})")
 def test_listing():
-    """Pages of a listing, with their metadata, and the bucket list across shards."""
+    """Pages of a listing, with their metadata, and the bucket list."""
     import datetime
     s3 = client()
-    buckets = ["aa-listing", "zz-listing"]  # one on each shard ("/m" splits them)
+    buckets = ["aa-listing", "zz-listing"]
     for b in buckets:
         s3.create_bucket(Bucket=b)
     b = buckets[0]
@@ -480,7 +480,7 @@ def test_listing():
     listed = {x["Name"]: x["CreationDate"] for x in s3.list_buckets()["Buckets"]}
     now = datetime.datetime.now(datetime.timezone.utc)
     check(all(bk in listed and abs((now - listed[bk]).total_seconds()) < 600 for bk in buckets),
-          f"ListBuckets lists the buckets of both shards with their creation time ({listed})")
+          f"ListBuckets lists the buckets with their creation time ({listed})")
     for key in etags:
         s3.delete_object(Bucket=b, Key=key)
     for bk in buckets:

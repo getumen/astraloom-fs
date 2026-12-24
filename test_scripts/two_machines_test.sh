@@ -13,7 +13,7 @@ fail() { echo -e "❌ FAIL: $1"; exit 1; }
 export TWO_FLAGS="${TWO_FLAGS---survive-rack-loss}"
 COMPOSE="docker compose -f docker-compose.yml -f test_scripts/compose/two-machines.override.yml"
 CLIENT=dfs-chunkserver-extra # on the machine that is left
-CLI=(docker exec "$CLIENT" timeout 60 /app/dfs_cli --config-servers config-server:50050)
+CLI=(docker exec "$CLIENT" timeout 60 /app/dfs_cli)
 WORK=$(mktemp -d)
 trap '$COMPOSE down -v >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
 put() { # name; its content is its name
@@ -23,8 +23,8 @@ put() { # name; its content is its name
 
 echo "=== Two machines test ==="
 $COMPOSE down -v >/dev/null 2>&1 || true
-$COMPOSE up -d --no-build --force-recreate config-server master1 master2 \
-    chunkserver1-shard1 chunkserver1-shard2 chunkserver-extra
+$COMPOSE up -d --no-build --force-recreate master1 master2 \
+    chunkserver1 chunkserver2 chunkserver-extra
 for i in $(seq 1 60); do
     put first && break
     [ "$i" -lt 60 ] || fail "no write succeeded within a minute"
@@ -36,9 +36,9 @@ pass "the cluster of two takes writes"
 # Copies on one machine are not enough.
 docker stop dfs-chunkserver-extra >/dev/null
 sleep 1
-docker exec dfs-chunkserver1-shard1 sh -c 'echo x > /tmp/x'
+docker exec dfs-chunkserver1 sh -c 'echo x > /tmp/x'
 for _ in 1 2 3; do
-    if docker exec dfs-chunkserver1-shard1 timeout 60 /app/dfs_cli --config-servers config-server:50050 \
+    if docker exec dfs-chunkserver1 timeout 60 /app/dfs_cli \
         put /tmp/x /f/one-machine >/dev/null 2>&1; then
         fail "a write with copies on one machine was acknowledged"
     fi
@@ -62,10 +62,10 @@ writer() {
 }
 for w in 1 2 3; do writer "$w" & done
 sleep 12
-docker kill dfs-master1 dfs-chunkserver1-shard1 dfs-chunkserver1-shard2 >/dev/null
+docker kill dfs-master1 dfs-chunkserver1 dfs-chunkserver2 >/dev/null
 touch "$WORK/stop"
 wait
-$COMPOSE rm -fsv master1 chunkserver1-shard1 chunkserver1-shard2 >/dev/null 2>&1
+$COMPOSE rm -fsv master1 chunkserver1 chunkserver2 >/dev/null 2>&1
 docker volume ls -q | grep -E "^$(basename "$PWD")_(master1|cs1|cs2)" | xargs docker volume rm >/dev/null
 count=$(wc -l <"$WORK/acknowledged")
 [ "$count" -ge 10 ] || fail "only $count writes were acknowledged before the loss"

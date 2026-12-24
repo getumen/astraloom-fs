@@ -11,8 +11,10 @@
 //! A member is added before another one is removed, so a range never has fewer
 //! replicas because of a move.
 
+use super::contacts::Contacts;
 use super::step::{Done, Step, Steps};
 use super::*;
+use dfs_common::masters::{self, MasterList, Record, View as ListView, Write};
 use raftstore::multi::node::MultiNode;
 use raftstore::multi::NodeId;
 use raftstore::range_store::RangeId;
@@ -29,6 +31,10 @@ pub struct Node {
     pub id: NodeId,
     /// Where the other Masters reach it.
     pub url: String,
+    /// Where ChunkServers and clients reach it.
+    pub address: String,
+    /// Whether these are told of it: not once an operator had it forgotten.
+    pub listed: bool,
     /// What it can be lost together with; empty if it does not say.
     pub rack: String,
     /// The number of its disk (`MultiRaft::disk_id`).
@@ -41,33 +47,118 @@ pub struct Node {
     pub leads: usize,
 }
 
+/// The numbers of the cluster and of its list of Masters
+/// (docs/finding_masters.md).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Head {
+    /// Random and not 0, made with the first record and never changed.
+    pub cluster: u64,
+    /// Rises with each write that changes what readers see.
+    pub number: u64,
+}
+
+/// All records, as they are together.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Nodes {
+    pub head: Head,
+    pub nodes: Vec<Node>,
+}
+
+impl Nodes {
+    /// What readers see of them.
+    pub fn list(&self) -> ListView<MasterList> {
+        let listed = self.nodes.iter().filter(|n| n.listed);
+        ListView {
+            cluster: self.head.cluster,
+            number: self.head.number,
+            list: listed.map(|n| (n.id as u64, n.address.clone())).collect(),
+        }
+    }
+}
+
 fn node_key(id: NodeId) -> Key {
     key(NODES, kind::NODE, &(id as u64).to_be_bytes())
 }
 
-pub(super) fn nodes(view: &impl View) -> Result<Vec<Node>> {
+fn head_key() -> Key {
+    key(NODES, kind::MASTERS, b"")
+}
+
+/// Nothing before the first record.
+pub(super) fn nodes(view: &impl View) -> Result<Option<Nodes>> {
+    let Some(head) = Reader(view).record(&head_key())? else {
+        return Ok(None);
+    };
     let first = key(NODES, kind::NODE, b"");
     let found = view.scan(&first, Some(&end_of(&first)), usize::MAX)?;
     let node = |(_, value): (Key, Vec<u8>)| postcard::from_bytes(&value);
     let nodes: std::result::Result<_, _> = found.into_iter().map(node).collect();
-    nodes.context("Corrupted node")
+    let nodes = nodes.context("Corrupted node")?;
+    Ok(Some(Nodes { head, nodes }))
 }
 
-/// Takes what a node says of itself. Refused if another disk has said it with
-/// this id: a node that has lost its disk has forgotten what it voted and
-/// acknowledged, and must not come back under its old id.
-pub(super) fn alive(view: &impl View, mut node: Node, now_ms: u64) -> Result<(WriteBatch, bool)> {
+/// Does a write about the list (`masters::write`) to the record of a node, which
+/// is `node` afterwards. The number of the list is in the same batch.
+fn write_list(view: &impl View, node: Node, write: Write) -> Result<(WriteBatch, bool)> {
     let mut batch = WriteBatch::default();
-    let at = node_key(node.id);
-    if let Some(known) = Reader(view).record::<Node>(&at)? {
-        if known.disk != node.disk {
-            return Ok((batch, false));
-        }
+    let reader = Reader(view);
+    let head = reader.record::<Head>(&head_key())?;
+    let known = reader.record::<Node>(&node_key(node.id))?;
+    let known = known.map(|n| Record {
+        disk: n.disk,
+        address: n.address,
+        listed: n.listed,
+    });
+    let number = head.map_or(0, |h| h.number);
+    let Some((record, number)) = masters::write(known.as_ref(), number, write) else {
+        return Ok((batch, false));
+    };
+    let head_then = Head {
+        cluster: head.map_or_else(|| rand::random::<u64>().max(1), |h| h.cluster),
+        number,
+    };
+    if head != Some(head_then) {
+        put_record(&mut batch, head_key(), &head_then)?;
+    }
+    let node = Node {
+        disk: record.disk,
+        address: record.address,
+        listed: record.listed,
+        ..node
+    };
+    put_record(&mut batch, node_key(node.id), &node)?;
+    Ok((batch, true))
+}
+
+/// Takes what a node says of itself, and lists it. Refused if another disk has
+/// said it with this id: a node that has lost its disk has forgotten what it
+/// voted and acknowledged, and must not come back under its old id.
+pub(super) fn alive(view: &impl View, mut node: Node, now_ms: u64) -> Result<(WriteBatch, bool)> {
+    if let Some(known) = Reader(view).record::<Node>(&node_key(node.id))? {
         node.draining = known.draining;
     }
     node.at_ms = now_ms;
-    put_record(&mut batch, at, &node)?;
-    Ok((batch, true))
+    let write = Write::Alive {
+        disk: node.disk,
+        address: node.address.clone(),
+    };
+    write_list(view, node, write)
+}
+
+/// Takes a node off the list. Refused if there is none, or it has written within
+/// `dead_ms`. Its record stays, with the number of its disk, and if it was only
+/// cut off, it lists itself again.
+pub(super) fn forget(
+    view: &impl View,
+    id: NodeId,
+    dead_ms: u64,
+    now_ms: u64,
+) -> Result<(WriteBatch, bool)> {
+    let Some(node) = Reader(view).record::<Node>(&node_key(id))? else {
+        return Ok((WriteBatch::default(), false));
+    };
+    let silent = now_ms.saturating_sub(node.at_ms) > dead_ms;
+    write_list(view, node, Write::Forget { silent })
 }
 
 pub(super) fn drain(view: &impl View, id: NodeId, draining: bool) -> Result<(WriteBatch, bool)> {
@@ -179,23 +270,78 @@ fn first_step<'a>(
     steps.min_by_key(|(_, action)| matches!(action, Action::HandOver(_)))
 }
 
+/// What a Master knows of the list. It answers readers from here, so also while
+/// the first range has no leader.
+pub struct Known {
+    /// The number of its cluster, from its disk or the metadata.
+    cluster: std::sync::OnceLock<u64>,
+    copy: std::sync::RwLock<Option<ListView<MasterList>>>,
+    /// Writes the number to the disk.
+    keep: Box<dyn Fn(u64) -> Result<()> + Send + Sync>,
+}
+
+impl Known {
+    pub fn new(
+        cluster: Option<u64>,
+        keep: impl Fn(u64) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        let known = Known {
+            cluster: Default::default(),
+            copy: Default::default(),
+            keep: Box::new(keep),
+        };
+        if let Some(cluster) = cluster {
+            let _ = known.cluster.set(cluster);
+        }
+        known
+    }
+
+    /// Nothing if this node has never taken part.
+    pub fn cluster(&self) -> Option<u64> {
+        self.cluster.get().copied()
+    }
+
+    pub fn copy(&self) -> Option<ListView<MasterList>> {
+        self.copy.read().expect("Lock poisoned").clone()
+    }
+
+    /// Takes what the metadata has. Fails if this node is of another cluster.
+    pub fn read(&self, list: ListView<MasterList>) -> Result<()> {
+        match self.cluster() {
+            None => {
+                (self.keep)(list.cluster)?;
+                let _ = self.cluster.set(list.cluster);
+            }
+            Some(own) => anyhow::ensure!(
+                own == list.cluster,
+                "This node is of cluster {own:016x}, and the metadata of {:016x}",
+                list.cluster
+            ),
+        }
+        *self.copy.write().expect("Lock poisoned") = Some(list);
+        Ok(())
+    }
+}
+
 pub struct Placement {
     pub id: NodeId,
     pub url: String,
+    pub address: String,
     pub rack: String,
     pub disk: u64,
     pub every: Duration,
     /// Nodes that have not written for this long are dead.
     pub dead_ms: u64,
+    pub masters: Arc<Known>,
 }
 
 impl Placement {
-    /// Works until the node stops. `known` is told of every node there is.
-    pub async fn run(&self, node: &MultiNode, steps: &impl Steps, known: impl Fn(&Node)) {
+    /// Works until the node stops.
+    pub async fn run(&self, node: &MultiNode, steps: &impl Steps, contacts: &Contacts) {
         let mut interval = tokio::time::interval(self.every);
         loop {
             interval.tick().await;
-            if let Err(e) = self.round(node, steps, &known).await {
+            if let Err(e) = self.round(node, steps, contacts).await {
                 tracing::debug!("Placement goes on later: {e:?}");
             }
         }
@@ -205,12 +351,14 @@ impl Placement {
         &self,
         node: &MultiNode,
         steps: &impl Steps,
-        known: &impl Fn(&Node),
+        contacts: &Contacts,
     ) -> std::result::Result<(), KvError> {
         let status = node.status().await?;
         let myself = Node {
             id: self.id,
             url: self.url.clone(),
+            address: self.address.clone(),
+            listed: true,
             rack: self.rack.clone(),
             disk: self.disk,
             at_ms: 0,
@@ -225,15 +373,20 @@ impl Placement {
             );
             std::process::exit(1);
         }
-        let Done::Nodes(nodes) = steps.run(Step::Nodes).await? else {
+        let Done::Nodes(Some(nodes)) = steps.run(Step::Nodes).await? else {
             return Err(KvError::Other("no nodes".to_string()));
         };
-        nodes.iter().for_each(known);
+        if let Err(e) = self.masters.read(nodes.list()) {
+            tracing::error!("{e:#}");
+            std::process::exit(1);
+        }
+        let nodes = nodes.nodes;
+        contacts.read(&nodes);
         let now = now_ms().map_err(failed)?;
         let dead = |n: &Node| now.saturating_sub(n.at_ms) > self.dead_ms;
         let usable: Vec<Node> = nodes
             .into_iter()
-            .filter(|n| !n.draining && !dead(n))
+            .filter(|n| n.listed && !n.draining && !dead(n))
             .collect();
         // The numbers in `usable` are only right for the first step.
         let led = status.iter().filter(|r| r.leads && r.settled);
@@ -255,3 +408,6 @@ impl Placement {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod list_conformance;

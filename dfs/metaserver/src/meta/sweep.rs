@@ -13,9 +13,9 @@
 //! step is evaluated under the latch of its path. A step that fails, because
 //! the range or its leader has changed, is left for the next time.
 
+use super::checks::MULTIPART_WRITE_PREFIX;
 use super::step::{Done, Step, Steps};
 use super::*;
-use crate::master::MULTIPART_WRITE_PREFIX;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -46,7 +46,7 @@ pub struct Discarded {
 
 /// What there is to do at one path.
 #[derive(Default)]
-struct Todo {
+pub(super) struct Todo {
     renames: Vec<RequestId>,
     closing: Option<(RequestId, bucket::Closing)>,
     decisions: Vec<(RequestId, String)>,
@@ -105,7 +105,7 @@ fn paths(view: &impl View, from: &[u8], limit: usize) -> Result<(Vec<String>, Op
     Ok((paths, next))
 }
 
-fn look(
+pub(super) fn look(
     view: &impl View,
     path: &str,
     now: u64,

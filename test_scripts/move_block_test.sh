@@ -19,9 +19,9 @@ pass() { echo "✅ $1"; }
 fail() { echo -e "❌ FAIL: $1"; exit 1; }
 
 COMPOSE="docker compose -f docker-compose.yml"
-CLI=(/app/dfs_cli --config-servers config-server:50050)
-CLIENT=dfs-master1 # any container with dfs_cli; routing uses the ShardMap
-SERVERS=(dfs-chunkserver1-shard1 dfs-chunkserver1-shard2 dfs-chunkserver-extra dfs-chunkserver-extra2)
+CLI=(/app/dfs_cli)
+CLIENT=dfs-master1 # any container with dfs_cli
+SERVERS=(dfs-chunkserver1 dfs-chunkserver2 dfs-chunkserver-extra dfs-chunkserver-extra2)
 WORK=$(mktemp -d)
 
 cleanup() {

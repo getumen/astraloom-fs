@@ -54,10 +54,8 @@ spec:
               value: /certs/tls.crt
             - name: DFS_TLS_KEY
               value: /certs/tls.key
-            - name: MASTER_ADDR
-              value: "{{ include "rust-hadoop.fullname" . }}-metaserver-headless:{{ .Values.metaserver.port }}"
-            - name: CONFIG_SERVERS
-              value: "{{ include "rust-hadoop.configServers" . }}"
+            - name: MASTERS
+              value: "{{ include "rust-hadoop.masters" . }}"
             - name: PORT
               value: {{ .Values.s3server.port | quote }}
             - name: S3_AUTH_ENABLED

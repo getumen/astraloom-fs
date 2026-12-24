@@ -4,8 +4,8 @@ How the DFS stores copies of blocks, writes them, keeps them at the target count
 
 ## Block placement
 
-- A replicated block gets 3 copies, or one per live ChunkServer if there are fewer than 3. The factor is fixed (`DEFAULT_REPLICATION_FACTOR` in `dfs/metaserver/src/master.rs`). A write needs at least 2 acknowledged copies to succeed (`master --min-write-replicas`, 1 to 3; use the same value on every Master).
-- ChunkServers form one pool shared by all shards. Each ChunkServer fetches the ShardMap from the Config Servers and heartbeats every Master in it every 5 seconds. A Master considers a ChunkServer dead after 15 seconds without a heartbeat.
+- A replicated block gets 3 copies, or one per live ChunkServer if there are fewer than 3. The factor is fixed (`DEFAULT_REPLICATION_FACTOR` in `dfs/metaserver/src/meta/blocks.rs`). A write needs at least 2 acknowledged copies to succeed (`master --min-write-replicas`, 1 to 3; use the same value on every Master).
+- Each ChunkServer heartbeats every Master every 5 seconds. A Master considers a ChunkServer dead after 15 seconds without a heartbeat.
 - `AllocateBlock` prefers servers with the most free space and takes one server per rack in each round, so copies spread across racks. Set a server's rack with `chunkserver --rack-id <rack>`; each server without a rack counts as its own rack.
 - A file written with erasure coding (`dfs_cli put --ec-data K --ec-parity M`) gets one server per shard instead. Allocation fails if fewer than K+M ChunkServers are live.
 
@@ -34,21 +34,20 @@ See [docs/block_integrity.md](docs/block_integrity.md).
 - Blocks are write-once: a ChunkServer refuses a write of a block id it holds. A Master's `REPLICATE` to a server that holds the block keeps a copy with the recorded BLAKE3 and replaces a corrupt one (see [docs/block_integrity.md](docs/block_integrity.md)).
 - The Master records the BLAKE3 of every block (of every shard, for EC) at CompleteFile, and refuses a CompleteFile without them.
 - Next to each block, a `<block_id>.b3` file holds its BLAKE3 and the chaining value of each 64 KiB group, so that a range can be verified against the block's hash.
-- Reads are verified by the ChunkServer and again by the client, against the Master's hash. On a mismatch the client reads another replica and reports the bad copy; the ChunkServer reports it in its heartbeat and repairs it from a replica with the recorded hash.
-- A scrubber on each ChunkServer checks every block, by default 7 days after its previous pass ended and at most 10 MiB/s (`--scrub-interval-secs`, `--scrub-mib-per-sec`). It reports corrupt blocks to the Masters in the next heartbeat and fetches a good copy from another replica.
+- Reads are verified by the ChunkServer and again by the client, against the Master's hash. On a mismatch the client reads another replica and reports the bad copy; the ChunkServer reports it in its heartbeat, and the healer has it replaced from a replica with the recorded hash.
+- A scrubber on each ChunkServer checks every block, by default 7 days after its previous pass ended and at most 10 MiB/s (`--scrub-interval-secs`, `--scrub-mib-per-sec`). It reports corrupt blocks to the Masters in the next heartbeat, whose healer has them replaced.
 - Copies made for the healer, moves and EC conversions verify the source copy against the recorded hash before sending it.
 
 ## Epoch fencing
 
-Every block write carries the Raft term of the Master leader that allocated it (`master_term`). A ChunkServer keeps the highest term it has seen, from requests and heartbeat replies. It rejects writes, replications and deletes with an older term or with no term, so a deposed leader cannot change blocks on a server that a newer leader has reached. The admission code (`dfs/chunkserver/src/epoch.rs` and `fence.rs`) is verified with Verus; [formal/README.md](formal/README.md) states what the proof covers.
+Every block write carries the Raft term of the Master leader that allocated it (`master_term`). A ChunkServer keeps the highest term it has seen, from requests and heartbeat replies. It rejects writes, replications and deletes with an older term or with no term, so a deposed leader cannot change blocks on a server that a newer leader has reached. The admission code (`dfs/chunkserver/src/epoch.rs` and `fence.rs`) is verified with Verus; [formal/README.md](formal/README.md) states what the proof covers. The Masters of today send one constant term, as the leaders of different ranges have no common order; late commands are told apart by the names of the copies (below).
 
 ## Re-replication
 
 The Master's healer looks for blocks with copies on dead servers and schedules new copies:
 
-- right after the liveness check removes a dead ChunkServer;
-- about 25 seconds after a write that not every allocated server acknowledged, which is long enough to notice that the server is dead;
-- every 5 minutes, starting 60 seconds after the Master starts.
+- every `HEAL_INTERVAL_SECS` (default 30), and at once when a ChunkServer has died, a copy is reported bad or a write got fewer copies than 3;
+- but not in the first `HEAL_SETTLE_SECS` (default 20) after it begins to lead a range, so that the ChunkServers have reported.
 
 For a replicated block it tells a live holder to copy the block to a live server that does not hold it. If every live server is listed, as in a cluster of three, one whose copy is corrupt or gone gets a new copy in its place. For an EC block it tells a server to rebuild each missing shard from the others; this needs at least K live shards.
 
@@ -56,20 +55,21 @@ A new copy goes to a rack that has none, if there is one. Copies that gathered i
 
 A copy can disappear without its server dying: a disk is replaced, or files are lost. The leader therefore asks each ChunkServer which of the copies listed on it are gone (`CHECK`), when the server has started, when it becomes leader itself, and every `BLOCK_AUDIT_INTERVAL_SECS` (default 3600). Copies it believes to be bad are verified again. This is modelled in `formal/tla/BlockAudit.tla`.
 
-Copies, moves and deletions follow one protocol, modelled in `formal/tla/BlockLocations.tla`:
+A silent server may be well, and only not known to this Master. With `--survive-rack-loss` a new copy therefore takes the place of a silent one only if the copies on servers that the Master hears are in two racks; otherwise it is listed beside it (`formal/tla/HealRacks.tla`, `HealShards.tla`).
 
-- Each copy command has an id. The target reports the copy in its next heartbeat, and the Master records the new location through Raft only if that id is still pending, and only once.
-- A pending copy expires after 10 minutes; the block can then be scheduled again.
-- No copy goes to a server that has a pending copy of the block or has not yet confirmed deleting its previous copy.
-- A move (balancer, shuffle or `move-block`) tells the source to delete its copy only after the new location is recorded.
+Copies, moves and deletions follow one protocol, modelled in `formal/tla/CopyNames.tla` and `MovingBlocks.tla`:
+
+- The locations of a block have a version, which rises with each change. A copy made for version `v` has the name `v + 1`, which the ChunkServer keeps beside it.
+- The target reports the copy in its next heartbeat, and the Master records it only if the version still is `v`.
+- A deletion names the copy that it is for, and does nothing to another one. So it does not matter who sent a command, or when it arrives.
+- A move (balancer or `move-block`) has the source's copy deleted only after the new location is recorded.
 
 ## Moving blocks
 
 - **Balancer**: every 30 seconds, if the free space of the fullest and the emptiest ChunkServer differs by more than 100 MiB, the Master moves one replicated block from the fullest to the emptiest.
-- **Shuffle**: `dfs_cli shuffle <prefix>` moves blocks of files under the prefix from the fullest to the emptiest server, one every 10 seconds, until none is left to move.
 - **Manual**: `dfs_cli move-block <path> <block_id> <source> <target>` moves one copy. `dfs_cli inspect <path>` lists a file's blocks and their locations.
 
-The balancer and shuffle move only replicated blocks; EC shards stay where they are.
+The balancer moves only replicated blocks; EC shards stay where they are.
 
 ## Cold tier and EC conversion
 
@@ -93,16 +93,16 @@ Blocks that no version lists any more (overwritten or deleted files, aborted wri
 
 ## Trying it
 
-The default cluster has one Master per shard, four ChunkServers and an S3 gateway:
+The default cluster has three Masters, four ChunkServers and an S3 gateway:
 
 ```bash
 docker compose up -d --build
-CLI="docker exec dfs-master1-shard1 /app/dfs_cli --config-servers config-server:50050"
+CLI="docker exec dfs-master1 /app/dfs_cli"
 
-docker exec dfs-master1-shard1 sh -c 'echo hello > /tmp/hello.txt'
+docker exec dfs-master1 sh -c 'echo hello > /tmp/hello.txt'
 $CLI put /tmp/hello.txt /hello.txt
 $CLI inspect /hello.txt             # three locations
-docker compose stop chunkserver1-shard1
+docker compose stop chunkserver1
 $CLI get /hello.txt /tmp/out.txt    # still readable
 docker compose down -v
 ```
@@ -115,5 +115,6 @@ Docker tests for this document (run one at a time; containers have fixed names a
 | `test_scripts/move_block_test.sh` | a moved copy reaches the target and the source deletes its copy |
 | `test_scripts/erasure_coding_test.sh` | EC writes, reads, and reads with one ChunkServer down |
 | `test_scripts/ec_conversion_test.sh` | a cold file becomes EC, its old replicas are deleted, it reads back with a shard server down |
+| `test_scripts/silent_rack_test.sh` | a Master that does not hear one rack leaves the copies there |
 | `test_scripts/block_gc_test.sh` | blocks of overwritten, deleted and aborted writes are deleted; blocks of renamed files are kept |
 | `test_scripts/chaos_test.sh` | reads succeed with one ChunkServer stopped |

@@ -12,9 +12,8 @@
 
    A command that was sent, or could have been, and a report can come at any
    time, again, or never. Nothing here depends on who sends them, so no
-   leader has to remember anything, or to be the only one. BlockLocations.tla
-   needs one leader that remembers its copies and DELETEs; MovingBlocks.tla
-   shows what goes wrong with two (MovingBlocks-DestCopies.cfg).
+   leader has to remember anything, or to be the only one. MovingBlocks.tla
+   shows that the versions stay one history when the file is renamed.
 
    - Named = FALSE: a DELETE removes whatever copy is there.
    - Ordered = FALSE: a server gives its copy the name in the last command.

@@ -7,7 +7,7 @@ How each check is tied to the code:
 | Check | Tie to the code |
 | :-- | :-- |
 | Verus: read bounds, `epoch.rs`, `fence.rs` | verifies the Rust code itself |
-| TLA+ `ObjectPut`, `ShardSplit`, `BlockLocations`, `Rename`, `RenameConcurrent`, `RenameSource`, `EcConvert`, `BlockGc`, `BucketDelete`, `BlockWrite`, `MovingBlocks`, `BlockAudit`, `RackSpread` | a conformance test explores the model's actions on the Master's real apply functions and checks the model's invariants (see each section) |
+| TLA+ `ObjectPut`, `EcConvert`, `BlockGc`, `BlockWrite`, `MovingBlocks`, `BlockAudit`, `RackSpread`, `HealRacks`, `HealShards` | a conformance test explores the model's actions on the real code of the Master (`dfs/metaserver/src/meta/*_conformance.rs`) and checks the model's invariants (see each section) |
 | TLA+ `Raft` | a conformance test explores the model's actions on the Raft decision functions (`RaftCore`) of three nodes, checks the model's invariants, and reaches exactly as many states as TLC |
 | TLA+ `KvPropose` | a conformance test runs the model's steps on three `RaftCore`s and `RaftKv`'s state machine and checks the model's invariant; the state counts differ, because the model has only the leader's log |
 | TLA+ `DiskState` | a conformance test runs the model's steps on `RaftCore`, `RangeDisk` and RocksDB, cuts the write-ahead log for power failures, and reaches exactly as many states as TLC |
@@ -16,14 +16,14 @@ How each check is tied to the code:
 | TLA+ `RecoverAlone` | `one_of_two_members_goes_on_alone_with_everything` in the simulation, and `two_machines_test.sh`; not exhaustive |
 | TLA+ `RangeMerge` | the simulation of `MultiRaft`, and `merge_test.sh`; not exhaustive |
 | TLA+ `RaftRemoval`, `DiskId` | the simulation of `MultiRaft`, and `ranges_test.sh`; not exhaustive |
-| TLA+ `CopyNames` | `meta::change::conformance` (`dfs/metaserver/src/meta/change/conformance.rs`), for the metadata's part |
+| TLA+ `CopyNames` | `meta::change::conformance` (`dfs/metaserver/src/meta/change/conformance.rs`), for the metadata's part; `copy_name.rs` has a test for the ChunkServer's |
 | TLA+ `BucketClose` | `meta::bucket::conformance` (`dfs/metaserver/src/meta/bucket/conformance.rs`) |
 | TLA+ `RequestRecord` | `meta::conformance` (`dfs/metaserver/src/meta/conformance.rs`) |
 | TLA+ `RaftLiveness` | none: RaftNode's timing runs on real clocks; the model is kept in step with the code by hand (see its section) |
 | Lean `Auth`, `Policy` | the Rust functions give for every input what the Lean functions give: by a test with all inputs, or, where these have no bound, by Verus about the Rust code (see its section) |
-| TLA+ and Lean `MasterList` | none yet: they specify a change that is not implemented (`docs/finding_masters.md`); the implementation has to add the tie |
-| TLA+ `Epoch`, `ShardEpoch` | none: the models are abstractions, kept in step with the code by hand; `shard_term_divergence_test.sh` runs the case of `ShardEpoch-Shared.cfg` on the Docker cluster |
-| TLA+ `ClientDedup`, `ClientSessionExpiry` | none: the models abstract Raft to an ordered log (or to attempts applied in any order); unit tests in `sessions.rs` and `master.rs` replay their cases on the real code |
+| TLA+ `Contacts` | `meta::contacts::conformance`: `dfs/metaserver/src/meta/contacts.rs`, and how a member that does not lead answers |
+| TLA+ and Lean `MasterList` | `meta::placement::list_conformance` runs the model on the code of the Masters and of `dfs/common/src/masters.rs`; the rules of the reader give what the Lean functions give, for every input of a table |
+| TLA+ `Epoch` | none: the model is an abstraction, kept in step with the code by hand |
 
 Run them from the repository root. They use Verus release `0.2026.11.22.1ce6a59` TLA+ tools `v1.7.4` (Java required) and Lean `4.37.1`. Download the appropriate Verus archive from [the release](https://github.com/verus-lang/verus/releases/tag/release%2F0.2026.11.22.1ce6a59), install the Rust toolchain requested by Verus, and download `tla2tools.jar` from [the TLA+ release](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4).
 
@@ -122,98 +122,20 @@ The first command should exit successfully. The second should exit nonzero with 
 
 This is bounded model checking, not an unbounded proof or verification of Rust atomics, RPC handling, fencing decisions, restarts, or cross-shard term semantics. The model abstracts the Rust atomic operation rather than verifying its implementation. An operation admitted at an older term can still complete after a newer term is observed. This check does not prove end-to-end fencing or persistence across restarts.
 
-## TLC: per-shard fence terms
-
-```sh
-java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/ShardEpoch.cfg formal/tla/ShardEpoch.tla
-java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/ShardEpoch-Shared.cfg formal/tla/ShardEpoch.tla
-java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/ShardEpoch-Unfenced.cfg formal/tla/ShardEpoch.tla
-java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/ShardEpoch-AnyNode.cfg formal/tla/ShardEpoch.tla
-```
-
-Each shard is its own Raft group, so its terms rise independently and compare only within the shard. The model has several shards whose leaders are elected independently, nodes that reach terms no leader has (a candidate that does not win, such as a partitioned one whose term rises with every election it starts, while the majority elects a leader of a lower term), one ChunkServer that learns terms from heartbeat responses (also old ones, delayed or from a deposed leader), and writes from the current or a deposed leader of any shard. A write is admitted at the fence term, refused below it, and waits above it. `LeaderNotFencedByOtherShard`: a write refused as stale was refused for a newer term its own shard had observed. `LeaderNotFencedByNonLeader`: a write refused as stale is never the current leader's. `NoStaleAdmit`: no write is admitted after a newer term of its own shard was observed.
-
-Only a leader's heartbeat response raises the fence (`Sender = "leader"`): the Master answers a heartbeat with `success` and its term only while it is leader of that term (`MasterState::leader_term`, which the Raft node sets under the state's lock when it becomes leader or steps down); a follower or candidate answers `success = false` and term 0, which the ChunkServer ignores. A deposed leader is still fenced: the new leader's term is higher and the new leader answers heartbeats. Liveness after a leader change rests on the same rule: the new leader's writes wait (`TERM_AHEAD`, retried) until the ChunkServer hears from it.
-
-`ShardEpoch.cfg` (three shards, terms up to 3, one fence per shard as `ShardFences` keeps them, only leaders' responses) passes with 125,600 states. `ShardEpoch-Shared.cfg` keeps one fence for all shards, the code before #226: TLC must report `Invariant LeaderNotFencedByOtherShard is violated` (shard 2 reaches term 2, shard 1's leader at term 1 is refused). `ShardEpoch-Unfenced.cfg` admits every term and must violate `NoStaleAdmit`, so that invariant can fail. `ShardEpoch-AnyNode.cfg` lets every Master's response raise the fence, the code before ESCAPES 48's fix: TLC must report `Invariant LeaderNotFencedByNonLeader is violated` (a leader at term 1, a candidate at term 2 answers a heartbeat, the leader's write is refused). The check script runs all four.
-
-The fence update is atomic here (`Epoch.tla` checks that), and the map from a shard id to its fence, the persistence of each shard's term and the term an outgoing copy carries are outside the model: they rest on `shard_fences.rs` and `chunkserver.rs` and their unit tests.
-
-## TLC: cross-shard rename data preservation
-
-```sh
-java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/Rename.cfg formal/tla/Rename.tla
-```
-
-For one rename, this finite-state model checks `NoDataLoss`: the source or destination metadata remains present. It models the coordinator preparing, the participant preparing and applying the destination create, a successful response that can be lost, retries by recovery, source deletion after a response, abort, and crashes that discard in-flight responses and volatile acknowledgements. It abstracts the two source deletion paths in `rename` and `run_transaction_recovery` and the destination create in `commit_transaction`. Committed Raft state is assumed durable across crashes.
-
-`RenameUnsafe.cfg` deliberately allows deletion before the participant responds; TLC must find a `NoDataLoss` counterexample. The check script runs both configurations. `-deadlock` disables deadlock reporting because aborted transactions are terminal; this check is about safety, not progress.
-
-This is a bounded model, not a proof of the Rust implementation. It assumes one transaction, an initially empty destination, correct Raft and successful destination creation before a successful commit response. It does not model concurrent file operations, conflicting renames, leader changes, garbage collection, all RPC error paths, content equality, or eventual completion. In particular, the implementation's idempotent create may skip an already existing destination; the model does not establish correctness in that case. The scope is metadata preservation, not physical block durability.
-
-**Conformance with the code.** `dfs/metaserver/src/rename_recovery_conformance.rs` runs one cross-shard rename on two Masters, the coordinator (source shard) and the participant (destination shard), driven by `apply_master_command`, with every process of the real code that touches the transaction: the rename handler, the participant's PrepareTransaction, CommitTransaction and AbortTransaction handlers, the coordinator's InquireTransaction, the coordinator's recovery task and the cleanup task on both shards. Each step is one Raft entry or one read of Raft state, in the process's order. The decisions of the handlers and tasks are the production functions in `master.rs` (`existing_prepare_reply`, `commit_check` and `CommitCheck::reply`, `inquiry_status`, `transactions_to_recover`, `TransactionRecord::recovery_commands` and `recovery_refused_commands`, `cleanup_actions` and `TransactionRecord::cleanup_abort_command`, `TransactionRecord::inquiry_commands`); the rename handler's entries and its checks of its record's state, and the order of CommitTransaction's steps, are written in the test the way the handlers do them. Requests and replies can be lost, a caller can see a failure while its request is still being served, and a shard can crash, which stops the processes on it (the rename handler for good; the periodic tasks restart from Raft state) but keeps its Raft state. Timeouts are nondeterministic: the tasks may act on a record at any time. The test explores every reachable state breadth-first and checks `NoDataLoss`, `EndsAtomically` of `RenameDecision.tla`, that a rename that replied success has deleted the source and created the destination, and termination: from every reachable state, steps without faults reach a state where no record is pending or prepared and a committed coordinator record is acknowledged. With `CONFORMANCE_FULL=1` it allows two faults (crashes or failures mid-request) and two UNKNOWN inquiries before the participant presumes abort (the code allows 60; further UNKNOWN answers only raise a counter); `cargo test` allows no such fault and one inquiry. Lost requests and replies are not bounded.
-
-The code has steps the model lacks: the participant aborts (by AbortTransaction, or by its cleanup after an inquiry), the cleanup aborts a pending coordinator record, recovery aborts when the participant refuses its commit, and CommitTransaction is a check followed by two Raft entries rather than one atomic step. Like the model, the code can end with the file at both paths (an abort racing the participant's commit); the test counts these states but does not fail on them. The test explores 9,258 states (381,138 with `CONFORMANCE_FULL=1`).
-
-The test found three bugs, each fixed:
-
-- Data loss: CommitTransaction replied success after its entries even when an AbortTransaction had landed between its check and its apply, so the create was refused while recovery deleted the source. The participant now answers with its record's state after the entries: success only if committed.
-- A rename that replied success left the source in place: the cleanup read the coordinator record pending, the handler prepared it, and the cleanup's abort then landed; the handler went on, the participant created the destination and the handler's delete was refused on the aborted record. UpdateTransactionState now carries `only_from`, and the cleanup's abort applies only if the record is still pending and has applied nothing; the handler fails if its record is not prepared after MarkPrepared or not committed before it replies success. The handler's checks alone keep the test passing; without the guard the late abort leaves the file at both paths, which the test allows.
-- A transaction that never ends: when the participant never prepared (the handler crashed) or presumed abort, recovery retried CommitTransaction forever and the source stayed locked. The participant now reports `refused` when it has no record or aborted it, after a linearizable read, and recovery then aborts the coordinator record, only if it is still prepared and has not deleted the source; the source is kept.
-
-It does not model more than one rename, leader changes other than as crashes, garbage collection of records, same-shard renames or real time, and it is bounded model checking, not a proof of the Rust implementation.
-
-## TLC: concurrent renames and path locks
-
-```sh
-java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/RenameConcurrent.cfg formal/tla/RenameConcurrent.tla
-```
-
-`RenameConcurrent.tla` models two concurrent cross-shard renames of one file, racing with a delete of the source and a create of the destination with other content. It models the path locks of the 2PC: a transaction record is created in Raft log order, and created aborted when its source is missing, its destination exists, or another unfinished (pending or prepared) record holds either path; deletes and creates fail on a locked path, and the participant skips the create when the destination already exists. TLC checks that at most one of the renames and the delete reports success (`AtMostOneWinner`), that the original content survives unless the delete succeeded (`NoDataLoss`), that a successful rename leaves the original content at the destination (`RenameMovesContent`), and that once no rename is in flight the content is not in both places (`NoDuplication`).
-
-`RenameConcurrentUnlocked.cfg` sets `Locked = FALSE`, which models the checks before the locks were added (source present, destination absent). TLC must find an `AtMostOneWinner` counterexample: a rename and a delete of the same file both succeed. This is the bug the linearizability test found.
-
-**Conformance with the code.** `dfs/metaserver/src/rename_conformance.rs` runs the configuration of `RenameConcurrent.cfg` on two Masters, the source shard and the destination shard, driven by `apply_master_command`. Its coordinator steps are the Raft entries the rename handler and the participant's PrepareTransaction and CommitTransaction propose, in their order, with records built by `TransactionRecord::new_rename` and `TransactionRecord::new_participant`. The delete is DeleteFile and the create is CreateFile plus CompleteFile. The test explores all 163 reachable states and checks `AtMostOneWinner`, `NoDataLoss`, `RenameMovesContent` and `NoDuplication` on the real states. When `is_path_locked` never reports a lock (the `Locked = FALSE` variant), it fails: a create of the destination lands between the participant's prepare and its commit, the commit skips the existing destination, and the coordinator deletes the source (`NoDataLoss`). Lost messages, crashes and the recovery task are `Rename.tla`'s, checked by `rename_recovery_conformance.rs`.
-
-Each step is one Raft apply on one shard and is treated as atomic; every message arrives. Crashes, lost replies and recovery are covered by `Rename.tla` and its conformance test, not here. It does not model leader changes, same-shard renames, renames of the destination itself, or more than two renames, and it is bounded model checking, not a proof of the Rust implementation.
-
-`RenameDecision.tla` models one cross-shard rename driven by the rename handler and the recovery task at once (recovery takes a prepared record once it timed out, possibly while the handler still waits for the participant). Each coordinator command is one atomic Raft apply with its guard; an RPC to the participant is atomic and its reply may be lost; either driver may stop at any step. `RenameDecision.cfg` is the code: the coordinator records `CommitDecided` (only from an undecided `Prepared`) before any CommitTransaction is sent, aborts only an undecided record (or a decided one the participant refused), recovery aborts an undecided record and commits a decided one, the source's delete commits the record in the same command, and inquiries answer COMMITTED for a decided record. The participant's cleanup may drop its committed or aborted record at any time (`Collect`; the code does an hour after creating it, without waiting for the coordinator), so a CommitTransaction may find no record; an inquiry about an undecided record first records Aborted at the coordinator (`InquiryAborts`), so a participant aborts only after the coordinator did, and a missing record after the decision can only be a committed one, answered as committed. TLC checks `NoDataLoss` and `EndsAtomically` (a committed record has deleted the source, an aborted one left no destination): 45 distinct states, about a second. `RenameDecision-Collected.cfg` answers an undecided record UNKNOWN and refuses a commit for a missing record, as the code did before: the participant commits, collects its record, and recovery's commit is refused, so the coordinator aborts with the destination created (8 steps). `RenameDecision-Undecided.cfg` is the code before: recovery commits any prepared record, so the handler's abort after a failed prepare lands after recovery committed the participant, and TLC must find the file at both paths (6 steps); the separate delete and Committed commands (Committed landing after a lost delete) violate it too. The participant's CommitTransaction is three steps in the code and atomic here: `rename_recovery_conformance.rs` checks `EndsAtomically` on the code, and found that a participant's presumed abort landed after its create was applied (now the participant aborts only a prepared record whose create was not applied). It also lets the participant collect its ended record at any time; answering a missing record as refused fails `EndsAtomically` there, and answering it as committed without the inquiry's abort fails `NoDataLoss` (the participant presumed abort and collected its record, then the coordinator decided).
-
-`RenameSource.tla` splits what that model does in one step: the handler reads the source, and only then does the record lock it. An overwrite in between must not be lost. TLC checks `LatestKept` (the last version written is at the source or the destination) for one rename and two overwrites in 31 distinct states. `RenameSource-ContentAtRead.cfg` moves the content the handler read, as the former code did, and must violate it: the destination gets the old version and the rename deletes the new one. `dfs/metaserver/src/rename_source_conformance.rs` runs the model's steps on two Masters with `apply_master_command` and must reach the same 31 states. It passes the prepare the metadata of the record, as the handler does. The handlers themselves run in `test_a_rename_keeps_the_last_version_whenever_its_source_is_overwritten` (`master.rs`): two Masters over gRPC, with an overwrite before each Raft entry of the coordinator in turn.
-
-## TLC: block copies, moves and deletions
-
-```sh
-java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/BlockLocations.cfg formal/tla/BlockLocations.tla
-```
-
-`BlockLocations.tla` models one replicated block on three of four ChunkServers. The Master schedules copies (healer, shuffler, balancer; a move replaces its source, a heal replaces a server it considers dead), a ChunkServer reports each copy it made, the Master records the report through Raft and may tell the replaced server to delete its copy. Commands and reports can be lost, the Master may consider any server dead or live, and a move may be scheduled again before the first is recorded. TLC checks `LocationsHeld` (every listed location holds the block, so reads succeed and the healer does not overcount replicas) and `Readable`.
-
-`BlockLocations.cfg` (`Fixed = TRUE`) is the protocol in `dfs/metaserver/src/master.rs` (`schedule_copy`, `take_pending_copy`, `schedule_delete`, `copy_target_blocked`): copy commands carry an id and a report is recorded only if its id is pending, once; a DELETE is sent only if the report replaced a listed copy, and not again while one is unconfirmed; no copy goes to a server with a pending copy or an unconfirmed DELETE of the block. `BlockLocationsUnfixed.cfg` is the former code; TLC must find a `LocationsHeld` counterexample: a block moves from s1 to s4, the Master queues a DELETE on s1, then places a new copy on s1 before the DELETE runs, and the DELETE removes it.
-
-Abstractions: crashes are lost commands and reports; a deletion is confirmed as it runs (a later confirmation only keeps the server excluded longer); the scheduler may pick any source, target and replaced server, which over-approximates the healer's choices. ChunkServers run commands concurrently, while the model runs them in order per server; under the fix a server never has both a DELETE and an incoming copy of the same block outstanding, so the order between them does not arise. Leader changes are not modelled. Pending copies and deletes are a leader's volatile state, so a new leader ignores reports of copies it did not schedule (safe) and does not know about a DELETE an old leader sent. That DELETE carries the old leader's term, and the ChunkServer runs it under a fence lease only if no newer term is known (`delete_block`); a newer leader's copy reaches the server with the newer term, which waits for the lease, so the old DELETE either finishes first or is rejected. This argument is not checked by TLC; a unit test checks the rejection. One block, at most three scheduled copies; bounded model checking, not a proof of the Rust code.
-
-**Conformance with the code.** `dfs/metaserver/src/block_locations_conformance.rs` runs the protocol on the Master's code: `copy_target_blocked` (which targets a scheduler may use), `schedule_copy`, `take_pending_copy`, `apply_master_command` for UpdateBlockLocation, `replica_recorded` (the step of `record_new_replicas` after the Raft commit), `confirm_deletes` and `expire_pending_copies`. The ChunkServers, losses and liveness changes are the model's. The test explores every reachable state breadth-first and checks `LocationsHeld` and `Readable` after every step. `formal/check.sh` runs it with the bound of `BlockLocations.cfg`, three scheduled copies: 343,936 states, about 30 s in a release build. `cargo test` uses two: 17,248 states, about 3 s. Broken variants it catches:
-
-- `copy_target_blocked` ignores unconfirmed DELETEs. With two copies it finds the counterexample of `BlockLocationsUnfixed.cfg`: s1 → s4, then s4 → s1 before s1's DELETE runs.
-- `take_pending_copy` accepts any report. It needs three copies: a 12-step counterexample in which a copy expires, is scheduled again, and its first report is recorded after the block has moved on.
-
-The schedulers (healer, balancer, shuffler, `schedule_move`) each choose sources and targets in their own code. The test assumes they stay within the model's choices: a live listed source, a live unlisted target that `copy_target_blocked` allows, and replacing the source, nothing, or a dead listed server. It does not run them.
-
-## TLC: block copies of a file that moves to another shard
+## TLC: block copies of a file that is renamed
 
 ```sh
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/MovingBlocks.cfg formal/tla/MovingBlocks.tla
 ```
 
-`MovingBlocks.tla` models the copies of one block while its file moves to another shard, by a cross-shard rename or with a split range. The source shard locks the file, hands over its metadata as it was then, and may still get reports of copies it scheduled. The move can be given up while it is locked. TLC checks `Held` (every server that either shard lists, or that the metadata on its way lists, holds the block) for four servers and three copies in 1,176 distinct states. Two variants must violate it:
+`MovingBlocks.tla` models the copies of one block while its file is renamed to a path in another range. The source is locked, the destination takes the file in as the lock has it, and the source is dropped; the destination can also refuse it. The leader of either range has copies made and records them. Copies have names (`CopyNames.tla`), which rests on the versions of the locations being one history: this model shows that they are when the file moves. TLC checks `Held` (every server listed where the file is, or in the lock that hands it over, holds a copy that no DELETE on its way removes) for four servers and three copies in 13,034 distinct states. Two variants must violate it:
 
-- `MovingBlocks-RecordWhileLocked.cfg`: a report is recorded while the file is locked and the replaced copy deleted, as the former code did.
-- `MovingBlocks-DestCopies.cfg`: **a known gap in the code.** The destination shard may place a copy on a server where a DELETE that the source shard sent before the lock has not run yet. The DELETE then removes the new copy. The block audit (`BlockAudit.tla`) finds and replaces it later. When this is fixed, this configuration must pass, and `check.sh` will say so.
+- `MovingBlocks-RecordWhileLocked.cfg`: a copy is recorded at the source while the file is locked, and the one that it replaces is deleted.
+- `MovingBlocks-Unnamed.cfg`: a DELETE removes whatever copy is there, also one that the destination has listed since.
 
-Not modelled: lost commands and reports, dead servers and expiry (`BlockLocations.tla` has them for one shard), several blocks, and leader changes. A new leader starts without the former one's record of unconfirmed DELETEs; the ChunkServer refuses those once it has heard the new term.
+Not modelled: lost commands and reports, commands that are repeated (`CopyNames.tla` has them), dead servers, and several blocks.
 
-**Conformance with the code.** `dfs/metaserver/src/moving_blocks_conformance.rs` runs the model's steps on two Masters, once for a rename and once for a split, and must reach TLC's 1,176 states each time. Without the check for a rename's lock the first fails, without the check for a frozen range the second. The split's transfer is taken when the range freezes.
+**Conformance with the code.** `meta::moving_conformance` runs `Change::Copied` and the steps of `rename.rs` on the metadata of both paths, and must reach the same number of states. It fails if a copy is recorded while the file is locked, or in any version of the locations.
 
 ## TLC: finding and replacing lost copies
 
@@ -221,16 +143,16 @@ Not modelled: lost commands and reports, dead servers and expiry (`BlockLocation
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/BlockAudit.cfg formal/tla/BlockAudit.tla
 ```
 
-`BlockAudit.tla` models one block with three listed copies that can vanish, on four servers or on three. An audit asks listed servers whether they hold the block and has copies the Master believes bad verified; answers can be old when they are recorded. The healer replaces a bad copy on a free server or, if there is none, in place; two copies can be under way, and any can be lost. With at most three lost copies, never the last one, TLC checks `Readable`, `NoDeleteOfListed` and the liveness property `HealsForGood`: in the end every listed server holds the block, three are listed, and it stays so. `BlockAudit.cfg` (four servers) has 32,453 distinct states, `BlockAudit-Three.cfg` 3,755. Each variant must fail:
+`BlockAudit.tla` models one block with three listed copies that can vanish, on four servers or on three. An audit asks listed servers whether they hold the block and has copies the Master believes bad verified; answers can be old when they are recorded. The healer replaces a bad copy on a free server or, if there is none, in place; one copy is under way at a time, and can be lost. A DELETE is only for the copy that has its name. With at most three lost copies, never the last one, TLC checks `Readable`, `NoDeleteOfListed` and the liveness property `HealsForGood`: in the end every listed server holds the block, three are listed, and it stays so. `BlockAudit.cfg` (four servers) has 9,816 distinct states, `BlockAudit-Three.cfg` 2,933. Each variant must fail:
 
 - `BlockAudit-NoAudit.cfg`: nothing asks the servers what they hold, as in the former code. `HealsForGood` fails.
 - `BlockAudit-NoInPlace.cfg`: the healer copies to unlisted servers only, as the former code did. `HealsForGood` fails with three servers.
 - `BlockAudit-NoRecheck.cfg`: a copy once believed bad stays so. An old answer can mark a good copy, and if the others are lost, nothing is left to heal from. `HealsForGood` fails.
-- `BlockAudit-Overlap.cfg`: two copies may be about the same server, one made in place there while the other has it deleted. `NoDeleteOfListed` fails.
+- `BlockAudit-Unnamed.cfg`: a DELETE removes whatever copy is there. `NoDeleteOfListed` fails: a server whose old copy is to be deleted gets a new one first.
 
-The liveness assumes that every step that stays possible is taken in the end, and that a copy which keeps being tried is in the end read from a server that has the block. Not modelled: dead servers (`BlockLocations.tla`), racks, erasure-coded blocks, whose shards are not repaired in place, and a server that keeps losing copies.
+The liveness assumes that every step that stays possible is taken in the end, and that a copy which keeps being tried is in the end read from a server that has the block. Not modelled: dead servers, racks (`RackSpread.tla`, `HealRacks.tla`), erasure-coded blocks, whose shards are not repaired in place, and a server that keeps losing copies.
 
-**Conformance with the code.** `dfs/metaserver/src/block_audit_conformance.rs` runs `audit_copies`, `mark_bad`, `mark_good`, `heal_under_replicated_blocks` and the recording of copies on the Master's code, and must reach TLC's numbers of states for both configurations. From every state it checks that a few rounds of all steps make the block whole. It tries the listed copies in every order, because the healer goes through them in order while the model takes any. `cargo test` allows two lost copies (2,059 and 615 states). The ChunkServer's side has unit tests; `test_scripts/replica_healing_test.sh` empties and corrupts a real server's disk in a cluster of three.
+**Conformance with the code.** `meta::audit_conformance` runs `audit_copies`, `mark_bad`, `mark_good`, `heal_under_replicated_blocks`, `take_pending_copy`, `Change::Copied` and `copied`, and must reach TLC's numbers of states for both configurations. From every state it checks that a few rounds of all steps make the block whole. It tries the listed copies in every order, because the healer goes through them in order while the model takes any. `cargo test` allows two lost copies (688 and 540 states). The ChunkServer's side has unit tests; `test_scripts/replica_healing_test.sh` empties and corrupts a real server's disk in a cluster of three.
 
 ## TLC: copies in different racks
 
@@ -244,33 +166,9 @@ java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1
 - `RackSpread-NoRespread.cfg`: copies that gathered in one rack while the others were down are left there. `StaysApart` fails.
 - `RackSpread-BlindMoves.cfg`: moves ignore racks. `StaysApart` fails.
 
-A copy is one step here; its protocol is in `BlockLocations.tla` and `BlockAudit.tla`. Not modelled: how many copies the healer schedules at a time, free space, and erasure-coded blocks, whose shards the healer still places without looking at racks.
+A copy is one step here; its protocol is in `CopyNames.tla` and `BlockAudit.tla`. Not modelled: how many copies the healer schedules at a time, free space, and erasure-coded blocks (`HealShards.tla`).
 
-**Conformance with the code.** `dfs/metaserver/src/rack_spread_conformance.rs` runs `heal_under_replicated_blocks` and `schedule_move` with every server having the most free space in turn, so that the code makes every choice the model has, and must reach the same 368 states. Its first version found that a dead server counted as a rack of its own, which allowed moves that put two copies in one rack; the model knew the rack and did not show it. A block with a dead holder is now not moved, in both.
-
-## TLC: moving a key range to a new shard
-
-`formal/tla/ShardSplit.tla` models the split protocol: a source shard S moves one key range to a new shard N. S sends N snapshots of the range while it keeps serving it (bulk copy); N records the index of each snapshot it ingests as its base. S then freezes the range (clients get a retryable error), N reports its base, and S sends the changes made after that base, deletions included (catch-up). Once N has caught up after the freeze the Config Server commits N as the owner, or an abort, whichever comes first; S then deletes the range or unfreezes it, and N serves the range once it learns that it owns it. Every step is a Raft commit or a read of committed state, so crashes, lost or repeated messages and an unavailable Config Server appear as interleavings of the steps.
-
-Invariants: at most one shard serves the range (`SingleOwner`); whoever serves it has every acknowledged write and delete (`ServesLatest`); and acknowledged writes survive at the shard that owns or will own the range (`NoLostWrite`). `ShardSplit.cfg` checks the protocol with two keys and three writes (3,109 distinct states, about 2 s). Each `ShardSplit-<mode>.cfg` checks a broken variant that must violate `NoLostWrite`:
-
-- `deleteFirst`: the code before the redesign, which deleted the range at S before copying it;
-- `noFreeze`: the catch-up runs while S still serves the range;
-- `noTombstones`: the catch-up sends changed keys that exist, but not deletions;
-- `lastSentBase`: the catch-up starts at the last snapshot S sent, which N may not have ingested.
-
-The Masters run the protocol without the bulk copy: S freezes the range and sends all of it as the catch-up from base 0, since N starts empty. Those are the behaviours of the model in which `BulkCopy` never happens, so the checks cover them. The model covers one range and one split at a time; concurrent splits, merges, the client retry and the Raft logs themselves are outside it.
-
-**Conformance with the code.** `dfs/metaserver/src/split_conformance.rs` runs the protocol on the code. Its source Master, standby target and Config Server are states driven by `apply_master_command` and `apply_config_command`, the functions their Raft state machines apply committed entries with. The driver's steps are the functions of `split_driver.rs`: `transfer_chunks`, `ingest_command`, `decided` and `incoming_decided`. The test explores every reachable state breadth-first, as TLC does: two keys, three client writes or deletes sent to either shard at any time, at most two transfers, and lost chunks. After every step it checks `SingleOwner`, `ServesLatest` and `NoLostWrite` on the real states. It reaches 2,914 states in about 9 s (debug build), and it asserts that commits, aborts, lost chunks and a serving target all occur.
-
-Broken variants and whether the test catches them:
-
-- caught (`NoLostWrite`): a frozen range is still served (`noFreeze`);
-- caught (`ServesLatest`): the source drops the range on an abort too, like `deleteFirst`;
-- not caught: the target keeps what an earlier transfer sent (`noTombstones`). Without a bulk copy the source's range cannot change between two transfers, so this cannot lose data in the code as it is;
-- not caught: `incoming_decided` ignores whether the range is complete. `accept` also refuses an incomplete range, so the guard is redundant.
-
-The test models the driver's rule that it asks for the commit only after a transfer has been delivered completely; `drive_outgoing` is asynchronous and calls other servers, so the test does not run it. Not covered: staged writes moving in a split, transfers of more than one chunk, Raft itself and client routing.
+**Conformance with the code.** `meta::spread_conformance` runs `heal_under_replicated_blocks`, `schedule_move` and `Change::Copied` with every server having the most free space in turn, and the locations in every order, so that the code makes every choice the model has, and must reach the same 368 states. Its first version found that a dead server counted as a rack of its own, which allowed moves that put two copies in one rack; the model knew the rack and did not show it. A block with a dead holder is now not moved, in both.
 
 ## TLC: object PUT
 
@@ -282,16 +180,16 @@ Invariants: readers see the data and the metadata of the same version (`Consiste
 - `ObjectPut-checkAtStage.cfg` (`PreconditionsHold`): the precondition is checked when the writer starts, not when it commits;
 - `ObjectPut-noRecord.cfg` (`RetriesSucceed`): a retry succeeds only if its version is still current, as the code did before it recorded recent commits. Another writer's commit in between made the retry report a failure although the first attempt had succeeded.
 
-The commit is `MasterState::install` in `dfs/metaserver/src/master.rs`: `publish_write` (PUT and CopyObject) and `compose_write` (CompleteMultipartUpload) both reach it. A compose commits a version made of several sealed staged writes; in the model it is one commit like any other.
+The commit is `publish` in `dfs/metaserver/src/meta.rs`: `Op::Complete` (PUT and CopyObject) and `Op::Compose` (CompleteMultipartUpload) both reach it. A compose commits a version made of several sealed staged writes; in the model it is one commit like any other.
 
-**Conformance with the code.** `dfs/metaserver/src/object_put_conformance.rs` runs the model against the code. For the configuration of `ObjectPut.cfg` (two writers, one delete), it enumerates every interleaving of the model's actions. Each interleaving goes through `apply_master_command`, the function a Master runs for every committed Raft entry: Stage is CreateFile plus AllocateBlock, Commit is CompleteFile, Delete is DeleteFile, and Retry applies the same CompleteFile again. After every step the test checks the four invariants on the resulting `MasterState`; a retry must report success and change neither the object nor the staged writes. It covers 1,098 behaviours, and it asserts that overwrites, refused creates, refused commits and retries after another writer's commit all occur, so it cannot pass vacuously. Two broken variants of `install` make it fail with a counterexample: one ignores the precondition (`PreconditionsHold`), the other removes the current version before checking it (`NoSpuriousAbsence`). Answering a retry from the current version only, as the code did before, fails `RetriesSucceed`.
+**Conformance with the code.** `meta::put_conformance` runs the model against the code. For the configuration of `ObjectPut.cfg` (two writers, one delete), it enumerates every interleaving of the model's actions, and evaluates each one as the leader of the path's range does: Stage is Create and Allocate, Commit is Complete, Delete is Delete. A Retry sends the same request again, and then another one for the same write, as S3 allows. After every step the test checks the four invariants on the stored state; a retry must report success and change neither the object nor the staged writes. It asserts that overwrites, refused creates, refused commits and retries after another writer's commit all occur, so it cannot pass vacuously. It fails if `publish` ignores the precondition (`PreconditionsHold`), or if publications are not recorded (`RetriesSucceed`).
 
 Where the code and the model differ:
 
-- CreateFile also checks the precondition, to fail early. The model has no such step. The early check only ends writes, and the commit checks again.
+- Create also checks the precondition, to fail early. The model has no such step. The early check only ends writes, and the commit checks again.
 - `If-Match` compares ETags, and an S3 ETag is the content's MD5, so two versions with the same content are indistinguishable. The model's match compares versions; the conformance test runs it both as `etag_match`, giving each write its own ETag, and as `generation_match` (GCS `ifGenerationMatch`, the gateway's `x-goog-if-generation-match`), which compares versions as the model does. Amazon S3 has the ETag limit.
 
-Not modelled: block allocation and replication, compose, multiple keys, path locks, staged writes moving in a split, and leader changes. A shard remembers its last `RECENT_COMMITS` (65,536) published writes in its Raft state, so a retry, on any leader, is answered from that record; a retry that arrives after that many later commits reports a failure.
+Not modelled: block allocation and replication, compose, multiple keys, locks, and leader changes. How long an answer is kept is in `RequestRecord.tla`.
 
 ## TLC: what a write records of its copies
 
@@ -299,14 +197,14 @@ Not modelled: block allocation and replication, compose, multiple keys, path loc
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/BlockWrite.cfg formal/tla/BlockWrite.tla
 ```
 
-`BlockWrite.tla` models one replicated block written to three servers. Each server stores and acknowledges its copy, stores it but the acknowledgement is lost, or does not store it and is skipped. The Master publishes the write with the acknowledged servers as its locations, or refuses it with fewer than two. TLC checks `LocationsHeld` (every listed server holds the block, which `BlockLocations.tla` assumes of its initial state) and `Durable` (a published block has two copies) in 67 distinct states. Each variant must fail:
+`BlockWrite.tla` models one replicated block written to three servers. Each server stores and acknowledges its copy, stores it but the acknowledgement is lost, or does not store it and is skipped. The Master publishes the write with the acknowledged servers as its locations, or refuses it with fewer than two. TLC checks `LocationsHeld` (every listed server holds the block, which `CopyNames.tla` assumes of its initial state) and `Durable` (a published block has two copies) in 67 distinct states. Each variant must fail:
 
 - `BlockWrite-RecordAllocated.cfg`: the Master lists every server the block was allocated to, as the former code did. `LocationsHeld` fails.
 - `BlockWrite-OneCopy.cfg`: one acknowledged copy is enough. `Durable` fails.
 
 Not modelled: racks, losing a copy after it was acknowledged, the healer, and removing the copies whose acknowledgement was lost.
 
-**Conformance with the code.** `dfs/metaserver/src/block_write_conformance.rs` completes each outcome of the pipeline with the Master's code: the CompleteFile handler's `check_min_replicas`, then `apply_master_command` for AllocateBlock and CompleteFile. It must reach TLC's 67 states. The pipeline there is the model's. The ChunkServers' pipeline runs in `a_write_names_only_servers_that_hold_the_block` (`chunkserver.rs`), with all 27 combinations of the model's three outcomes for the three servers after the first. A lost acknowledgement can hide the ones behind it, which the model allows: they then count as lost too.
+**Conformance with the code.** `meta::write_conformance` completes each outcome of the pipeline with the Master's code: the CompleteFile handler's `check_min_replicas`, then `Op::Complete`. It must reach TLC's 67 states. The pipeline there is the model's. The ChunkServers' pipeline runs in `a_write_names_only_servers_that_hold_the_block` (`chunkserver.rs`), with all 27 combinations of the model's three outcomes for the three servers after the first. A lost acknowledgement can hide the ones behind it, which the model allows: they then count as lost too.
 
 ## TLC: evaluating a request before proposing it
 
@@ -321,7 +219,7 @@ In the design of `docs/multi_raft.md` the leader of a range evaluates a request 
 - `KvPropose-NoWait.cfg`: a new leader evaluates before it has applied the first entry of its own term.
 - `KvPropose-StaleTerm.cfg`: a request evaluated in one term is proposed in a later one, by a node that lost its leadership and won it again. The first version of the model dropped such requests without saying that the code must.
 
-Not modelled: range epochs, requests on several keys, and exactly-once execution of retried requests (`ClientDedup.tla`).
+Not modelled: range epochs, requests on several keys, and exactly-once execution of retried requests (`RequestRecord.tla`).
 
 **Conformance with the code.** `dfs/raftstore/src/raft_kv/conformance.rs` explores every state of three `RaftCore`s with two requests and, in `formal/check.sh`, three terms (3,071,677 states; `cargo test` has two terms): elections, single AppendEntries exchanges, applying, evaluating after a confirmed ReadIndex, and proposing in the evaluated term, in any order, with deposed leaders that go on. It checks `NoLostUpdate` on what each node has committed. It fails if a request may be proposed in another term, if a read's index can be below the leader's NoOp, if the read does not wait for it, or if the latch is released at the proposal. The latches of `update` itself, `RaftNode`'s event loop and compaction are not in it; unit tests in `kv.rs` and `raft_kv.rs` run them.
 
@@ -379,7 +277,7 @@ Not modelled: merges, membership changes, and ChunkServers, whose fence of the n
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/RequestRecord.cfg formal/tla/RequestRecord.tla
 ```
 
-In the design of `docs/multi_raft.md` the answer to a request is kept beside the path it is about, instead of in a table of clients per shard (`ClientDedup.tla`). It goes once the floor of the range, a replicated number that only rises, has reached the stamp of the request; an attempt that is not above the floor and has no answer is refused. The generation of a deleted file goes in the same way, and a new generation is above the floor. `RequestRecord.tla` models two puts and a delete of one path whose attempts arrive however late and repeatedly, while the floor rises, also between an evaluation and its entry, and the path moves to another range. Stamps, clocks and floors are arbitrary, so no clock is trusted. TLC checks `AppliedOnce` and `OwnGeneration` (no two versions have the same generation) in 63,412 distinct states. Each variant must fail:
+The answer to a request is kept beside the path it is about. It goes once the floor of the range, a replicated number that only rises, has reached the stamp of the request; an attempt that is not above the floor and has no answer is refused. The generation of a deleted file goes in the same way, and a new generation is above the floor. `RequestRecord.tla` models two puts and a delete of one path whose attempts arrive however late and repeatedly, while the floor rises, also between an evaluation and its entry, and the path moves to another range. Stamps, clocks and floors are arbitrary, so no clock is trusted. TLC checks `AppliedOnce` and `OwnGeneration` (no two versions have the same generation) in 63,412 distinct states. Each variant must fail:
 
 - `RequestRecord-NoRecord.cfg`: attempts are executed as they come. `AppliedOnce` fails.
 - `RequestRecord-LeftBehind.cfg`: the records do not move with the path. `AppliedOnce` fails.
@@ -389,9 +287,7 @@ In the design of `docs/multi_raft.md` the answer to a request is kept beside the
 - `RequestRecord-NoTombstone.cfg`: nothing is kept of a deleted file. `OwnGeneration` fails.
 - `RequestRecord-BelowFloor.cfg`: a new generation may be below the floor. `OwnGeneration` fails.
 
-Not modelled: that a refused client learns the floor and goes on above it, and merging ranges, where the higher floor must win. The code is `dfs/metaserver/src/meta.rs`, which the Master does not use yet. `meta::conformance` runs it on an in-memory store through every reachable state and must reach the same number. That replicas agree on the floor and both ranges of a split have it is checked by the simulation of `MultiRaft`.
-
-The steps of a write (`ObjectPut.tla`) and the garbage it leaves (`BlockGc.tla`) are not modelled again for the key-value store. `meta::against_master` runs random requests through `meta.rs` and through the `MasterCommand`s, which conform to those models, and compares each answer and the state after it. It does the same with the changes that a leader makes by itself (`change.rs`). It is not exhaustive: 300 seeds with 150 requests each.
+Not modelled: that a refused client learns the floor and goes on above it, and merging ranges, where the higher floor must win. The code is `dfs/metaserver/src/meta.rs`. `meta::conformance` runs it on an in-memory store through every reachable state and must reach the same number. That replicas agree on the floor and both ranges of a split have it is checked by the simulation of `MultiRaft`.
 
 ## TLC: renaming between two ranges
 
@@ -399,14 +295,14 @@ The steps of a write (`ObjectPut.tla`) and the garbage it leaves (`BlockGc.tla`)
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/RenameLock.cfg formal/tla/RenameLock.tla
 ```
 
-In the design of `docs/multi_raft.md` a rename locks its source, is decided by one write at the destination, and then ends at the source. This replaces the two-phase commit of `Rename.tla`, `RenameConcurrent.tla` and `RenameDecision.tla` once the Master uses the key-value store. `RenameLock.tla` models two renames, of one source or (`-Opposite`) in opposite directions, with a put and a delete of their paths. Every step can come again and late, and records go by the floors of `RequestRecord.tla`. TLC checks that no file is lost (`NothingLost`), comes back (`NothingBack`) or shows at both paths (`OnePlace`), that it is placed once, that the client has one answer and it is true, that a rename is refused only if there was a file at its destination (`Refusals`), and that a lock does not stay (`Unlocks`, with fairness of the last two steps), in 11,252 and 31,125 distinct states. `RenameLock-Refuses.cfg`, in which a file that another rename holds counts without asking whether that one is decided, must fail with `Refusals`. Each variant must fail:
+A rename locks its source, is decided by one write at the destination, and then ends at the source. `RenameLock.tla` models two renames, of one source or (`-Opposite`) in opposite directions, with a put and a delete of their paths. Every step can come again and late, and records go by the floors of `RequestRecord.tla`. TLC checks that no file is lost (`NothingLost`), comes back (`NothingBack`) or shows at both paths (`OnePlace`), that it is placed once, that the client has one answer and it is true, that a rename is refused only if there was a file at its destination (`Refusals`), and that a lock does not stay (`Unlocks`, with fairness of the last two steps), in 11,252 and 31,125 distinct states. `RenameLock-Refuses.cfg`, in which a file that another rename holds counts without asking whether that one is decided, must fail with `Refusals`. Each variant must fail:
 
 - `RenameLock-NoLock.cfg`: other changes ignore the lock. `NothingBack` fails.
 - `RenameLock-DropDecision.cfg`: a decision goes although the source is locked. `OnePlace` fails.
 - `RenameLock-NoFloor.cfg`: a late step at the destination is executed although its record is gone. `NothingBack` fails.
 - `RenameLock-DeleteFirst.cfg`: the source is deleted before the decision. `NothingLost` fails.
 
-Not modelled: generations, moves of the paths between ranges, the locations of the blocks, and a listing, which can show a file at both paths while the source is locked. `meta::rename::conformance` runs the steps of `dfs/metaserver/src/meta/rename.rs`, which the Master does not use yet, and must reach the same numbers of states. It checks the invariants, and that the two steps end a lock found in any state, in place of the liveness property.
+Not modelled: generations, moves of the paths between ranges, the locations of the blocks (`MovingBlocks.tla`), and a listing, which can show a file at both paths while the source is locked. `meta::rename::conformance` runs the steps of `dfs/metaserver/src/meta/rename.rs` and must reach the same numbers of states. It checks the invariants, and that the two steps end a lock found in any state, in place of the liveness property.
 
 ## TLC: deleting a bucket over many ranges
 
@@ -414,13 +310,13 @@ Not modelled: generations, moves of the paths between ranges, the locations of t
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/BucketClose.cfg formal/tla/BucketClose.tla
 ```
 
-`BucketDelete.tla` checks that a bucket is empty and deletes it in one step, so all of it must be in one shard. In the design of `docs/multi_raft.md` every step is about one path: a deletion marks the bucket as closing, visits each path, and ends; a writer asks whether the bucket is open after it has staged its write. `BucketClose.tla` models two writers and two deleters, which join each other's deletions, act late on what they found, and start again. TLC checks that a deleted bucket has no objects (`NoOrphans`) and that a deletion ends (`Ends`) in 21,499 distinct states. Each variant must fail with `NoOrphans`:
+Every step is about one path, so nothing sees a whole bucket at once: a deletion marks the bucket as closing, visits each path, and ends; a writer asks whether the bucket is open after it has staged its write. `BucketClose.tla` models two writers and two deleters, which join each other's deletions, act late on what they found, and start again. TLC checks that a deleted bucket has no objects (`NoOrphans`) and that a deletion ends (`Ends`) in 21,499 distinct states. Each variant must fail with `NoOrphans`:
 
 - `BucketClose-CheckFirst.cfg`: a writer asks before it stages its write.
 - `BucketClose-KeepStaged.cfg`: a visit does not abort staged writes.
 - `BucketClose-NoIds.cfg`: a deletion ends another one.
 
-Not modelled: a listing that goes from range to range while they split (a test on real ranges covers one split), and a rename to a path of the bucket, which asks nothing. `meta::bucket::conformance` runs the steps of `dfs/metaserver/src/meta/bucket.rs`, which the Master does not use yet, and must reach the same number of states. It checks that a new deletion can end the one that it finds in any state, in place of the liveness property.
+Not modelled: a listing that goes from range to range while they split (a test on real ranges covers one split), and a rename to a path of the bucket, which asks nothing. `meta::bucket::conformance` runs the steps of `dfs/metaserver/src/meta/bucket.rs` and must reach the same number of states. It checks that a new deletion can end the one that it finds in any state, in place of the liveness property.
 
 ## TLC: copies with names
 
@@ -428,13 +324,13 @@ Not modelled: a listing that goes from range to range while they split (a test o
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/CopyNames.cfg formal/tla/CopyNames.tla
 ```
 
-`BlockLocations.tla` is safe because one leader remembers the copies and DELETEs that it has sent. With many ranges a block changes its leader when its range is split or its file renamed, and a DELETE of the former one can come late (`MovingBlocks-DestCopies.cfg`). In the design of `docs/multi_raft.md` the locations of a block have a version, a copy has the version it was made for as its name, and a DELETE is for a name. `CopyNames.tla` lets every command that could ever have been sent arrive at any time, and again. TLC checks that every listed server holds a copy that no DELETE is for (`Held`), for three servers and three changes, in 11,128 distinct states. Each variant must fail:
+A block changes its leader when a Master is lost, its range is split or its file renamed, and a command of the former one can come late. So the locations of a block have a version, a copy has the version it was made for as its name, and a DELETE is for a name. `CopyNames.tla` lets every command that could ever have been sent arrive at any time, and again. TLC checks that every listed server holds a copy that no DELETE is for (`Held`), for three servers and three changes, in 11,128 distinct states. Each variant must fail:
 
 - `CopyNames-AnyCopy.cfg`: a DELETE removes whatever copy is there.
 - `CopyNames-LastName.cfg`: a late command gives a copy a lower name.
 - `CopyNames-AnyVersion.cfg`: a report is recorded in any version.
 
-Not modelled: copies that vanish or go bad, and EC shards. `meta::change::conformance` runs `Change::Copied` (`dfs/metaserver/src/meta/change.rs`), which records copies and says which one to delete, through every reachable state and must reach the same number. The rules of the ChunkServer (never a lower name, delete only by name) are written in that test; the ChunkServer's own (`copy_name.rs`) are tested for every name by `a_copy_keeps_the_highest_name_and_is_deleted_by_it`. **The Master does not use names yet**: its commands have none, so every copy has the name 0 and a DELETE is for any copy, as before.
+Not modelled: copies that vanish or go bad, and EC shards. `meta::change::conformance` runs `Change::Copied` (`dfs/metaserver/src/meta/change.rs`), which records copies and says which one to delete, through every reachable state and must reach the same number. The rules of the ChunkServer (never a lower name, delete only by name) are written in that test; the ChunkServer's own (`copy_name.rs`) are tested for every name by `a_copy_keeps_the_highest_name_and_is_deleted_by_it`.
 
 ## TLC: deleting a replica, and an empty disk
 
@@ -467,7 +363,9 @@ The code (`is_removed`, `open` and `meet_unknown` in `multi.rs`) is tested by th
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/MasterList.cfg formal/tla/MasterList.tla
 ```
 
-`MasterList.tla` and `formal/lean/MasterList.lean` are the specification of a change that is **not implemented yet**: ChunkServers and clients find the Masters without a Config Server (`docs/finding_masters.md`). No code is checked against them. The implementation has to add that: a comparison of its functions with those of `MasterList.lean`, as for `Auth.lean`, and a test of the steps of the model.
+`MasterList.tla` and `formal/lean/MasterList.lean` say how ChunkServers and clients find the Masters (`docs/finding_masters.md`).
+
+**Conformance with the code.** The reader's rules (which list it keeps, and whom it asks) are in `dfs/common/src/masters.rs`. A test compares them with the functions of `MasterList.lean` for every input of a table, as for `Auth.lean`. `meta::placement::list_conformance` runs the model's steps on these and on the code of the Masters (`placement.rs`), and must reach as many states as TLC. Not covered: the connections themselves, and how often a reader asks.
 
 The Masters keep a list of themselves in the metadata, with a number that rises with every change. Each writes itself in and keeps a copy; ChunkServers and clients (readers) take a copy with a higher number from any answer, and ask all Masters of their list and all their seeds, the addresses they were started with. In the model Masters are cut off from the others but still answer, stop, come back at another address, lose their disk, come later, and are forgotten by an operator. TLC checks, for three Masters, one reader and two faults, in 54,239 distinct states:
 
@@ -488,7 +386,20 @@ What the variants show:
 - `MasterList-DropRecord.cfg`: to forget a Master deletes its record. `Remembers` fails: it comes back under its id with an empty disk.
 - `MasterList-Lost.cfg`: not a broken variant, but what the design needs. A reader loses the cluster (`NeverLost` fails) if all Masters of its list and all its seeds are replaced while it hears nothing.
 
-Not modelled: time, so neither how long a reader is behind nor when a Master counts as silent; the Raft group that has the list, which is one copy here (`Raft.tla`), and that a Master that is up reaches it, which is assumed. `Learns` is only about runs in which operators stop forgetting and Masters stop coming back at some time; faults are limited in number.
+Not modelled: time, so neither how long a reader is behind nor when a Master counts as silent; the Raft group that has the list, which is one copy here (`Raft.tla`), and how a Master that is up reaches it (`Contacts.tla`). `Learns` is only about runs in which operators stop forgetting and Masters stop coming back at some time; faults are limited in number.
+
+`Contacts.tla` is how the Masters find each other, which has to work before any of them can read the list. A Master is started with the URLs of some others. In the model two Masters begin the cluster, and two come later that know only the first one; they become members of the range that has the list, take the places of the others, are elected, and stop and start up to three times. TLC checks, in 34,851 distinct states:
+
+- `OneKnows`: of two Masters that take part, at least one knows the URL of the other;
+- `Meets`: if a majority of the members runs, one of them in the end leads and serves the list;
+- `TakesPart`: a Master that runs, and knows a member that the leader hears, in the end reaches the leader.
+
+`meta::contacts::conformance` explores the same states with the code, and checks the same. Not covered: how often nodes send, and URLs that change, which `--peers` has to give.
+
+- `Contacts-Alone.cfg`: a new Master takes part without having read the list. `OneKnows` fails.
+- `Contacts-Forgets.cfg`: what a Master learnt is lost when it stops. `OneKnows` fails.
+- `Contacts-Silent.cfg`: messages do not say where their sender is, so nobody can answer a newer node. A liveness property fails.
+- `Contacts-Unnamed.cfg`: a member that does not lead does not say where the leader is. A liveness property fails.
 
 `HealRacks.tla` is the rule of the same document for a Master that does not hear all ChunkServers: a new copy takes the place of one that is not heard of only if the copies that are, with the new one, are in two racks. TLC checks for five servers in two racks, any set of them heard, and one server lost, in 4,032 distinct states, that no step of the healer brings copies from two racks into one (`StaysInTwo`), that every block still gets enough copies (`Heals`), and that they get into two racks again if the silent server never returns (`Spreads`). `HealRacks-Replaces.cfg` is without the rule, and fails in one step. `HealRacks-Gathered.cfg` leaves a block alone that has three copies in one rack: `Spreads` fails. `HealRacks-Unnoticed.cfg` shows the limit: the leader counts on a server that was lost and that it has not missed yet. Not modelled: moves for balance, which only happen while all servers of the block are heard.
 
@@ -502,7 +413,7 @@ Not modelled: time, so neither how long a reader is behind nor when a Master cou
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/EcConvert.cfg formal/tla/EcConvert.tla
 ```
 
-`EcConvert.tla` models converting the replicated block of a cold object into an EC block while the object is overwritten. The leader schedules an `ENCODE_EC`: a server holding the block, which may be faulty (its shards do not decode to the block), encodes it and writes one shard to each server under a new block id, then reports. If the leader still tracks the encode, it sends a `VERIFY_EC` to another server, which reads the shards and reports whether they decode to the block. The leader takes a passing verdict if it still tracks the encode, reads where the old block is, and proposes `ConvertBlockToEc`; a failing one deletes the shards. The commit replaces the block only if the version and the block are still current; then the old replicas are deleted, or the shards if nothing was replaced. Encodes not verified in time expire and their shards are deleted. Commands and reports can be lost. With three servers, EC(2,1), two encodes and two versions, TLC checks `Current` (the object reads as its current version), `Readable` (a replica, or K shards, of its block exist) and `Intact` (an EC block is not a faulty encoder's: with `Readable`, the last copy of the data is never deleted) in 796,779 distinct states (about a minute). An encode that reported before writing every shard would fail the verification, which needs all shards, so the former `EcConvert-EarlyReport.cfg` variant no longer fails and was removed. Each variant must fail:
+`EcConvert.tla` models converting the replicated block of a cold object into an EC block while the object is overwritten. The leader schedules an `ENCODE_EC`: a server holding the block, which may be faulty (its shards do not decode to the block), encodes it and writes one shard to each server under a new block id, then reports. If the leader still tracks the encode, it sends a `VERIFY_EC` to another server, which reads the shards and reports whether they decode to the block. The leader takes a passing verdict if it still tracks the encode, and proposes the change; a failing one deletes the shards. The commit replaces the block only if the version and the block are still current, and records the old one as garbage; if nothing was replaced, the shards are deleted. Encodes not verified in time expire and their shards are deleted. Commands and reports can be lost. With three servers, EC(2,1), two encodes and two versions, TLC checks `Current` (the object reads as its current version), `Readable` (a replica, or K shards, of its block exist) and `Intact` (an EC block is not a faulty encoder's: with `Readable`, the last copy of the data is never deleted) in 783,009 distinct states. An encode that reported before writing every shard would fail the verification, which needs all shards, so the former `EcConvert-EarlyReport.cfg` variant no longer fails and was removed. Each variant must fail:
 
 - `EcConvert-Unguarded.cfg`: the commit replaces the block of whatever version is current, as the former `ConvertToEc` did. `Current` fails: an overwrite between the scan and the commit is replaced by the old version.
 - `EcConvert-KeepTracked.cfg`: an accepted encode stays tracked, so it can still expire and delete the shards after the commit. `Readable` fails.
@@ -510,12 +421,11 @@ java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1
 
 The former code changed the metadata to EC shards that nothing had written; the model has no step that does that.
 
-**Conformance with the code.** `dfs/metaserver/src/ec_convert_conformance.rs` runs the model's actions on the Master's code: `schedule_ec_encode`, `encode_reported`, `take_verified_encode`, `block_locations`, `apply_master_command` for ConvertBlockToEc, `ec_converted`, `expire_pending_encodes` and `confirm_deletes`, with versions published by CreateFile, AllocateBlock and CompleteFile. The ChunkServers are the model's, a faulty encoder and the verifier included. With the model's bounds it explores 7.1 million states in about 36 minutes and 15 GB (release build); `cargo test` allows one encode (3,588 states). It asserts that conversions, refused conversions, rejected encodes, expiries and overwrites during an encode all occur, and that the Master never sends the VERIFY_EC to the encoder. Broken variants of the code it catches, each with one encode:
+**Conformance with the code.** `meta::encode_conformance` runs the model's actions on the Master's code: `schedule_ec_encode`, `encode_reported`, `take_verified_encode`, `Change::Encoded`, `discard_shards` and `expire_pending_encodes`, with versions published by Create, Allocate and Complete. The ChunkServers are the model's, a faulty encoder and the verifier included. `check.sh` runs it with the model's bounds, which takes long (millions of states); `cargo test` allows one encode. It asserts that conversions, refused conversions, rejected encodes, expiries and overwrites during an encode all occur, and that the Master never sends the VERIFY_EC to the encoder. Broken variants of the code it catches, each with one encode:
 
-- the apply without the version and block check (the former `ConvertToEc`): `Current`, after Schedule, Overwrite, three shard writes, Report, Assign, Check, Accept, Commit;
-- `take_verified_encode` keeps the encode tracked: `Readable`, when it expires between Accept and Commit;
-- `ec_converted` deletes the shards after a successful conversion: `Readable`;
-- `take_verified_encode` ignores the verdict, as when the encoder's own report sufficed: `Intact`, after ScheduleFaulty, three shard writes, Report, Assign, Check, Accept, Commit.
+- the change without the check of the version and of the block: `Current`;
+- an expired encode stays tracked, and its late report counts: `Readable`;
+- `take_verified_encode` ignores the verdict, as when the encoder's own report sufficed: `Intact`.
 
 The ChunkServer's `encode_to_ec` (report only when every shard is written) is the model's `Report`, and its `verify_ec_encode` the model's `Check`; the test does not run them (unit tests in `chunkserver.rs` do). `test_scripts/ec_conversion_test.sh` runs the whole conversion in the Docker cluster.
 
@@ -525,7 +435,7 @@ The ChunkServer's `encode_to_ec` (report only when every shard is written) is th
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/BlockGc.cfg formal/tla/BlockGc.tla
 ```
 
-`BlockGc.tla` models the garbage collector. Two shards hold one path each. A write stages a new block; publishing a write, composing two (a multipart completion), aborting a write and deleting the file each record as garbage the blocks they drop and the new version does not list. A cross-shard rename installs the source's version on the other shard, then drops the source without recording garbage, because the blocks moved; while it runs the source can be neither read nor changed. Readers fetch a version's blocks and read them within G ticks. A shard's leader notes when it first sees a garbage block and deletes it once more than G ticks have passed; a new leader starts over. With three blocks, G = 2 and 4 ticks, TLC checks `Listed` (every block a version or staged write lists is stored) and `ReadsComplete` (every block being read is stored) in 2,115,966 distinct states. Each variant must fail:
+`BlockGc.tla` models the garbage collector, with two paths that may be in different ranges. A write stages a new block. Publishing a write, or composing two (a multipart completion), replaces the version of the path, and deleting drops it; that version is kept for a while as an old one, and can be restored. Once it is forgotten, its blocks are garbage since it was replaced, because nobody can have fetched it later. The blocks of an aborted write are garbage at once. A rename locks the source, places its version at the destination, and drops it at the source without garbage, because the blocks moved; the source can be neither read nor changed in between. Readers fetch a version's blocks and read them within G ticks, and garbage is deleted when it is older than that. With three blocks, G = 2 and 4 ticks, TLC checks `Listed` (every block that a version, also an old one, or a staged write lists is stored) and `ReadsComplete` (every block being read is stored) in 4,799,536 distinct states. Each variant must fail:
 
 - `BlockGc-NoGrace.cfg`: garbage is deleted at once. `ReadsComplete` fails.
 - `BlockGc-GcRenameSource.cfg`: the rename's source is recorded as garbage. `Listed` fails at the destination.
@@ -534,58 +444,11 @@ java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1
 
 A first version of the model deleted garbage after exactly G ticks; TLC found a read of G ticks that lost its block, and the code now waits for more than the grace period.
 
-**Conformance with the code.** `dfs/metaserver/src/block_gc_conformance.rs` runs the model's actions on two real Master states with `apply_master_command` (CreateFile, AllocateBlock, CompleteFile, ComposeFile, AbortWrite, DeleteFile, the 2PC's transaction entries, ForgetGarbage), `is_moving_away` (as GetFileInfo uses it) and `collect_garbage`, and checks both invariants. With the model's bounds it explores 1.9 million states in about 10 minutes (release build); `cargo test` uses two blocks and 3 ticks (21,971 states). It asserts that deletions, renames, compositions and reads that outlive a discard all occur. Broken variants of the code it catches:
+**Conformance with the code.** `meta::garbage_conformance` runs the model's actions on the metadata: Create and Allocate, Complete, Seal and Compose, Abort, Delete, Restore, `Step::Forget`, `Step::Get`, the steps of a rename, what `sweep::look` says may be collected, and `Change::Collected`. It must reach as many states as TLC, with a grace period of 1 tick and 2 ticks of time: 336,182 in `check.sh`, and 7,753 with two blocks in `cargo test`. Broken variants of the code it catches: no grace period, a rename that records its source as garbage, a composed version whose own blocks are garbage, and a read of a locked source.
 
-- no grace period: `ReadsComplete`, after Stage, Publish, ReadStart, Delete, Collect;
-- the rename's Delete operation records the source as garbage: `Listed` at the destination;
-- `install` records the new version's own blocks: `Listed`;
-- `is_moving_away` always false: `Listed`, when the destination is deleted and collected while the source still lists the block.
-
-`test_scripts/block_gc_test.sh` checks in the Docker cluster, through the S3 gateway, that the blocks of an overwritten object, a deleted object and an aborted multipart upload are deleted, that those of a file renamed across shards are kept, and that a write whose client was killed is aborted after `STAGED_WRITE_TTL_SECS` and its blocks deleted (an aborted write is the model's `Abort`); a build that records the rename's source as garbage fails it.
+`test_scripts/block_gc_test.sh` checks in the Docker cluster, through the S3 gateway, that the blocks of an overwritten object, a deleted object and an aborted multipart upload are deleted, that those of a renamed file are kept, and that a write whose client was killed is aborted after `STAGED_WRITE_TTL_SECS` and its blocks deleted (an aborted write is the model's `Abort`); a build that records the rename's source as garbage fails it.
 
 Not modelled: a copy the healer or balancer makes after a block became garbage is not recorded and stays on its server; ChunkServers do not report blocks the Master does not know.
-
-## TLC: deleting a bucket while it is written
-
-```sh
-java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/BucketDelete.cfg formal/tla/BucketDelete.tla
-```
-
-`BucketDelete.tla` models S3 DeleteBucket against concurrent PUTs. A bucket exists while its marker does. A writer checks that the bucket exists (the gateway's lookup), stages its write, then commits; these are three steps, so the bucket can be deleted between them. A commit names the marker as its container and publishes only if it exists. Deleting the bucket is one step at the Master: it deletes the marker only if nothing else is under the bucket's prefix, and aborts the staged writes under it. With two writers, objects deleted and the bucket created again, TLC checks `NoOrphans` (a deleted bucket holds no objects) in 61 distinct states. Each variant must violate it:
-
-- `BucketDelete-checkThenDelete.cfg`: the former gateway, which listed the bucket and deleted the marker in a second request, with commits that did not check the bucket;
-- `BucketDelete-noCommitCheck.cfg`: the delete is atomic, but a commit does not check its container. A write whose bucket check came before the delete and whose CreateFile came after is published into the deleted bucket.
-
-**Conformance with the code.** `dfs/metaserver/src/bucket_delete_conformance.rs` runs the model's actions on a real `MasterState` with `apply_master_command`: the marker and the bucket policy are files; Stage is CreateFile and AllocateBlock, Commit is CompleteFile with the marker as `container`, DeleteBucket is DeleteFile of the marker with `empty_prefix` and the policy in `also_delete`, as the gateway sends it. It explores 85 states and checks `NoOrphans` on the real state (no file under the prefix without the marker, the policy included). It asserts that commits, commits refused for a missing bucket, refused and successful deletions and re-creations all occur. Broken variants of the code it catches: `install` without the container check (`["CheckBucket(0)", "DeleteBucket", "Stage(0)", "Commit(0)"]`), and `delete_file` without the emptiness check.
-
-`test_scripts/s3_object_semantics_test.sh` deletes a bucket that holds only an incomplete multipart upload, creates it again, and checks that the old upload cannot be completed (`404 NoSuchUpload`) and that no object appears; with the former code the completion publishes the old data into the new bucket.
-
-Not modelled: a bucket whose keys span shards. The Master decides for the shard of the marker; the gateway's listing of all shards is the only check for the others.
-
-## TLC: exactly-once client requests
-
-```sh
-java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/ClientDedup.cfg formal/tla/ClientDedup.tla
-```
-
-`ClientDedup.tla` models the client sessions of `dfs/metaserver/src/sessions.rs` (Raft dissertation, section 6.3). It is separate from `Raft.tla` and abstracts Raft to one ordered log: a leader appends the attempts that reach it and answers them once applied; a leader change fails every attempt waiting for an answer and keeps any prefix of the uncommitted entries, so an entry of a deposed leader may commit after its client retried. It assumes what `Raft.tla` checks: committed entries are never lost or reordered and every replica applies the same sequence. Clients send one request at a time and retry after a leader change or a timeout; an attempt may reach a leader late. The state machine is a counter, so a second application changes both the state and the answer. Session expiry is not modelled here (see `ClientSessionExpiry.tla` below).
-
-`ClientDedup.cfg` (two clients with two requests each, two faults, logs of up to six entries) checks `AppliedOnce` (each request is applied at most once) and `AnswersFirst` (a client is told the answer of its request's first application): 366,246 distinct states, about 20 s and 1.4 GB. Each variant must violate the invariant named:
-
-- `ClientDedup-NoTable.cfg` (`AppliedOnce`): every entry is applied, as before the sessions;
-- `ClientDedup-NewSeq.cfg` (`AppliedOnce`): each attempt gets a new seq;
-- `ClientDedup-AckOwn.cfg` (`AnswersFirst`): an attempt acknowledges its own request, so its answer is forgotten when it is applied;
-- `ClientDedup-NoStaleCheck.cfg` (`AppliedOnce`): a late attempt of a request the client already acknowledged is applied.
-
-`ClientSessionExpiry.tla` checks expiry, which `ClientDedup.tla` leaves out. One client sends up to two requests at a time; each attempt is applied at most once, in any order and at any time (this abstracts Raft and the leader changes above); a reply may be lost; the client may give up on a request, which acknowledges it. Any live session may expire at any moment, so the result holds whatever the leaders' clocks do; the mark of an expired session is kept for ever (the code drops it after 25 hours and assumes no attempt arrives that late). An expired session refuses every request and the client goes on under a new id; a request refused so moves to the new id and is retried if none of its attempts may have been applied (no reply was lost and no attempt was sent while another was unanswered), and fails otherwise. The state machine is a counter whose value each application answers, and a repeat answers the recorded value. `ClientSessionExpiry.cfg` (three requests, one expiry, one give-up) checks `AppliedOnce` and `AnswersFirst` (a client is told its request's first application): 222,647 distinct states, about 19 s and 1.7 GB. Each variant must violate `AppliedOnce`:
-
-- `ClientSessionExpiry-Recreate.cfg`: a request not marked as maybe applied re-creates the expired session, as the code did first: a late first attempt of a request applied before the expiry is applied again;
-- `ClientSessionExpiry-NoTombstone.cfg`: an expired session is forgotten, so a retry starts a new one and is applied again;
-- `ClientSessionExpiry-MoveUncertain.cfg`: every refused request moves to the new id, also one an earlier attempt of which may have been applied, which is then applied again.
-
-The merge of sessions at a split (`SessionTable::merge`) is not modelled: the model has one shard, and a second would double its state for a rule the unit tests in `sessions.rs` cover case by case.
-
-**Ties to the code.** There is no conformance test. `sessions.rs` has unit tests of the table, and `master.rs` has `test_a_retried_delete_is_applied_once` and `test_a_retried_allocation_adds_one_block`: a fake Raft applies the request and then reports that its leader stepped down, and the retry with the same session must neither delete the version written in between nor add a second block. Both fail on the code before the sessions.
 
 ## TLC: Raft elections, replication, commitment, linearizable reads, membership changes and snapshots
 

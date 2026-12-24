@@ -11,11 +11,6 @@ path = "src/lib.rs"
 name = "master"
 path = "src/bin/master.rs"
 
-[[bin]]
-name = "config_server"
-path = "src/bin/config_server.rs"
-
-
 [dependencies]
 tonic = { version = "0.12", features = ["tls", "transport"] }
 prost = "0.13"
@@ -27,13 +22,10 @@ clap = { version = "4.0", features = ["derive"] }
 
 bytes = "1.0"
 reqwest = { version = "0.13", features = ["json"] }
-axum-server = { version = "0.7", features = ["tls-rustls"] }
 axum = "0.8"
 
-tower-http = { version = "0.6", features = ["trace"] }
 rand = "0.8"
 rocksdb = "0.24"
-# Removed tonic-prost
 tracing = "0.1"
 rustls = { version = "0.23", features = ["ring"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -43,15 +35,14 @@ raftstore = { path = "../raftstore" }
 postcard = { version = "1", features = ["use-std"] }
 
 
-prometheus = "0.14"
 
 [build-dependencies]
 tonic-build = "0.12"
 
 [dev-dependencies]
+futures-util = { version = "0.3", default-features = false }
 dfs-common = { path = "../common", features = ["test-certs"] }
 tempfile = "3.23"
-proptest = "1.6"
 
 [lints]
 workspace = true

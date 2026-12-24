@@ -1,7 +1,7 @@
 ------------------------------ MODULE RackSpread ------------------------------
 (* Keeping the copies of a block in different racks (failure domains) while
    servers die and return and copies are moved: heal_under_replicated_blocks
-   and may_move in dfs/metaserver/src/master.rs.
+   and may_move in dfs/metaserver/src/meta/blocks.rs.
 
    HealSpread: the healer takes a server in a rack without a copy, if one is
    free. Respread: a block whose copies are in fewer racks than they could be
@@ -9,7 +9,7 @@
    racks. Without them (the former code) copies gather in one rack, whose
    loss is then the loss of the block.
 
-   A copy is one step here; BlockAudit.tla and BlockLocations.tla have the
+   A copy is one step here; BlockAudit.tla and CopyNames.tla have the
    protocol. Servers die at most MaxDeaths times, never all holders at once. *)
 EXTENDS Naturals, FiniteSets
 

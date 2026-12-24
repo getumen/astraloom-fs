@@ -475,6 +475,24 @@ impl MultiRaft {
         Ok(id)
     }
 
+    /// The number of the cluster that this disk belongs to, if it was written
+    /// down.
+    pub fn cluster(db: &Arc<DB>) -> Result<Option<u64>> {
+        let node = RangeStore::new(db.clone(), RangeId::MAX);
+        let Some(bytes) = node.get(b"cluster")? else {
+            return Ok(None);
+        };
+        let bytes = bytes.try_into().ok().context("Corrupted cluster number")?;
+        Ok(Some(u64::from_be_bytes(bytes)))
+    }
+
+    /// Writes it down. It is on disk when this returns.
+    pub fn set_cluster(db: &Arc<DB>, cluster: u64) -> Result<()> {
+        let node = RangeStore::new(db.clone(), RangeId::MAX);
+        let cluster = cluster.to_be_bytes().to_vec();
+        node.write_batch(vec![(b"cluster".to_vec(), cluster)], vec![])
+    }
+
     /// Writes down that the node `other` has the disk `disk`, unless it had
     /// another one: whether it may take part (formal/tla/DiskId.tla). It is on
     /// disk when this returns.
@@ -486,6 +504,22 @@ impl MultiRaft {
         }
         node.write_batch(vec![(met, disk.to_be_bytes().to_vec())], vec![])?;
         Ok(true)
+    }
+
+    /// What `set_contacts` wrote last.
+    pub fn contacts(db: &Arc<DB>) -> Result<BTreeMap<NodeId, String>> {
+        let node = RangeStore::new(db.clone(), RangeId::MAX);
+        match node.get(b"contacts")? {
+            Some(bytes) => postcard::from_bytes(&bytes).context("Corrupted contacts"),
+            None => Ok(BTreeMap::new()),
+        }
+    }
+
+    /// Writes down the URLs of other nodes. They are on disk when this returns.
+    pub fn set_contacts(db: &Arc<DB>, urls: &BTreeMap<NodeId, String>) -> Result<()> {
+        let node = RangeStore::new(db.clone(), RangeId::MAX);
+        let urls = postcard::to_stdvec(urls)?;
+        node.write_batch(vec![(b"contacts".to_vec(), urls)], vec![])
     }
 
     /// The range here that has all of `keys`.

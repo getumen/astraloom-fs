@@ -3,110 +3,73 @@ networks:
     driver: bridge
 
 volumes:
-  master1-shard1-data:
-  master1-shard2-data:
-  cs1-shard1-data:
-  cs1-shard2-data:
+  master1-data:
+  cs1-data:
+  cs2-data:
 
 
 services:
-  # Config Server: owns the shard map
-  config-server:
+  # One Master alone
+  master1:
     build:
       context: ../..
       dockerfile: Dockerfile
-    command: [ "/app/config_server", "--addr", "0.0.0.0:50050", "--id", "1", "--peers", "", "--raft-url", "https://config-server:8080", "--http-port", "8080", "--storage-dir", "/data/config-raft", "--advertise-addr", "config-server:50050", "--initial-layout", "=shard-1,/m=shard-2", "--ca-cert", "/certs/ca.crt", "--tls-cert", "/certs/config.crt", "--tls-key", "/certs/config.key" ]
+    command: [ "/app/master", "--id", "1", "--addr", "0.0.0.0:50051", "--http-port", "8080", "--peers", "", "--raft-url", "https://master1:8080", "--storage-dir", "/data/raft", "--advertise-addr", "dfs-master1:50051", "--ca-cert", "/certs/ca.crt", "--tls-cert", "/certs/master.crt", "--tls-key", "/certs/master.key" ]
     environment:
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
+      - MASTERS=dfs-master1:50051
       - DFS_CA_CERT=/certs/ca.crt
       - DFS_TLS_CERT=/certs/admin.crt
       - DFS_TLS_KEY=/certs/admin.key
     volumes:
       - ../../certs:/certs:ro
+      - master1-data:/data/raft
     networks:
       - spark-s3-net
-    container_name: dfs-config-server
-    hostname: config-server
+    container_name: dfs-master1
+    hostname: dfs-master1
 
-  # DFS Master Shard 1
-  master1-shard1:
+  chunkserver1:
     build:
       context: ../..
       dockerfile: Dockerfile
-    command: [ "/app/master", "--id", "1", "--addr", "0.0.0.0:50051", "--http-port", "8080", "--peers", "", "--raft-url", "https://master1-shard1:8080", "--storage-dir", "/data/raft", "--config-servers", "config-server:50050", "--advertise-addr", "dfs-master1-shard1:50051", "--shard-id", "shard-1", "--ca-cert", "/certs/ca.crt", "--tls-cert", "/certs/master.crt", "--tls-key", "/certs/master.key" ]
+    command: [ "/app/chunkserver", "--addr", "0.0.0.0:50052", "--storage-dir", "/data/chunks", "--advertise-addr", "dfs-chunkserver1:50052", "--ca-cert", "/certs/ca.crt", "--tls-cert", "/certs/chunkserver.crt", "--tls-key", "/certs/chunkserver.key" ]
     environment:
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
+      - MASTERS=dfs-master1:50051
       - DFS_CA_CERT=/certs/ca.crt
       - DFS_TLS_CERT=/certs/admin.crt
       - DFS_TLS_KEY=/certs/admin.key
     volumes:
       - ../../certs:/certs:ro
-      - master1-shard1-data:/data/raft
-    networks:
-      - spark-s3-net
-    container_name: dfs-master1-shard1
-    hostname: dfs-master1-shard1
-
-  # DFS Master Shard 2
-  master1-shard2:
-    build:
-      context: ../..
-      dockerfile: Dockerfile
-    command: [ "/app/master", "--id", "1", "--addr", "0.0.0.0:50051", "--http-port", "8080", "--peers", "", "--raft-url", "https://master1-shard2:8080", "--storage-dir", "/data/raft", "--config-servers", "config-server:50050", "--advertise-addr", "dfs-master1-shard2:50051", "--shard-id", "shard-2", "--ca-cert", "/certs/ca.crt", "--tls-cert", "/certs/master.crt", "--tls-key", "/certs/master.key" ]
-    environment:
-      # For dfs_cli run with docker exec; the server takes its own certificate by flag.
-      - DFS_CA_CERT=/certs/ca.crt
-      - DFS_TLS_CERT=/certs/admin.crt
-      - DFS_TLS_KEY=/certs/admin.key
-    volumes:
-      - ../../certs:/certs:ro
-      - master1-shard2-data:/data/raft
-    networks:
-      - spark-s3-net
-    container_name: dfs-master1-shard2
-    hostname: dfs-master1-shard2
-
-  # ChunkServer Shard 1
-  chunkserver1-shard1:
-    build:
-      context: ../..
-      dockerfile: Dockerfile
-    command: [ "/app/chunkserver", "--addr", "0.0.0.0:50052", "--config-servers", "config-server:50050", "--storage-dir", "/data/chunks", "--advertise-addr", "dfs-chunkserver1-shard1:50052", "--ca-cert", "/certs/ca.crt", "--tls-cert", "/certs/chunkserver.crt", "--tls-key", "/certs/chunkserver.key" ]
-    environment:
-      # For dfs_cli run with docker exec; the server takes its own certificate by flag.
-      - DFS_CA_CERT=/certs/ca.crt
-      - DFS_TLS_CERT=/certs/admin.crt
-      - DFS_TLS_KEY=/certs/admin.key
-    volumes:
-      - ../../certs:/certs:ro
-      - cs1-shard1-data:/data/chunks
+      - cs1-data:/data/chunks
     depends_on:
-      - master1-shard1
+      - master1
     networks:
       - spark-s3-net
-    container_name: dfs-chunkserver1-shard1
-    hostname: dfs-chunkserver1-shard1
+    container_name: dfs-chunkserver1
+    hostname: dfs-chunkserver1
 
-  # ChunkServer Shard 2
-  chunkserver1-shard2:
+  chunkserver2:
     build:
       context: ../..
       dockerfile: Dockerfile
-    command: [ "/app/chunkserver", "--addr", "0.0.0.0:50052", "--config-servers", "config-server:50050", "--storage-dir", "/data/chunks", "--advertise-addr", "dfs-chunkserver1-shard2:50052", "--ca-cert", "/certs/ca.crt", "--tls-cert", "/certs/chunkserver.crt", "--tls-key", "/certs/chunkserver.key" ]
+    command: [ "/app/chunkserver", "--addr", "0.0.0.0:50052", "--storage-dir", "/data/chunks", "--advertise-addr", "dfs-chunkserver2:50052", "--ca-cert", "/certs/ca.crt", "--tls-cert", "/certs/chunkserver.crt", "--tls-key", "/certs/chunkserver.key" ]
     environment:
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
+      - MASTERS=dfs-master1:50051
       - DFS_CA_CERT=/certs/ca.crt
       - DFS_TLS_CERT=/certs/admin.crt
       - DFS_TLS_KEY=/certs/admin.key
     volumes:
       - ../../certs:/certs:ro
-      - cs1-shard2-data:/data/chunks
+      - cs2-data:/data/chunks
     depends_on:
-      - master1-shard2
+      - master1
     networks:
       - spark-s3-net
-    container_name: dfs-chunkserver1-shard2
-    hostname: dfs-chunkserver1-shard2
+    container_name: dfs-chunkserver2
+    hostname: dfs-chunkserver2
 
   # S3 Server
   s3-server:
@@ -121,8 +84,7 @@ services:
       - DFS_CA_CERT=/certs/ca.crt
       - DFS_TLS_CERT=/certs/client.crt
       - DFS_TLS_KEY=/certs/client.key
-      - MASTER_ADDR=dfs-master1-shard1:50051
-      - CONFIG_SERVERS=config-server:50050
+      - MASTERS=dfs-master1:50051
       - RUST_LOG=dfs_client=debug,s3_server=debug,tower_http=debug
       - AUDIT_HMAC_SECRET=spark_test_audit_secret_key_16bytes
       # From test_scripts/lib/gateway.sh.
@@ -132,10 +94,9 @@ services:
     ports:
       - "9000:9000"
     depends_on:
-      - master1-shard1
-      - master1-shard2
-      - chunkserver1-shard1
-      - chunkserver1-shard2
+      - master1
+      - chunkserver1
+      - chunkserver2
     networks:
       - spark-s3-net
     container_name: dfs-s3-server

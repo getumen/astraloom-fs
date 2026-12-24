@@ -6,7 +6,6 @@ The Helm chart in `deploy/helm/rust-hadoop` deploys a cluster of three Masters. 
 
 | Component | Kind | Binary | Ports (gRPC / HTTP) |
 |-----------|------|--------|--------------------|
-| `configserver` | StatefulSet + headless Service | `config_server` | 50050 / 8080 |
 | `metaserver` (three Masters, metadata in ranges) | StatefulSet + headless Service | `master` | 50051 / 8080 |
 | `chunkserver` | StatefulSet + Service | `chunkserver` | 50053 / 8080 |
 | `s3server` | Deployment + ClusterIP Service | `s3-server` | 9000 |
@@ -36,18 +35,18 @@ helm install rust-hadoop ./deploy/helm/rust-hadoop --set monitoring.enabled=fals
 kubectl get pods -l app.kubernetes.io/instance=rust-hadoop
 ```
 
-The image holds all binaries under `/app` (`master`, `config_server`, `chunkserver`, `s3-server`, `dfs_cli`). To use a registry, set `image.repository`, `image.tag` and `image.pullPolicy`.
+The image holds all binaries under `/app` (`master`, `chunkserver`, `s3-server`, `dfs_cli`). To use a registry, set `image.repository`, `image.tag` and `image.pullPolicy`.
 
 ## Certificates
 
-Every connection inside the cluster uses mutual TLS with certificates of a cluster CA; the servers do not start without them (see [docs/internal_tls.md](../docs/internal_tls.md)). Each role has a Secret with `ca.crt`, `tls.crt` and `tls.key`, mounted at `/certs`: `<fullname>-tls-master`, `-tls-config`, `-tls-chunkserver` and `-tls-client` (the S3 gateway). Either:
+Every connection inside the cluster uses mutual TLS with certificates of a cluster CA; the servers do not start without them (see [docs/internal_tls.md](../docs/internal_tls.md)). Each role has a Secret with `ca.crt`, `tls.crt` and `tls.key`, mounted at `/certs`: `<fullname>-tls-master`, `-tls-chunkserver` and `-tls-client` (the S3 gateway). Either:
 
-- set `tls.certManager.enabled=true`: the chart creates a CA of its own for the release and has cert-manager issue the four certificates from it (`tls.certManager.issuerRef` uses your own Issuer instead; a `ClusterIssuer` is refused unless `tls.certManager.allowClusterIssuer=true`). Restrict who can request certificates from the Issuer, e.g. with cert-manager approver-policy: see [docs/internal_tls.md](../docs/internal_tls.md#who-can-issue); or
+- set `tls.certManager.enabled=true`: the chart creates a CA of its own for the release and has cert-manager issue the three certificates from it (`tls.certManager.issuerRef` uses your own Issuer instead; a `ClusterIssuer` is refused unless `tls.certManager.allowClusterIssuer=true`). Restrict who can request certificates from the Issuer, e.g. with cert-manager approver-policy: see [docs/internal_tls.md](../docs/internal_tls.md#who-can-issue); or
 - create the Secrets yourself. For a test cluster, from `test_scripts/generate_certs.sh`:
 
   ```bash
   bash test_scripts/generate_certs.sh
-  for role in master config chunkserver client; do
+  for role in master chunkserver client; do
     kubectl create secret generic rust-hadoop-tls-$role \
       --from-file=ca.crt=certs/ca.crt --from-file=tls.crt=certs/$role.crt --from-file=tls.key=certs/$role.key
   done
@@ -59,7 +58,6 @@ Every connection inside the cluster uses mutual TLS with certificates of a clust
 
 | Value | Default | Notes |
 |-------|---------|-------|
-| `configserver.replicaCount` | `1` | Config Server Raft group size; use an odd number |
 | `metaserver.replicaCount` | `3` | Masters; more than `firstMembers` can be added at any time, and get ranges by themselves |
 | `metaserver.firstMembers` | `3` | the Masters that the cluster begins with; all have to be up for that. Never change it |
 | `metaserver.newIds` | `{}` | new ids for Masters whose volume was lost, by pod number |
@@ -82,7 +80,6 @@ Every connection inside the cluster uses mutual TLS with certificates of a clust
 Known limitations of the chart:
 
 - **No cold tier.** ChunkServers run without `--cold-storage-dir`, so blocks are not moved to a cold directory. Files still become eligible for EC conversion, which with the default EC(6,3) needs at least 9 ChunkServers.
-- **The Config Servers' Raft membership is fixed at install.** See [MASTER_HA.md](../MASTER_HA.md#membership-changes).
 
 ### Masters
 
@@ -90,6 +87,7 @@ Known limitations of the chart:
 - **Taking one away:** `dfs_cli drain <id>` (the id is the pod number plus 1), wait until `dfs_cli nodes` shows 0 ranges on it, and lower `replicaCount`. Only the last pod can go this way, and not below `firstMembers`.
 - **One is down:** `dfs_cli nodes` shows it as silent. After five minutes its ranges go to other Masters, if there are more than three.
 - **One has lost its volume:** its pod logs `a node that lost its disk needs a new id`, and does not start. Give it one: `--set metaserver.newIds.2=7` for the third pod. It must be higher than every id used before.
+- **ChunkServers and gateways** find new Masters by themselves; they need no restart. An operator takes one that is gone for good off their list with `dfs_cli forget <id>`.
 
 ## S3 access
 
@@ -124,24 +122,19 @@ kubectl port-forward pod/rust-hadoop-metaserver-0 8080:8080
 curl -s --cacert certs/ca.crt --connect-to master.dfs.internal:8080:localhost:8080 \
   https://master.dfs.internal:8080/raft/state | jq .ranges
 
-# ShardMap as the Config Server sees it
-kubectl port-forward pod/rust-hadoop-configserver-0 8081:8080
-curl -s --cacert certs/ca.crt --connect-to config.dfs.internal:8081:localhost:8081 \
-  https://config.dfs.internal:8081/shards | jq
-
 # copy an admin certificate into a pod, then run the CLI there
 for f in ca.crt admin.crt admin.key; do
   kubectl exec -i rust-hadoop-metaserver-0 -- sh -c "cat > /tmp/$f" < certs/$f
 done
 kubectl exec rust-hadoop-metaserver-0 -- env DFS_CA_CERT=/tmp/ca.crt \
   DFS_TLS_CERT=/tmp/admin.crt DFS_TLS_KEY=/tmp/admin.key \
-  /app/dfs_cli --config-servers rust-hadoop-configserver-headless:50050 ls
+  /app/dfs_cli --masters rust-hadoop-metaserver-headless:50051 ls
 
 # Scale ChunkServers or gateways
 helm upgrade rust-hadoop ./deploy/helm/rust-hadoop --reuse-values --set chunkserver.replicaCount=4
 ```
 
-Masters and ChunkServers expose Prometheus metrics at `GET /metrics` on their HTTP port, over HTTPS without a client certificate (the ServiceMonitors verify the server with the role's `ca.crt` and server name); the Config Server has no `/metrics` or `/health`, and its probes are TCP checks.
+Masters and ChunkServers expose Prometheus metrics at `GET /metrics` on their HTTP port, over HTTPS without a client certificate (the ServiceMonitors verify the server with the role's `ca.crt` and server name).
 
 ## Uninstall
 

@@ -888,7 +888,7 @@ SnapshotData == \A i \in Servers : srv[i].smOK
 PeersCoverConfig == \A i \in Servers : Members(srv[i].config) \ {i} \subseteq srv[i].peers
 
 \* A server's configuration is that of the last configuration entry in its
-\* log, or its snapshot's (checked on the code by raft_conformance.rs).
+\* log, or its snapshot's (checked on the code by raft/conformance.rs).
 ConfigFromLog == LogConfig => \A i \in Servers : srv[i].config = LogCfg(srv[i])
 
 \* A snapshot's configuration is that of the last configuration entry

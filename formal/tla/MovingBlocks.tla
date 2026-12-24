@@ -1,77 +1,93 @@
 ----------------------------- MODULE MovingBlocks -----------------------------
-(* The copies of a block while its file moves to another shard: by a
-   cross-shard rename, or with a range that is split off (update_block_location
-   in dfs/metaserver/src/master.rs).
+(* The copies of a block while its file is renamed to a path in another range
+   (dfs/metaserver/src/meta/rename.rs, meta/change.rs).
 
-   The source shard locks the file (the transaction record, or FreezeRange)
-   and from then on hands over its metadata, block locations included, as it
-   was at that moment. The source shard's leader may still get reports of
-   block copies it scheduled before. Recording one replaces a listed server
-   by another and sends the replaced server a DELETE.
+   The rename locks the file at the source, takes it in at the destination as
+   the lock has it, block locations included, and then drops it at the source.
+   The leader of either range may have copies made. A copy that is made for the
+   version v of the locations is named v + 1, and is recorded only while the
+   file is there, is not locked and still has that version. If it replaces
+   another copy, that server gets a DELETE for the name of the replaced one.
 
-   RefuseWhileLocked = FALSE is the former code: such a report was recorded in
-   the metadata that is about to be dropped, and the DELETE was sent. With
-   TRUE it changes nothing: the new copy stays unlisted, the old one stays.
+   CopyNames.tla shows that commands and reports can come at any time and from
+   anyone, if the versions of the locations are one history. This model shows
+   that they are one when the file moves, and what goes wrong otherwise:
 
-   DestCopies = TRUE lets the destination shard place a copy on any server it
-   does not list. It does not know of DELETEs the source shard sent before
-   the lock and that have not run. This is a known gap: see formal/README.md.
+   - RefuseWhileLocked = FALSE: a copy is recorded at the source although the
+     destination gets, or has, the version in the lock;
+   - Named = FALSE: a DELETE of the source removes whatever copy is there, also
+     one that the destination has listed since.
 
-   BlockLocations.tla covers one shard on its own. Servers are always live
-   here, and commands and reports arrive, in any order. *)
+   Servers are always live here, and commands and reports arrive, in any
+   order. *)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Servers, Initial, MaxCopies, RefuseWhileLocked, DestCopies
+CONSTANTS Servers, Initial, MaxCopies, RefuseWhileLocked, Named
+
+None == 99
+Nowhere == [version |-> None, names |-> [s \in Servers |-> None]]
 
 VARIABLES
-    src,      \* locations the source shard lists
-    handed,   \* locations handed to the destination, once locked
-    dst,      \* locations the destination shard lists
-    disk,     \* servers that hold the block
-    copies,   \* copies made and not reported: [tgt, rpl]
-    deletes,  \* servers the source shard sent a DELETE that has not run
+    src,      \* the locations at the source: their version, and per server the
+              \* name of its listed copy, or None
+    handed,   \* those in the lock
+    dst,      \* those at the destination
+    disk,     \* per server: the name of the copy it holds, or None
+    copies,   \* made and not reported: [by, tgt, rpl, for]
+    deletes,  \* sent and not run: [at, name]
     pc,       \* "serving", "locked", "created", "done"
     n         \* copies made so far
 
 vars == <<src, handed, dst, disk, copies, deletes, pc, n>>
 
+Listed(l) == {s \in Servers : l.names[s] # None}
+
 Init ==
-    /\ src = Initial
-    /\ handed = {}
-    /\ dst = {}
-    /\ disk = Initial
+    /\ src = [version |-> 0,
+              names |-> [s \in Servers |-> IF s \in Initial THEN 0 ELSE None]]
+    /\ handed = Nowhere
+    /\ dst = Nowhere
+    /\ disk = src.names
     /\ copies = {}
     /\ deletes = {}
     /\ pc = "serving"
     /\ n = 0
 
-Locked == pc \in {"locked", "created"}
+At(by) == IF by = "src" THEN src ELSE dst
 
-\* The source shard moves the copy on rpl to tgt; reported later.
-Copy ==
+\* A leader has the copy on rpl moved to tgt; it is reported later. A server
+\* never takes a copy with a lower name than it has.
+Copy(by) ==
     /\ n < MaxCopies
-    /\ pc # "done"
-    /\ \E rpl \in src, tgt \in Servers \ (src \cup deletes) :
-         /\ ~\E c \in copies : c.tgt = tgt
-         /\ disk' = disk \cup {tgt}
-         /\ copies' = copies \cup {[tgt |-> tgt, rpl |-> rpl]}
+    /\ LET l == At(by)
+           name == l.version + 1
+       IN \E rpl \in Listed(l), tgt \in Servers \ Listed(l) :
+            /\ disk[tgt] = None \/ disk[tgt] <= name
+            /\ disk' = [disk EXCEPT ![tgt] = name]
+            /\ copies' = copies \cup {[by |-> by, tgt |-> tgt, rpl |-> rpl, for |-> l.version]}
     /\ n' = n + 1
     /\ UNCHANGED <<src, handed, dst, deletes, pc>>
 
-\* A second copy meant to replace the same server finds it gone, and is added.
+Locked(by) == by = "src" /\ pc \in {"locked", "created"}
+
 Report ==
     /\ \E c \in copies :
-         /\ copies' = copies \ {c}
-         /\ IF pc = "done" \/ (RefuseWhileLocked /\ Locked)
-            THEN UNCHANGED <<src, deletes>>
-            ELSE /\ src' = (src \ {c.rpl}) \cup {c.tgt}
-                 /\ deletes' = deletes \cup ({c.rpl} \cap src)
-    /\ UNCHANGED <<handed, dst, disk, pc, n>>
+         LET l == At(c.by)
+             new == [version |-> c.for + 1,
+                     names |-> [l.names EXCEPT ![c.rpl] = None, ![c.tgt] = c.for + 1]]
+         IN /\ copies' = copies \ {c}
+            /\ IF l.version = c.for /\ ~(RefuseWhileLocked /\ Locked(c.by))
+               THEN /\ src' = IF c.by = "src" THEN new ELSE src
+                    /\ dst' = IF c.by = "dst" THEN new ELSE dst
+                    /\ deletes' = deletes \cup {[at |-> c.rpl, name |-> l.names[c.rpl]]}
+               ELSE UNCHANGED <<src, dst, deletes>>
+    /\ UNCHANGED <<handed, disk, pc, n>>
 
 Delete ==
-    /\ \E s \in deletes :
-         /\ deletes' = deletes \ {s}
-         /\ disk' = disk \ {s}
+    /\ \E d \in deletes :
+         /\ deletes' = deletes \ {d}
+         /\ disk' = IF ~Named \/ disk[d.at] = d.name
+                    THEN [disk EXCEPT ![d.at] = None] ELSE disk
     /\ UNCHANGED <<src, handed, dst, copies, pc, n>>
 
 Lock ==
@@ -80,10 +96,10 @@ Lock ==
     /\ pc' = "locked"
     /\ UNCHANGED <<src, dst, disk, copies, deletes, n>>
 
-\* The move is given up: the source shard serves the file again.
+\* The destination refuses the file: the source serves it again.
 Abort ==
     /\ pc = "locked"
-    /\ handed' = {}
+    /\ handed' = Nowhere
     /\ pc' = "serving"
     /\ UNCHANGED <<src, dst, disk, copies, deletes, n>>
 
@@ -95,25 +111,22 @@ Create ==
 
 Drop ==
     /\ pc = "created"
-    /\ src' = {}
+    /\ src' = Nowhere
+    /\ handed' = Nowhere
     /\ pc' = "done"
-    /\ UNCHANGED <<handed, dst, disk, copies, deletes, n>>
+    /\ UNCHANGED <<dst, disk, copies, deletes, n>>
 
-DestCopy ==
-    /\ DestCopies
-    /\ n < MaxCopies
-    /\ pc \in {"created", "done"}
-    /\ \E s \in Servers \ dst :
-         /\ dst' = dst \cup {s}
-         /\ disk' = disk \cup {s}
-    /\ n' = n + 1
-    /\ UNCHANGED <<src, handed, copies, deletes, pc>>
-
-Next == Copy \/ Report \/ Delete \/ Lock \/ Abort \/ Create \/ Drop \/ DestCopy
+Next == Copy("src") \/ Copy("dst") \/ Report \/ Delete \/ Lock \/ Abort \/ Create \/ Drop
 
 Spec == Init /\ [][Next]_vars
 
-\* Every server listed now, or in the metadata on its way, holds the block.
-Held == src \cup handed \cup dst \subseteq disk
-
+\* Every server listed where the file is, or in the lock that hands it over,
+\* holds a copy, and no DELETE on its way removes it.
+Whole(l) == \A s \in Listed(l) :
+    /\ disk[s] # None
+    /\ \A d \in deletes : ~(d.at = s /\ (~Named \/ d.name = disk[s]))
+Held ==
+    /\ pc \in {"serving", "locked"} => Whole(src)
+    /\ pc = "locked" => Whole(handed)
+    /\ pc \in {"created", "done"} => Whole(dst)
 =============================================================================

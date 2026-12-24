@@ -174,12 +174,7 @@ async fn raft_http_accepts_a_master_certificate_of_the_cluster_ca() {
 async fn raft_http_rejects_other_roles_of_the_cluster_ca() {
     let pki = TestPki::new();
     let addr = master_http_server(&pki.tls(&[Role::Master]));
-    for role in [
-        Role::ConfigServer,
-        Role::ChunkServer,
-        Role::Client,
-        Role::Admin,
-    ] {
+    for role in [Role::ChunkServer, Role::Client, Role::Admin] {
         let client = pki
             .tls(&[role])
             .http_client(Role::Master, Duration::from_secs(5))
@@ -206,9 +201,9 @@ async fn http_client_refuses_plaintext_and_servers_of_another_role() {
         .send()
         .await
         .is_err());
-    // A Config Server's Raft client does not take a Master for a peer.
+    // A client of another role does not take a Master for its peer.
     let client = master
-        .http_client(Role::ConfigServer, Duration::from_secs(5))
+        .http_client(Role::ChunkServer, Duration::from_secs(5))
         .unwrap();
     assert!(post_append(&client, addr).await.is_err());
 }
@@ -265,7 +260,7 @@ fn every_rpc_has_allowed_roles() {
             count += 1;
         }
     }
-    assert!(count > 30, "parsed {} RPCs", count);
+    assert!(count > 20, "parsed {} RPCs", count);
     assert!(grpc_allowed_roles("/dfs.MasterService/NoSuchMethod").is_empty());
 }
 

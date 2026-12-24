@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# The proofs about authentication and authorization (Auth.lean) and policies
-# (Policy.lean), and that the Rust code decides as the functions they are about:
+# The proofs about authentication and authorization (Auth.lean), policies
+# (Policy.lean) and the list of the Masters (MasterList.lean), and that the Rust code decides as the functions they are about:
 # by a table of all inputs, or, where these have no bound, by a proof of Verus
 # about the Rust code and one of Lean about what Verus proved (Unbounded.lean).
-# The proofs about the list of the Masters (MasterList.lean), for which there is
-# no Rust code yet. Then changes to all these functions, each of which a proof or
-# the comparison has to notice.
+# Then changes to all these functions, each of which a proof or the comparison has
+# to notice.
 #
 # LEAN: the executable of Lean 4.37.1, VERUS: that of Verus (formal/run_local.sh
 # downloads both).
@@ -38,10 +37,12 @@ proved() {
 same_as_rust() {
     "$LEAN" --run "$1/Auth.lean" "$tmp/auth.table" >/dev/null &&
         "$LEAN" --run "$1/Policy.lean" "$tmp/policy.table" >/dev/null &&
+        "$LEAN" --run "$1/MasterList.lean" "$tmp/masters.table" >/dev/null &&
         AUTH_TABLE="$tmp/auth.table" POLICY_TABLE="$tmp/policy.table" \
+            MASTERS_TABLE="$tmp/masters.table" \
             cargo test --locked --manifest-path "$root/Cargo.toml" -p dfs-common --lib \
             proved_in_lean >"$tmp/rust.log" 2>&1 &&
-        grep -q '2 passed' "$tmp/rust.log"
+        grep -q '3 passed' "$tmp/rust.log"
 }
 
 unbounded="$root/dfs/common/src/auth/unbounded.rs"
@@ -75,9 +76,6 @@ specs_are_those_of_lean "$unbounded" "$here"
 echo "Those with inputs without a bound give the same for every input"
 
 # $1: a file, $2: a line's text, that occurs once, $3: what to have instead.
-# For a file of `unimplemented`, a proof has to notice it: there is no Rust code
-# to compare with.
-unimplemented=" MasterList.lean "
 broken() {
     local file=$1 from=$2 to=$3 by
     rm -rf "$tmp/broken" && mkdir "$tmp/broken"
@@ -91,9 +89,6 @@ open(path, "w").write(text.replace(os.environ["FROM"], os.environ["TO"]))
 PY
     if ! proved "$tmp/broken/$file" >/dev/null; then
         by="a proof"
-    elif [[ $unimplemented == *" $file "* ]]; then
-        echo "No proof noticed that '$from' became '$to'" >&2
-        exit 1
     elif ! same_as_rust "$tmp/broken"; then
         by="the comparison"
     elif ! specs_are_those_of_lean "$unbounded" "$tmp/broken" >/dev/null; then

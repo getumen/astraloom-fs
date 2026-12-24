@@ -1,8 +1,9 @@
 ---------------------------- MODULE EcConvert ----------------------------
 (* Converting a replicated block of a cold object into an erasure-coded one
-   (dfs/metaserver/src/master.rs: schedule_ec_encode, encode_reported,
-   take_verified_encode, ec_converted, expire_pending_encodes; simple_raft.rs:
-   ConvertBlockToEc; chunkserver.rs: encode_to_ec, verify_ec_encode), racing with overwrites of the object.
+   (dfs/metaserver/src/meta/blocks.rs: schedule_ec_encode, encode_reported,
+   take_verified_encode, discard_shards, expire_pending_encodes; change.rs:
+   Encoded; chunkserver.rs: encode_to_ec, verify_ec_encode), racing with
+   overwrites of the object.
 
    One object. Each version has one replicated block, on RepLocs. The leader
    schedules an encode: a server holding the block writes one shard to each
@@ -11,13 +12,14 @@
    encoder's report the leader, if the encode is still tracked, sends a
    VERIFY_EC to another server, which reads the shards and reports whether
    they decode to the block's recorded BLAKE3. The leader accepts a verified
-   report if the encode is still tracked, reads where the old block is, and
-   proposes ConvertBlockToEc; a failed one deletes the shards. The commit replaces the block if
-   the version and the block are still current; the leader then deletes the
-   old replicas, or the shards if nothing was replaced. An encode not
+   report if the encode is still tracked, and proposes the change; a failed one
+   deletes the shards. The commit replaces the block if the version and the
+   block are still current, and records the old one as garbage, whose replicas
+   are then deleted (after a while, in BlockGc.tla; at any time here); if
+   nothing was replaced, the leader deletes the shards. An encode not
    reported in time expires, and its shards are deleted. Commands and
-   reports can be lost. Shards are not lost (BlockLocations.tla covers
-   healing).
+   reports can be lost. Shards are not lost (HealShards.tla has
+   healing). A replaced version is kept, so an overwrite deletes nothing.
 
    Guarded = FALSE: the commit replaces the block of whatever version is
    current (the former ConvertToEc). Untrack = FALSE: accepting a report
@@ -40,9 +42,8 @@ VARIABLES
     tracked, \* per encode: in the leader's tracker
     egen,    \* per encode: version it encodes
     esrc,    \* per encode: block id it encodes
-    old,     \* per encode: where the old block was when the conversion was proposed
     dels     \* DELETE commands not yet run: <<server, id>>
-vars == <<gen, meta, disk, st, bad, tracked, egen, esrc, old, dels>>
+vars == <<gen, meta, disk, st, bad, tracked, egen, esrc, dels>>
 
 Init ==
     /\ gen = 1
@@ -53,7 +54,6 @@ Init ==
     /\ tracked = [e \in Encodes |-> FALSE]
     /\ egen = [e \in Encodes |-> 0]
     /\ esrc = [e \in Encodes |-> Rep(1)]
-    /\ old = [e \in Encodes |-> {}]
     /\ dels = {}
 
 IsRep(id) == id[1] = "rep"
@@ -68,7 +68,7 @@ Schedule(e) ==
     /\ tracked' = [tracked EXCEPT ![e] = TRUE]
     /\ egen' = [egen EXCEPT ![e] = gen]
     /\ esrc' = [esrc EXCEPT ![e] = meta]
-    /\ UNCHANGED <<gen, meta, disk, old, dels>>
+    /\ UNCHANGED <<gen, meta, disk, dels>>
 
 \* The source writes one shard; it reads its own copy, which must still exist.
 WriteShard(e, s) ==
@@ -76,7 +76,7 @@ WriteShard(e, s) ==
     /\ \E h \in RepLocs : esrc[e] \in disk[h]
     /\ Ec(e) \notin disk[s]
     /\ disk' = [disk EXCEPT ![s] = @ \cup {Ec(e)}]
-    /\ UNCHANGED <<bad, gen, meta, st, tracked, egen, esrc, old, dels>>
+    /\ UNCHANGED <<bad, gen, meta, st, tracked, egen, esrc, dels>>
 
 \* The encoder reports once every shard is written. A report before that
 \* (the former EarlyReport variant) fails Check, which needs every shard.
@@ -84,32 +84,32 @@ Report(e) ==
     /\ st[e] = "sent"
     /\ \A s \in Servers : Ec(e) \in disk[s]
     /\ st' = [st EXCEPT ![e] = "reported"]
-    /\ UNCHANGED <<bad, gen, meta, disk, tracked, egen, esrc, old, dels>>
+    /\ UNCHANGED <<bad, gen, meta, disk, tracked, egen, esrc, dels>>
 
 Lose(e) ==
     /\ st[e] \in {"sent", "reported", "verifying", "verified", "failed"}
     /\ st' = [st EXCEPT ![e] = "lost"]
-    /\ UNCHANGED <<bad, gen, meta, disk, tracked, egen, esrc, old, dels>>
+    /\ UNCHANGED <<bad, gen, meta, disk, tracked, egen, esrc, dels>>
 
 Expire(e) ==
     /\ tracked[e]
     /\ tracked' = [tracked EXCEPT ![e] = FALSE]
     /\ dels' = dels \cup {<<s, Ec(e)>> : s \in Servers}
-    /\ UNCHANGED <<bad, gen, meta, disk, st, egen, esrc, old>>
+    /\ UNCHANGED <<bad, gen, meta, disk, st, egen, esrc>>
 
 \* The leader takes the encoder's report and sends a VERIFY_EC.
 Assign(e) ==
     /\ st[e] = "reported"
     /\ tracked[e]
     /\ st' = [st EXCEPT ![e] = "verifying"]
-    /\ UNCHANGED <<bad, gen, meta, disk, tracked, egen, esrc, old, dels>>
+    /\ UNCHANGED <<bad, gen, meta, disk, tracked, egen, esrc, dels>>
 
 \* The verifier reads all shards and reports whether they decode to the block.
 Check(e) ==
     /\ st[e] = "verifying"
     /\ \A s \in Servers : Ec(e) \in disk[s]
     /\ st' = [st EXCEPT ![e] = IF bad[e] /\ Verify THEN "failed" ELSE "verified"]
-    /\ UNCHANGED <<bad, gen, meta, disk, tracked, egen, esrc, old, dels>>
+    /\ UNCHANGED <<bad, gen, meta, disk, tracked, egen, esrc, dels>>
 
 \* The leader takes a failed verification: the shards are deleted.
 Reject(e) ==
@@ -118,14 +118,13 @@ Reject(e) ==
     /\ tracked' = [tracked EXCEPT ![e] = FALSE]
     /\ st' = [st EXCEPT ![e] = "done"]
     /\ dels' = dels \cup {<<s, Ec(e)>> : s \in Servers}
-    /\ UNCHANGED <<bad, gen, meta, disk, egen, esrc, old>>
+    /\ UNCHANGED <<bad, gen, meta, disk, egen, esrc>>
 
 Accept(e) ==
     /\ st[e] = "verified"
     /\ tracked[e]
     /\ tracked' = [tracked EXCEPT ![e] = ~Untrack]
     /\ st' = [st EXCEPT ![e] = "proposed"]
-    /\ old' = [old EXCEPT ![e] = IF meta = esrc[e] THEN RepLocs ELSE {}]
     /\ UNCHANGED <<bad, gen, meta, disk, egen, esrc, dels>>
 
 Commit(e) ==
@@ -133,10 +132,10 @@ Commit(e) ==
     /\ st' = [st EXCEPT ![e] = "done"]
     /\ IF Guarded => (gen = egen[e] /\ meta = esrc[e])
        THEN /\ meta' = Ec(e)
-            /\ dels' = dels \cup {<<s, esrc[e]>> : s \in old[e]}
+            /\ dels' = dels \cup {<<s, esrc[e]>> : s \in RepLocs}
        ELSE /\ dels' = dels \cup {<<s, Ec(e)>> : s \in Servers}
             /\ UNCHANGED meta
-    /\ UNCHANGED <<bad, gen, disk, tracked, egen, esrc, old>>
+    /\ UNCHANGED <<bad, gen, disk, tracked, egen, esrc>>
 
 \* A client publishes a new version.
 Overwrite ==
@@ -144,13 +143,13 @@ Overwrite ==
     /\ gen' = gen + 1
     /\ meta' = Rep(gen + 1)
     /\ disk' = [s \in Servers |-> IF s \in RepLocs THEN disk[s] \cup {Rep(gen + 1)} ELSE disk[s]]
-    /\ UNCHANGED <<bad, st, tracked, egen, esrc, old, dels>>
+    /\ UNCHANGED <<bad, st, tracked, egen, esrc, dels>>
 
 RunDelete(d) ==
     /\ d \in dels
     /\ disk' = [disk EXCEPT ![d[1]] = @ \ {d[2]}]
     /\ dels' = dels \ {d}
-    /\ UNCHANGED <<bad, gen, meta, st, tracked, egen, esrc, old>>
+    /\ UNCHANGED <<bad, gen, meta, st, tracked, egen, esrc>>
 
 Next ==
     \/ \E e \in Encodes :

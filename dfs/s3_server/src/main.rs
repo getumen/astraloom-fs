@@ -86,20 +86,10 @@ async fn main() -> anyhow::Result<()> {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
-    let master_addr =
-        std::env::var("MASTER_ADDR").unwrap_or_else(|_| "127.0.0.1:50051".to_string());
-    let config_servers_env = std::env::var("CONFIG_SERVERS").unwrap_or_default();
-    let config_servers: Vec<String> = config_servers_env
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .collect();
-
-    tracing::info!(
-        "Connecting to Master at {}, Config Servers: {:?}",
-        master_addr,
-        config_servers
-    );
+    // Addresses of some Masters of the cluster; the others are found from them.
+    let masters = std::env::var("MASTERS").unwrap_or_else(|_| "127.0.0.1:50051".to_string());
+    let masters: Vec<String> = masters.split(',').map(|m| m.trim().to_string()).collect();
+    tracing::info!("Looking for the Masters at {masters:?}");
 
     // The gateway's identity in the cluster (role client), from DFS_CA_CERT,
     // DFS_TLS_CERT and DFS_TLS_KEY.
@@ -107,13 +97,11 @@ async fn main() -> anyhow::Result<()> {
         dfs_common::security::ClusterTls::load(&dfs_common::security::TlsArgs::from_env()?)?;
     cluster_tls.spawn_reloader();
 
-    // The Client::new expects (master_addrs, config_server_addrs)
     let block_size = std::env::var("S3_BLOCK_SIZE_BYTES")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(dfs_client::DEFAULT_BLOCK_SIZE);
-    let client =
-        Client::new(vec![master_addr], config_servers, cluster_tls).with_block_size(block_size);
+    let client = Client::new(masters, cluster_tls).with_block_size(block_size);
 
     // Initialize Auth state
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());

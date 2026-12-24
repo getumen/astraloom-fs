@@ -1,14 +1,16 @@
 //! The Master's gRPC service on the key-value store. Every Master serves every
 //! request: it does what is needed in steps, at the leaders of the ranges.
 
+use super::blocks::{select_servers_rack_aware, ChunkServerStatus};
+use super::checks::{check_min_replicas, NO_SUCH_CONTAINER, TOO_FEW_REPLICAS};
 use super::keeper::Keeper;
+use super::placement::Known;
 use super::step::{Done, Step, Steps};
 use super::*;
 use crate::dfs::master_service_server::MasterService;
 use crate::dfs::*;
-use crate::master::{
-    check_min_replicas, select_servers_rack_aware, NO_SUCH_CONTAINER, TOO_FEW_REPLICAS,
-};
+
+use dfs_common::masters::{fence_id, MasterList as Listed, View as ListView};
 use raftstore::multi::node::MultiNode;
 use std::collections::BTreeMap;
 use tonic::{Request, Response, Status};
@@ -28,8 +30,9 @@ pub struct Service<T> {
     pub keeper: Arc<Keeper>,
     pub node_id: usize,
     pub address: String,
-    /// The name that the ChunkServers know all Masters by.
-    pub cluster: String,
+    pub masters: Arc<Known>,
+    /// See `Placement::dead_ms`.
+    pub dead_ms: u64,
     pub min_write_replicas: usize,
     /// Whether each block of a write has to outlive the loss of any one rack.
     pub survive_rack_loss: bool,
@@ -43,7 +46,8 @@ impl<T> Clone for Service<T> {
             keeper: self.keeper.clone(),
             node_id: self.node_id,
             address: self.address.clone(),
-            cluster: self.cluster.clone(),
+            masters: self.masters.clone(),
+            dead_ms: self.dead_ms,
             min_write_replicas: self.min_write_replicas,
             survive_rack_loss: self.survive_rack_loss,
         }
@@ -56,7 +60,7 @@ impl<T> Clone for Service<T> {
 fn outlives_a_rack(
     servers: &[String],
     readable: usize,
-    known: &HashMap<String, crate::master::ChunkServerStatus>,
+    known: &HashMap<String, ChunkServerStatus>,
 ) -> bool {
     let rack = |server: &String| {
         let status = known.get(server)?;
@@ -91,6 +95,11 @@ fn outcome(answer: Answer) -> (bool, String) {
 }
 
 impl<T: Steps + 'static> Service<T> {
+    fn cluster(&self) -> std::result::Result<u64, Status> {
+        let never = || Status::unavailable("This Master has not taken part yet");
+        self.masters.cluster().ok_or_else(never)
+    }
+
     async fn step(&self, step: Step) -> std::result::Result<Done, Status> {
         self.steps.run(step).await.map_err(unavailable)
     }
@@ -121,18 +130,31 @@ impl<T: Steps + 'static> Service<T> {
 
     /// Refuses a write with a replicated block whose copies are all in one rack.
     /// (An encoded one has all of its shards where `choose_servers` said.)
-    fn check_racks(&self, blocks: &[BlockReport]) -> std::result::Result<(), String> {
+    /// If that may only seem so, as this Master has not heard a server that has
+    /// a copy, it is no refusal: the client asks again, or another one.
+    fn check_racks(
+        &self,
+        blocks: &[BlockReport],
+    ) -> std::result::Result<std::result::Result<(), String>, Status> {
         if !self.survive_rack_loss {
-            return Ok(());
+            return Ok(Ok(()));
         }
         let state = self.keeper.state.lock().expect("Mutex poisoned");
         let mut copied = blocks.iter().filter(|b| b.shard_blake3.is_empty());
         match copied.find(|b| !outlives_a_rack(&b.locations, 1, &state.chunk_servers)) {
-            None => Ok(()),
-            Some(block) => Err(format!(
-                "{TOO_FEW_REPLICAS}: block {} has copies in one rack only: {:?}",
-                block.block_id, block.locations
-            )),
+            None => Ok(Ok(())),
+            Some(block) => {
+                let known = |l: &String| state.chunk_servers.contains_key(l);
+                if let Some(server) = block.locations.iter().find(|l| !known(l)) {
+                    return Err(Status::unavailable(format!(
+                        "This Master does not hear ChunkServer {server}"
+                    )));
+                }
+                Ok(Err(format!(
+                    "{TOO_FEW_REPLICAS}: block {} has copies in one rack only: {:?}",
+                    block.block_id, block.locations
+                )))
+            }
         }
     }
 
@@ -253,12 +275,6 @@ impl<T: Steps + 'static> Service<T> {
     }
 }
 
-fn gone<R>(what: &str) -> Reply<R> {
-    Err(Status::unimplemented(format!(
-        "{what}: this Master has ranges instead of shards"
-    )))
-}
-
 #[tonic::async_trait]
 impl<T: Steps + 'static> MasterService for Service<T> {
     async fn get_file_info(&self, req: Request<GetFileInfoRequest>) -> Reply<GetFileInfoResponse> {
@@ -289,7 +305,6 @@ impl<T: Steps + 'static> MasterService for Service<T> {
         Ok(Response::new(CreateFileResponse {
             success,
             error_message,
-            leader_hint: String::new(),
         }))
     }
 
@@ -326,11 +341,10 @@ impl<T: Steps + 'static> MasterService for Service<T> {
                 ..Default::default()
             }),
             chunk_server_addresses: locations,
-            leader_hint: String::new(),
             ec_data_shards: ec.0,
             ec_parity_shards: ec.1,
             master_term: TERM,
-            shard_id: self.cluster.clone(),
+            shard_id: fence_id(self.cluster()?),
         }))
     }
 
@@ -342,8 +356,10 @@ impl<T: Steps + 'static> MasterService for Service<T> {
         if req.writer_id.is_empty() {
             return Err(Status::invalid_argument("writer_id is required"));
         }
-        let copies = check_min_replicas(&req.blocks, self.min_write_replicas)
-            .and_then(|()| self.check_racks(&req.blocks));
+        let copies = match check_min_replicas(&req.blocks, self.min_write_replicas) {
+            Ok(()) => self.check_racks(&req.blocks)?,
+            few => few,
+        };
         let mut answer = match copies {
             Ok(()) => self.check_container(&req.container).await?,
             Err(e) => Err(e),
@@ -423,7 +439,6 @@ impl<T: Steps + 'static> MasterService for Service<T> {
         Ok(Response::new(UpdateAttributesResponse {
             success,
             error_message,
-            leader_hint: String::new(),
         }))
     }
 
@@ -441,7 +456,6 @@ impl<T: Steps + 'static> MasterService for Service<T> {
         Ok(Response::new(DeleteFileResponse {
             success,
             error_message,
-            leader_hint: String::new(),
         }))
     }
 
@@ -453,7 +467,6 @@ impl<T: Steps + 'static> MasterService for Service<T> {
         Ok(Response::new(RenameResponse {
             success,
             error_message,
-            ..Default::default()
         }))
     }
 
@@ -479,32 +492,29 @@ impl<T: Steps + 'static> MasterService for Service<T> {
         Ok(Response::new(ListStagedWritesResponse { writes }))
     }
 
-    async fn register_chunk_server(
-        &self,
-        _: Request<RegisterChunkServerRequest>,
-    ) -> Reply<RegisterChunkServerResponse> {
-        // The first heartbeat says all of it.
-        Ok(Response::new(RegisterChunkServerResponse { success: true }))
-    }
-
     async fn heartbeat(&self, req: Request<HeartbeatRequest>) -> Reply<HeartbeatResponse> {
+        let req = req.into_inner();
+        let cluster = self.cluster()?;
+        if req.cluster != cluster {
+            return Err(Status::failed_precondition(format!(
+                "ChunkServer {} is of cluster {:016x}, and this Master of {cluster:016x}",
+                req.chunk_server_address, req.cluster
+            )));
+        }
         let now = now_ms().map_err(|e| Status::internal(e.to_string()))?;
-        let heartbeat = self.keeper.heartbeat(&*self.steps, req.into_inner(), now);
+        let heartbeat = self.keeper.heartbeat(&*self.steps, req, now);
         Ok(Response::new(HeartbeatResponse {
-            success: true,
             commands: heartbeat.await,
             master_term: TERM,
-            shard_id: self.cluster.clone(),
+            cluster,
+            masters: self.masters.copy().map(list_message),
         }))
     }
 
-    async fn get_block_locations(
-        &self,
-        _: Request<GetBlockLocationsRequest>,
-    ) -> Reply<GetBlockLocationsResponse> {
-        // There is no index of blocks. A ChunkServer that asks has found a bad
-        // copy, and reports it; the healer then replaces it.
-        Ok(Response::new(GetBlockLocationsResponse::default()))
+    async fn list_masters(&self, _: Request<ListMastersRequest>) -> Reply<MasterList> {
+        let list = self.masters.copy().map(list_message);
+        let list = list.ok_or_else(|| Status::unavailable("There is no list of Masters yet"))?;
+        Ok(Response::new(list))
     }
 
     async fn report_bad_block(
@@ -529,36 +539,6 @@ impl<T: Steps + 'static> MasterService for Service<T> {
         Ok(Response::new(MoveBlockResponse {
             success: moved.is_ok(),
             error_message: moved.err().unwrap_or_default(),
-        }))
-    }
-
-    async fn get_safe_mode_status(
-        &self,
-        _: Request<GetSafeModeStatusRequest>,
-    ) -> Reply<GetSafeModeStatusResponse> {
-        let state = self.keeper.state.lock().expect("Mutex poisoned");
-        Ok(Response::new(GetSafeModeStatusResponse {
-            chunk_server_count: state.chunk_servers.len() as u32,
-            ..Default::default()
-        }))
-    }
-
-    async fn get_cluster_info(
-        &self,
-        _: Request<GetClusterInfoRequest>,
-    ) -> Reply<GetClusterInfoResponse> {
-        let ranges = self.node.status().await.map_err(unavailable)?;
-        let leads = ranges.iter().any(|r| r.leads);
-        Ok(Response::new(GetClusterInfoResponse {
-            node_id: self.node_id as u32,
-            role: if leads { "Leader" } else { "Follower" }.to_string(),
-            last_applied: ranges.iter().map(|r| r.applied as u64).sum(),
-            members: vec![ClusterMember {
-                server_id: self.node_id as u32,
-                address: self.address.clone(),
-                is_self: true,
-            }],
-            ..Default::default()
         }))
     }
 
@@ -598,8 +578,8 @@ impl<T: Steps + 'static> MasterService for Service<T> {
     }
 
     async fn list_nodes(&self, _: Request<ListNodesRequest>) -> Reply<ListNodesResponse> {
-        let Done::Nodes(nodes) = self.step(Step::Nodes).await? else {
-            return Err(Status::internal("no nodes"));
+        let Done::Nodes(Some(nodes)) = self.step(Step::Nodes).await? else {
+            return Err(Status::unavailable("No Master has written itself in yet"));
         };
         let node = |n: placement::Node| MasterNode {
             id: n.id as u64,
@@ -609,9 +589,11 @@ impl<T: Steps + 'static> MasterService for Service<T> {
             draining: n.draining,
             replicas: n.replicas as u64,
             leads: n.leads as u64,
+            address: n.address,
+            listed: n.listed,
         };
         Ok(Response::new(ListNodesResponse {
-            nodes: nodes.into_iter().map(node).collect(),
+            nodes: nodes.nodes.into_iter().map(node).collect(),
         }))
     }
 
@@ -624,65 +606,24 @@ impl<T: Steps + 'static> MasterService for Service<T> {
         }))
     }
 
-    async fn set_safe_mode(&self, _: Request<SetSafeModeRequest>) -> Reply<SetSafeModeResponse> {
-        gone("SetSafeMode")
+    async fn forget_node(&self, req: Request<ForgetNodeRequest>) -> Reply<ForgetNodeResponse> {
+        let forget = Step::ForgetNode {
+            node: req.into_inner().id as usize,
+            dead_ms: self.dead_ms,
+        };
+        let done = self.step(forget).await?;
+        Ok(Response::new(ForgetNodeResponse {
+            success: done == Done::Yes(true),
+        }))
     }
+}
 
-    async fn prepare_transaction(
-        &self,
-        _: Request<PrepareTransactionRequest>,
-    ) -> Reply<PrepareTransactionResponse> {
-        gone("PrepareTransaction")
-    }
-
-    async fn commit_transaction(
-        &self,
-        _: Request<CommitTransactionRequest>,
-    ) -> Reply<CommitTransactionResponse> {
-        gone("CommitTransaction")
-    }
-
-    async fn abort_transaction(
-        &self,
-        _: Request<AbortTransactionRequest>,
-    ) -> Reply<AbortTransactionResponse> {
-        gone("AbortTransaction")
-    }
-
-    async fn inquire_transaction(
-        &self,
-        _: Request<InquireTransactionRequest>,
-    ) -> Reply<InquireTransactionResponse> {
-        gone("InquireTransaction")
-    }
-
-    async fn add_raft_server(
-        &self,
-        _: Request<AddRaftServerRequest>,
-    ) -> Reply<AddRaftServerResponse> {
-        gone("AddRaftServer")
-    }
-
-    async fn remove_raft_server(
-        &self,
-        _: Request<RemoveRaftServerRequest>,
-    ) -> Reply<RemoveRaftServerResponse> {
-        gone("RemoveRaftServer")
-    }
-
-    async fn split_range(&self, _: Request<SplitRangeRequest>) -> Reply<SplitRangeResponse> {
-        gone("SplitRange")
-    }
-
-    async fn receive_range(&self, _: Request<ReceiveRangeRequest>) -> Reply<ReceiveRangeResponse> {
-        gone("ReceiveRange")
-    }
-
-    async fn initiate_shuffle(
-        &self,
-        _: Request<InitiateShuffleRequest>,
-    ) -> Reply<InitiateShuffleResponse> {
-        gone("InitiateShuffle")
+fn list_message(list: ListView<Listed>) -> MasterList {
+    let master = |(id, address)| ListedMaster { id, address };
+    MasterList {
+        cluster: list.cluster,
+        number: list.number,
+        masters: list.list.into_iter().map(master).collect(),
     }
 }
 
@@ -696,7 +637,6 @@ fn version(answer: &Answer) -> Option<FileMetadata> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::master::ChunkServerStatus;
 
     #[test]
     fn copies_have_to_outlive_a_rack() {

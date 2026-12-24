@@ -124,7 +124,7 @@ pub(crate) mod dfs_metaserver_errors {
 
 /// The marker whose existence makes `bucket` exist. Writes to the bucket
 /// name it as their container, so none is published once it is deleted
-/// (formal/tla/BucketDelete.tla).
+/// (formal/tla/BucketClose.tla).
 /// The answer to an object request that names a reserved key.
 pub(crate) fn reserved_key(resource: &str) -> Response {
     error(

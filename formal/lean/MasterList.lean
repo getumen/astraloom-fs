@@ -420,3 +420,52 @@ end MasterList
 #print axioms MasterList.asks_all
 #print axioms MasterList.asks_nobody_twice
 #print axioms MasterList.asks_the_list_first
+
+/-! ## The table for the comparison with masters.rs -/
+open MasterList
+
+def bit (b : Bool) : String := if b then "1" else "0"
+def text (r : Record) : String := s!"{r.disk} {r.address} {bit r.listed}"
+
+/-- All lists of these names, by length and then in their order. -/
+def lists (names : List Address) : Nat → List (List Address)
+  | 0 => [[]]
+  | n + 1 =>
+    let shorter := lists names n
+    shorter ++ (shorter.filter (·.length = n)).flatMap fun l => names.map fun a => l ++ [a]
+
+def table : Array String := Id.run do
+  let mut out := #[]
+  let bools := [false, true]
+  let mut records : List (Option Record) := [none]
+  for disk in [1, 2] do
+    for address in ["a", "b"] do
+      for listed in bools do
+        records := records ++ [some ⟨disk, address, listed⟩]
+  for number in [0, 7] do
+    for known in records do
+      let m : Metadata := ⟨number, fun id => if id = 1 then known else none⟩
+      let was := (known.map text).getD "none"
+      let made := fun w =>
+        let (m', taken) := m.write w
+        if taken then s!"{m'.number} {((m'.records 1).map text).getD "none"}" else "refused"
+      for disk in [1, 2] do
+        for address in ["a", "b"] do
+          out := out.push
+            s!"write {number} {was}: alive {disk} {address}: {made (.alive 1 disk address)}"
+      for silent in bools do
+        out := out.push s!"write {number} {was}: forget {bit silent}: {made (.forget 1 silent)}"
+  for held in [0:10] do
+    for heard in [0:9] do
+      let was := if held = 0 then none else some (View.mk ((held - 1) / 3) ((held - 1) % 3) "held")
+      match adopt was ⟨heard / 3, heard % 3, "heard"⟩ with
+      | some now => out := out.push s!"adopt {held} {heard}: {now.cluster} {now.number} {now.list}"
+      | none => out := out.push s!"adopt {held} {heard}: nothing"
+  for held in lists ["a", "b", "c"] 3 do
+    for seeds in lists ["a", "b", "d"] 2 do
+      let show_ := String.intercalate ","
+      out := out.push s!"targets [{show_ held}] [{show_ seeds}]: {show_ (targets held seeds)}"
+  return out
+
+def main (args : List String) : IO Unit :=
+  IO.FS.writeFile args.head! (String.join (table.toList.map (· ++ "\n")))

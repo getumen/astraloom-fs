@@ -58,16 +58,16 @@ tls.key): (list . "master").
 {{- end }}
 
 {{/*
-Comma-separated list of all Config Server pod addresses so clients and masters
-can discover the Raft leader across multi-replica Config Server clusters.
+Comma-separated addresses of the Masters that this release has. ChunkServers and
+the gateway start with them, and learn from any of them which there are.
 */}}
-{{- define "rust-hadoop.configServers" -}}
+{{- define "rust-hadoop.masters" -}}
 {{- $fullname := include "rust-hadoop.fullname" . -}}
-{{- $port := .Values.configserver.port -}}
-{{- $count := int .Values.configserver.replicaCount -}}
+{{- $port := .Values.metaserver.port -}}
+{{- $count := int .Values.metaserver.replicaCount -}}
 {{- $addrs := list -}}
 {{- range $i := until $count -}}
-{{- $addrs = append $addrs (printf "%s-configserver-%d.%s-configserver-headless:%v" $fullname $i $fullname $port) -}}
+{{- $addrs = append $addrs (printf "%s-metaserver-%d.%s-metaserver-headless:%v" $fullname $i $fullname $port) -}}
 {{- end -}}
 {{- join "," $addrs -}}
 {{- end }}

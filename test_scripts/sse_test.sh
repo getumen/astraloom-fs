@@ -54,7 +54,7 @@ echo "✓ Content matches after SSE round-trip"
 # Positive control: a file written directly through the DFS client (bypassing the S3
 # gateway, which encrypts every object when a master key is set) must be found in
 # plaintext, which proves the scan actually covers where blocks are stored.
-CHUNKSERVERS="dfs-chunkserver1-shard1 dfs-chunkserver1-shard2 dfs-chunkserver-extra dfs-chunkserver-extra2"
+CHUNKSERVERS="dfs-chunkserver1 dfs-chunkserver2 dfs-chunkserver-extra dfs-chunkserver-extra2"
 found_on_disk() {
     local needle=$1 cs
     for cs in $CHUNKSERVERS; do
@@ -65,8 +65,8 @@ found_on_disk() {
     return 1
 }
 PLAIN_CONTENT="plain-control-$(date +%s)-$$"
-docker exec dfs-chunkserver1-shard1 sh -c \
-    "printf '%s\n' '$PLAIN_CONTENT' > /tmp/plain-control.txt && /app/dfs_cli --config-servers config-server:50050 put /tmp/plain-control.txt /sse-plain-control.txt" \
+docker exec dfs-chunkserver1 sh -c \
+    "printf '%s\n' '$PLAIN_CONTENT' > /tmp/plain-control.txt && /app/dfs_cli put /tmp/plain-control.txt /sse-plain-control.txt" \
     >/dev/null 2>&1 || { echo "FAIL: could not write the plaintext control file"; exit 1; }
 sleep 2
 if ! found_on_disk "$PLAIN_CONTENT"; then

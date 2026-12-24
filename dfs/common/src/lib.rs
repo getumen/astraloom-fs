@@ -54,6 +54,6 @@ pub mod auth;
 pub mod erasure;
 pub mod ids;
 pub mod integrity;
+pub mod masters;
 pub mod security;
-pub mod sharding;
 pub mod shutdown;

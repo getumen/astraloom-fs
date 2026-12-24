@@ -7,12 +7,13 @@ use std::path::PathBuf;
 use tonic::{Request, Response, Status};
 use tracing::Instrument;
 
+use crate::bad_blocks::BadBlocks;
 use crate::fence::{DiskWrite, Refusal, WriteOutcome};
 use crate::shard_fences::ShardFences;
 use dfs_common::ids;
 use dfs_common::integrity::{self, Hash};
+use dfs_common::masters::Masters;
 use dfs_common::security::{ClusterTls, Role};
-use dfs_common::sharding::ShardMap;
 use lru::LruCache;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
@@ -41,17 +42,13 @@ struct CachedBlock {
 pub struct MyChunkServer {
     storage_dir: PathBuf,
     cold_storage_dir: Option<PathBuf>, // None = tiering disabled
-    config_server_addrs: Vec<String>,
-    /// The Config Server that last answered the shard map, asked first.
-    config_leader: Arc<Mutex<Option<String>>>,
-    pub shard_map: Arc<Mutex<ShardMap>>,
+    masters: Arc<Masters>,
     // LRU cache for frequently accessed blocks
     // Cache size is in number of blocks (not bytes)
     block_cache: Arc<Mutex<LruCache<String, CachedBlock>>>,
     /// This ChunkServer's identity for mutual TLS with the rest of the cluster.
     tls: ClusterTls,
-    /// Corrupted block IDs detected by the scrubber, waiting to be reported to Master.
-    pub pending_bad_blocks: Arc<Mutex<Vec<String>>>,
+    bad_blocks: Arc<Mutex<BadBlocks>>,
     /// Copies created on a Master's command, keyed by that Master's address,
     /// waiting to be reported in the next heartbeat to it.
     /// ENCODE_EC reports awaiting the next heartbeat, by Master address.
@@ -107,7 +104,7 @@ impl MyChunkServer {
     pub fn new(
         storage_dir: PathBuf,
         cold_storage_dir: Option<PathBuf>,
-        config_server_addrs: Vec<String>,
+        seeds: Vec<String>,
         tls: ClusterTls,
     ) -> Self {
         fs::create_dir_all(&storage_dir).expect("Failed to create storage directory");
@@ -120,9 +117,6 @@ impl MyChunkServer {
         }
         recover_names(&storage_dir, cold_storage_dir.as_deref())
             .expect("Failed to recover the names of the copies");
-
-        // Filled from the Config Servers.
-        let shard_map = Arc::new(Mutex::new(ShardMap::new()));
 
         // Initialize block cache with capacity for 100 blocks
         // This can be made configurable via environment variable
@@ -143,12 +137,10 @@ impl MyChunkServer {
         MyChunkServer {
             storage_dir,
             cold_storage_dir,
-            config_server_addrs,
-            config_leader: Arc::new(Mutex::new(None)),
-            shard_map,
+            masters: Arc::new(Masters::new(seeds)),
             block_cache,
             tls,
-            pending_bad_blocks: Arc::new(Mutex::new(Vec::new())),
+            bad_blocks: Default::default(),
             pending_replica_reports: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pending_deleted_blocks: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pending_absent_blocks: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -191,6 +183,19 @@ impl MyChunkServer {
         server: Role,
     ) -> anyhow::Result<tonic::transport::Channel> {
         self.tls.connect(addr, server).await
+    }
+
+    /// The address the Masters know this server by.
+    pub fn advertised(&self) -> &str {
+        &self.advertise_addr
+    }
+
+    pub fn masters(&self) -> &Masters {
+        &self.masters
+    }
+
+    pub fn bad_blocks(&self) -> std::sync::MutexGuard<'_, BadBlocks> {
+        self.bad_blocks.lock().expect("Mutex poisoned")
     }
 
     pub fn tls(&self) -> &ClusterTls {
@@ -437,6 +442,7 @@ impl MyChunkServer {
         if let Ok(mut cache) = self.block_cache.lock() {
             cache.pop(block_id);
         }
+        self.bad_blocks().ended(block_id);
         let (names, id) = (self.storage_dir.clone(), block_id.to_string());
         let mut paths = vec![
             self.storage_dir.join(block_id),
@@ -486,79 +492,6 @@ impl MyChunkServer {
         })
         .await
         .map_err(|e| std::io::Error::other(e.to_string()))?
-    }
-
-    /// Fetches the shard map from the Config Server leader: the one that
-    /// answered last first, then the others; a follower's "Not Leader|addr"
-    /// refusal sends the request to the leader it names next.
-    pub async fn refresh_shard_map(&self) -> Result<(), String> {
-        let mut order: std::collections::VecDeque<String> = self
-            .config_leader
-            .lock()
-            .unwrap()
-            .iter()
-            .chain(self.config_server_addrs.iter())
-            .cloned()
-            .collect();
-        let mut tried = std::collections::HashSet::new();
-        while let Some(config_addr) = order.pop_front() {
-            if !tried.insert(config_addr.clone()) {
-                continue;
-            }
-            let config_addr = &config_addr;
-            use crate::dfs::config_service_client::ConfigServiceClient;
-            match self.connect_endpoint(config_addr, Role::ConfigServer).await {
-                Ok(channel) => {
-                    let mut client = ConfigServiceClient::new(channel);
-                    let request = tonic::Request::new(crate::dfs::FetchShardMapRequest {});
-                    match client.fetch_shard_map(request).await {
-                        Ok(response) => {
-                            let resp = response.into_inner();
-                            let num_shards = resp.shards.len();
-                            let peers = resp
-                                .shards
-                                .into_iter()
-                                .map(|(id, p)| (id, p.peers))
-                                .collect();
-                            let new_map = ShardMap::from_parts(
-                                resp.range_starts.into_iter().collect(),
-                                peers,
-                            )
-                            .map_err(|e| format!("Invalid shard map: {}", e))?;
-                            let mut shard_map = self.shard_map.lock().unwrap();
-                            *shard_map = new_map;
-                            let num_masters = shard_map.get_all_masters().len();
-                            tracing::debug!(
-                                "Refreshed shard map: {} shards, {} total masters found",
-                                num_shards,
-                                num_masters
-                            );
-                            *self.config_leader.lock().unwrap() = Some(config_addr.clone());
-                            return Ok(());
-                        }
-                        Err(e) => match not_leader_hint(&e) {
-                            Some(leader) => {
-                                tracing::debug!(
-                                    "Config Server {} is not the leader; asking {}",
-                                    config_addr,
-                                    leader
-                                );
-                                order.push_front(leader);
-                            }
-                            None => tracing::warn!(
-                                "Failed to fetch shard map from {}: {}",
-                                config_addr,
-                                e
-                            ),
-                        },
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to connect to config server {}: {}", config_addr, e)
-                }
-            }
-        }
-        Err("Failed to refresh shard map from any config server".to_string())
     }
 
     /// The hash file of `data`: its BLAKE3, then its outboard (the chaining
@@ -653,21 +586,9 @@ impl MyChunkServer {
         }
     }
 
-    /// Replaces the local copy of `block_id`, found corrupt, by `data`, which
-    /// must have the BLAKE3 the Master recorded for the block (`expected`):
-    /// a repair restores a sealed block's bytes, it never changes them.
-    ///
-    /// It is not fenced: it runs on this server's own finding, not on a
-    /// Master's command, and has no term. It needs none: it writes only the
-    /// recorded bytes of a block this server holds, and under the block's
-    /// lock it checks that it still does, so it cannot bring back a block a
-    /// DELETE removed (DELETE takes the same lock) or create one.
-    async fn repair(&self, block_id: &str, data: Vec<u8>, expected: &Hash) -> Result<(), String> {
-        let _block = self.block_lock(block_id).lock().await;
-        self.replace_block(block_id, data, expected).await
-    }
-
-    /// `repair`, by a caller that holds the block's lock.
+    /// Restores the bytes of a block this server holds. `data` must have the
+    /// BLAKE3 the Master recorded (`expected`). The caller holds the block's
+    /// lock, so this cannot bring back a block that a DELETE removed.
     async fn replace_block(
         &self,
         block_id: &str,
@@ -791,10 +712,7 @@ impl MyChunkServer {
                 cache.pop(block_id);
             }
             if replace {
-                self.pending_bad_blocks
-                    .lock()
-                    .expect("Mutex poisoned")
-                    .retain(|b| b != block_id);
+                self.bad_blocks().ended(block_id);
             }
         }
         Ok((outcome, actual))
@@ -955,25 +873,12 @@ impl MyChunkServer {
     }
 
     /// The local copy of `block_id` failed verification: report it to the
-    /// Masters in the next heartbeat (they schedule a good copy elsewhere)
-    /// and try to repair it from another replica.
+    /// Masters in the next heartbeat, which schedule a good copy.
     fn corrupt(&self, block_id: &str) {
         if let Ok(mut cache) = self.block_cache.lock() {
             cache.pop(block_id);
         }
-        {
-            let mut pending = self.pending_bad_blocks.lock().expect("Mutex poisoned");
-            if !pending.iter().any(|b| b == block_id) {
-                pending.push(block_id.to_string());
-            }
-        }
-        let server = self.clone();
-        let block_id = block_id.to_string();
-        tokio::spawn(async move {
-            if let Err(e) = server.recover_block(&block_id).await {
-                tracing::warn!("Recovery of block {} failed: {}", block_id, e);
-            }
-        });
+        self.bad_blocks().found(block_id);
     }
 
     /// VERIFY: checks the local copy of `block_id` against the BLAKE3 the
@@ -1006,127 +911,6 @@ impl MyChunkServer {
                 Ok(false)
             }
         }
-    }
-
-    /// Where to look for a good copy of a block listed on `locations`.
-    fn repair_sources(&self, locations: Vec<String>) -> Vec<String> {
-        locations
-            .into_iter()
-            .filter(|l| *l != self.advertise_addr)
-            .collect()
-    }
-
-    async fn recover_block(&self, block_id: &str) -> Result<(), String> {
-        ids::check_block_id(block_id)?;
-        tracing::info!(
-            "Attempting to recover block {} from healthy replica",
-            block_id
-        );
-
-        // 1. Query Master for block locations and the block's BLAKE3
-        let mut locations = Vec::new();
-        let mut expected = Vec::new();
-        let masters = {
-            let shard_map = self.shard_map.lock().unwrap();
-            shard_map.get_all_masters()
-        };
-
-        for master_addr in masters {
-            match self.connect_endpoint(&master_addr, Role::Master).await {
-                Ok(channel) => {
-                    let mut client =
-                        crate::dfs::master_service_client::MasterServiceClient::new(channel);
-                    let request = tonic::Request::new(crate::dfs::GetBlockLocationsRequest {
-                        block_id: block_id.to_string(),
-                    });
-
-                    match client.get_block_locations(request).await {
-                        Ok(response) => {
-                            let resp = response.into_inner();
-                            if resp.found {
-                                locations = resp.locations;
-                                expected = resp.blake3;
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            tracing::error!(
-                                "Failed to get block locations from {}: {}",
-                                master_addr,
-                                e
-                            );
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::error!("Failed to connect to master {}: {}", master_addr, e);
-                }
-            }
-        }
-
-        if locations.is_empty() {
-            return Err("No replica locations found for block".to_string());
-        }
-        // The shards of an EC block differ from each other: the Master
-        // reconstructs a corrupt one (RECONSTRUCT_EC_SHARD).
-        let Some(expected) = integrity::parse(&expected) else {
-            return Err("not a replicated block: left to the Master's healer".to_string());
-        };
-
-        // 2. Try to fetch from each replica (excluding ourselves)
-        for location in self.repair_sources(locations) {
-            tracing::info!("Trying to fetch block {} from {}", block_id, location);
-
-            match self.connect_endpoint(&location, Role::ChunkServer).await {
-                Ok(channel) => {
-                    let mut client =
-                        crate::dfs::chunk_server_service_client::ChunkServerServiceClient::new(
-                            channel,
-                        )
-                        .max_decoding_message_size(MAX_GRPC_MESSAGE_SIZE);
-                    let request = tonic::Request::new(crate::dfs::ReadBlockRequest {
-                        block_id: block_id.to_string(),
-                        offset: 0,
-                        length: 0, // Read entire block
-                    });
-
-                    match client.read_block(request).await {
-                        Ok(response) => {
-                            let data = response.into_inner().data;
-
-                            // 3. Verify the fetched data against the Master's BLAKE3
-                            if integrity::hash(&data) == expected {
-                                // 4. Replace corrupted block
-                                if let Err(e) = self.repair(block_id, data, &expected).await {
-                                    tracing::error!("Failed to write recovered block: {}", e);
-                                    continue;
-                                }
-
-                                tracing::info!(
-                                    "Successfully recovered block {} from {}",
-                                    block_id,
-                                    location
-                                );
-                                return Ok(());
-                            } else {
-                                tracing::error!(
-                                    "Fetched block from {} is also corrupted",
-                                    location
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            tracing::error!("Failed to read block from {}: {}", location, e);
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::error!("Failed to connect to {}: {}", location, e);
-                }
-            }
-        }
-
-        Err("Failed to recover block from any replica".to_string())
     }
 
     /// Copies `block_id` to `target_addr` for a Master's REPLICATE command
@@ -1626,15 +1410,6 @@ impl MyChunkServer {
             tracing::info!("Background block scrubber finished.");
         }
     }
-}
-
-/// The leader a Config Server's "Not Leader|addr" refusal names, if any.
-fn not_leader_hint(status: &tonic::Status) -> Option<String> {
-    if status.code() != tonic::Code::FailedPrecondition {
-        return None;
-    }
-    let addr = status.message().strip_prefix("Not Leader|")?.trim();
-    (!addr.is_empty()).then(|| addr.to_string())
 }
 
 /// Holds a reader to a rate: after each read it sleeps until the bytes read
@@ -2622,7 +2397,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code(), tonic::Code::DataLoss);
         assert_eq!(
-            server.pending_bad_blocks.lock().unwrap().as_slice(),
+            server.bad_blocks().all(),
             ["00000000-0000-4000-8000-000000000102".to_string()],
             "the corrupt copy is reported to the Masters"
         );
@@ -2699,11 +2474,11 @@ mod tests {
         write_local(&server, good, &data).await;
         write_local(&server, other, b"other bytes").await;
         assert_eq!(server.verify_copy(good, &root).await, Ok(true));
-        assert!(server.pending_bad_blocks.lock().unwrap().is_empty());
+        assert!(server.bad_blocks().all().is_empty());
         assert_eq!(server.verify_copy(other, &root).await, Ok(false));
         assert_eq!(server.verify_copy(missing, &root).await, Ok(false));
         assert_eq!(
-            server.pending_bad_blocks.lock().unwrap().as_slice(),
+            server.bad_blocks().all(),
             [other.to_string(), missing.to_string()]
         );
         assert!(server.verify_copy(good, &[]).await.is_err(), "no hash");
@@ -2858,19 +2633,6 @@ mod tests {
             .into_inner();
         assert!(resp.success && resp.downstream.is_empty());
         assert_eq!(resp.replicas_written, 1);
-    }
-
-    /// A server that repairs its copy asks every other listed server, and
-    /// not itself, also when one address is the start of another.
-    #[tokio::test]
-    async fn a_repair_asks_the_other_servers() {
-        let dir = tempdir().unwrap();
-        let server = make_test_server(dir.path()).advertised_as("cs1:50052");
-        let listed = ["cs1:50052", "cs11:50052", "cs2:50052"].map(String::from);
-        assert_eq!(
-            server.repair_sources(listed.to_vec()),
-            ["cs11:50052", "cs2:50052"]
-        );
     }
 
     /// CHECK names the blocks that are not there, in either tier, once, to
@@ -3107,48 +2869,6 @@ mod tests {
             .expect("the winner's hash file is the one installed");
     }
 
-    /// A repair runs under the block's lock and only for a block the server
-    /// still holds: it cannot bring back a block a DELETE removed.
-    #[tokio::test]
-    async fn a_repair_does_not_bring_back_a_deleted_block() {
-        let dir = tempdir().unwrap();
-        let server = make_test_server(dir.path());
-        server.observe_master_term("shard-1", 2).await;
-        let id = "00000000-0000-4000-8000-000000000301";
-        let data = make_test_data(G + 1);
-        write_local(&server, id, &data).await;
-        let lock = server.block_lock(id).lock().await;
-        let repair = {
-            let server = server.clone();
-            let data = data.clone();
-            let root = integrity::hash(&data);
-            tokio::spawn(async move { server.repair(id, data, &root).await })
-        };
-        let delete = {
-            let server = server.clone();
-            tokio::spawn(async move { server.delete_block("shard-1", 2, id).await })
-        };
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert!(!repair.is_finished() && !delete.is_finished(), "both wait");
-        drop(lock);
-        let (repair, delete) = (repair.await.unwrap(), delete.await.unwrap().unwrap());
-        assert!(delete);
-        if repair.is_err() {
-            assert!(
-                !server.holds(id),
-                "the delete came first: nothing is repaired"
-            );
-        }
-        // Whichever ran first, the block is deleted in the end.
-        assert!(!server.holds(id));
-        assert!(server
-            .repair(id, data.clone(), &integrity::hash(&data))
-            .await
-            .unwrap_err()
-            .contains("gone"));
-        assert!(!server.holds(id));
-    }
-
     /// A REPLICATE (restore) to a block the server holds keeps a good copy,
     /// and replaces a corrupt one (junk, even consistent with its own hash
     /// file) only with data that has the recorded BLAKE3, under the fence.
@@ -3292,43 +3012,6 @@ mod tests {
         );
         assert_eq!(server.fences.current("shard-1"), 3);
         assert!(server.scrub(None).is_empty());
-    }
-
-    /// A repair replaces a corrupt copy only with the recorded bytes.
-    #[tokio::test]
-    async fn a_repair_restores_only_the_recorded_bytes() {
-        let dir = tempdir().unwrap();
-        let server = make_test_server(dir.path());
-        let data = make_test_data(2 * G);
-        let root = integrity::hash(&data);
-        write_local(&server, "00000000-0000-4000-8000-000000000101", &data).await;
-        std::fs::write(
-            dir.path().join("00000000-0000-4000-8000-000000000101"),
-            b"garbage",
-        )
-        .unwrap();
-        assert!(server
-            .repair(
-                "00000000-0000-4000-8000-000000000101",
-                b"other".to_vec(),
-                &root
-            )
-            .await
-            .is_err());
-        assert_eq!(
-            std::fs::read(dir.path().join("00000000-0000-4000-8000-000000000101")).unwrap(),
-            b"garbage"
-        );
-        server
-            .repair("00000000-0000-4000-8000-000000000101", data.clone(), &root)
-            .await
-            .unwrap();
-        assert_eq!(
-            server
-                .read_verified("00000000-0000-4000-8000-000000000101")
-                .unwrap(),
-            (data, root)
-        );
     }
 
     #[tokio::test]
@@ -3745,7 +3428,6 @@ mod tests {
                 )
                 .await
                 .is_err());
-            assert!(server.recover_block(id).await.is_err());
         }
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
@@ -3822,111 +3504,6 @@ mod tests {
         again(4).await.unwrap();
         assert_eq!(copy_name::read(dir.path(), id).unwrap(), 4);
         assert!(again(2).await.is_err());
-    }
-
-    /// A Config Server that answers FetchShardMap as the leader, or refuses
-    /// it naming `leader`; counts the requests.
-    struct FakeConfig {
-        leader: Option<String>,
-        calls: Arc<std::sync::atomic::AtomicUsize>,
-    }
-
-    #[tonic::async_trait]
-    impl crate::dfs::config_service_server::ConfigService for FakeConfig {
-        async fn fetch_shard_map(
-            &self,
-            _: tonic::Request<crate::dfs::FetchShardMapRequest>,
-        ) -> Result<tonic::Response<crate::dfs::FetchShardMapResponse>, Status> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            match &self.leader {
-                Some(leader) => Err(Status::failed_precondition(format!(
-                    "Not Leader|{}",
-                    leader
-                ))),
-                None => Ok(tonic::Response::new(Default::default())),
-            }
-        }
-        async fn register_master(
-            &self,
-            _: tonic::Request<crate::dfs::RegisterMasterRequest>,
-        ) -> Result<tonic::Response<crate::dfs::RegisterMasterResponse>, Status> {
-            Err(Status::unimplemented(""))
-        }
-        async fn shard_heartbeat(
-            &self,
-            _: tonic::Request<crate::dfs::ShardHeartbeatRequest>,
-        ) -> Result<tonic::Response<crate::dfs::ShardHeartbeatResponse>, Status> {
-            Err(Status::unimplemented(""))
-        }
-        async fn begin_split(
-            &self,
-            _: tonic::Request<crate::dfs::BeginSplitRequest>,
-        ) -> Result<tonic::Response<crate::dfs::BeginSplitResponse>, Status> {
-            Err(Status::unimplemented(""))
-        }
-        async fn decide_split(
-            &self,
-            _: tonic::Request<crate::dfs::DecideSplitRequest>,
-        ) -> Result<tonic::Response<crate::dfs::DecideSplitResponse>, Status> {
-            Err(Status::unimplemented(""))
-        }
-        async fn get_split(
-            &self,
-            _: tonic::Request<crate::dfs::GetSplitRequest>,
-        ) -> Result<tonic::Response<crate::dfs::GetSplitResponse>, Status> {
-            Err(Status::unimplemented(""))
-        }
-    }
-
-    async fn serve_config(fake: FakeConfig, tls: ClusterTls) -> String {
-        use crate::dfs::config_service_server::ConfigServiceServer;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let incoming = tls.grpc_incoming(listener).unwrap();
-        tokio::spawn(
-            tls.grpc_server()
-                .add_service(ConfigServiceServer::new(fake))
-                .serve_with_incoming(incoming),
-        );
-        addr.to_string()
-    }
-
-    /// A follower's "Not Leader|addr" sends the request to the leader it
-    /// names, even one the ChunkServer was not given, and the next refresh
-    /// asks that leader first: the follower is asked once.
-    #[tokio::test]
-    async fn the_shard_map_is_fetched_from_the_config_leader() {
-        let pki = dfs_common::security::test_certs::TestPki::new();
-        let count = || Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (to_leader, to_follower) = (count(), count());
-        let leader = serve_config(
-            FakeConfig {
-                leader: None,
-                calls: to_leader.clone(),
-            },
-            pki.tls(&[Role::ConfigServer]),
-        )
-        .await;
-        let follower = serve_config(
-            FakeConfig {
-                leader: Some(leader),
-                calls: to_follower.clone(),
-            },
-            pki.tls(&[Role::ConfigServer]),
-        )
-        .await;
-        let dir = tempdir().unwrap();
-        let server = MyChunkServer::new(
-            dir.path().to_path_buf(),
-            None,
-            vec![follower],
-            pki.tls(&[Role::ChunkServer]),
-        );
-        server.refresh_shard_map().await.unwrap();
-        server.refresh_shard_map().await.unwrap();
-        use std::sync::atomic::Ordering::SeqCst;
-        assert_eq!(to_follower.load(SeqCst), 1);
-        assert_eq!(to_leader.load(SeqCst), 2);
     }
 
     /// With a rate, a scrub takes at least the bytes read / the rate.

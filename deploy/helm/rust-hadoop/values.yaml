@@ -11,11 +11,11 @@ image:
 # Mutual TLS for every internal connection (required: the servers do not start
 # without it). Each role has a Secret with ca.crt (the cluster CA), tls.crt and
 # tls.key, the layout cert-manager writes. A certificate grants its role by a
-# subjectAltName DNS name: master.dfs.internal, config.dfs.internal,
+# subjectAltName DNS name: master.dfs.internal,
 # chunkserver.dfs.internal, client.dfs.internal (the S3 gateway) or
 # admin.dfs.internal (dfs_cli). See docs/internal_tls.md.
 tls:
-  # Secret names by role (master, config, chunkserver, client); the default is
+  # Secret names by role (master, chunkserver, client); the default is
   # <fullname>-tls-<role>.
   secrets: {}
   # Issue the Secrets with cert-manager. Disabled: create them yourself.
@@ -40,25 +40,6 @@ tls:
     renewBefore: 360h  # 15 days
     caDuration: 87600h # 10 years, for the chart's own CA
 
-# Config Server - tells clients and ChunkServers where the Masters are
-configserver:
-  replicaCount: 1
-  port: 50050
-  httpPort: 8080
-  storage:
-    size: 1Gi
-    mountPath: /data
-    # StorageClass for persistent volumes (leave empty for default)
-    # For Rancher Desktop, use "local-path" (default provisioner)
-    storageClassName: ""
-  resources:
-    requests:
-      cpu: "100m"      # 0.1 CPU core - ShardMap management is lightweight
-      memory: "256Mi"  # 256 MB - Small metadata storage
-    limits:
-      cpu: "500m"      # 0.5 CPU core burst capacity
-      memory: "512Mi"  # 512 MB max memory
-
 # Masters. The metadata is in ranges, each on three of them
 # (docs/multi_raft.md). More Masters get ranges by themselves.
 metaserver:
@@ -75,8 +56,6 @@ metaserver:
   versionKeepSeconds: 604800
   port: 50051
   httpPort: 8080
-  # The name that the Masters have together.
-  shardId: "masters"
   # The fewest ChunkServers that must acknowledge each block of a write (1 to
   # 3). See REPLICATION.md.
   minWriteReplicas: 2

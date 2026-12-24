@@ -6,7 +6,7 @@ Runs the Helm chart on the single-node Kubernetes cluster of [Rancher Desktop](h
 
 - Rancher Desktop with Kubernetes enabled and the **dockerd (moby)** container engine, so that images built with `docker build` are visible to Kubernetes without a registry. With the containerd engine, build with `nerdctl --namespace k8s.io build -t rust-hadoop:latest .` instead.
 - `kubectl`, `helm`, and the AWS CLI for the S3 steps.
-- Enough VM memory: with the settings below the pods request about 1.7 GiB and are limited to 3.5 GiB in total.
+- Enough VM memory: with the settings below the pods request about 1.6 GiB and are limited to 3.5 GiB in total.
 
 ## Deploy
 
@@ -17,7 +17,7 @@ docker build -t rust-hadoop:latest .
 
 # certificates for mutual TLS inside the cluster (see DEPLOYMENT.md, Certificates)
 bash test_scripts/generate_certs.sh
-for role in master config chunkserver client; do
+for role in master chunkserver client; do
   kubectl create secret generic rust-hadoop-tls-$role \
     --from-file=ca.crt=certs/ca.crt --from-file=tls.crt=certs/$role.crt --from-file=tls.key=certs/$role.key
 done
@@ -27,7 +27,6 @@ helm install rust-hadoop ./deploy/helm/rust-hadoop \
   --set s3server.auth.accessKey=admin --set s3server.auth.secretKey=$S3_SECRET_KEY \
   --set s3server.sse.masterKey=$SSE_MASTER_KEY \
   --set monitoring.enabled=false \
-  --set configserver.storage.storageClassName=local-path \
   --set metaserver.storage.storageClassName=local-path \
   --set chunkserver.storage.storageClassName=local-path \
   --set chunkserver.replicaCount=3
@@ -44,7 +43,6 @@ NAME                                  READY   STATUS
 rust-hadoop-chunkserver-0             1/1     Running
 rust-hadoop-chunkserver-1             1/1     Running
 rust-hadoop-chunkserver-2             1/1     Running
-rust-hadoop-configserver-0            1/1     Running
 rust-hadoop-metaserver-0              1/1     Running
 rust-hadoop-metaserver-1              1/1     Running
 rust-hadoop-metaserver-2              1/1     Running
@@ -77,7 +75,7 @@ for f in ca.crt admin.crt admin.key; do
 done
 kubectl exec rust-hadoop-metaserver-0 -- env DFS_CA_CERT=/tmp/ca.crt \
   DFS_TLS_CERT=/tmp/admin.crt DFS_TLS_KEY=/tmp/admin.key \
-  /app/dfs_cli --config-servers rust-hadoop-configserver-headless:50050 ls
+  /app/dfs_cli --masters rust-hadoop-metaserver-headless:50051 ls
 ```
 
 ## Inspect
@@ -85,7 +83,7 @@ kubectl exec rust-hadoop-metaserver-0 -- env DFS_CA_CERT=/tmp/ca.crt \
 ```bash
 kubectl port-forward pod/rust-hadoop-metaserver-0 8080:8080 &
 curl -s --cacert certs/ca.crt --connect-to master.dfs.internal:8080:localhost:8080 \
-  https://master.dfs.internal:8080/raft/state | jq '{role, current_term, commit_index}'
+  https://master.dfs.internal:8080/raft/state | jq .ranges
 
 kubectl logs -f rust-hadoop-metaserver-0
 kubectl logs rust-hadoop-chunkserver-0 --previous    # after a crash
@@ -107,7 +105,7 @@ With the default `pullPolicy: IfNotPresent`, rebuilding under the same tag does 
 - **`ErrImagePull` or `ImagePullBackOff`**: Kubernetes cannot see the image. Check the container engine (dockerd vs containerd) and that `docker images rust-hadoop` lists the tag.
 - **Pods `Pending`**: run `kubectl describe pod <pod>`; usually the VM is out of memory or a PVC is not bound (`kubectl get pvc`).
 - **`helm install` fails on `ServiceMonitor` or `PrometheusRule`**: add `--set monitoring.enabled=false`.
-- **S3 or CLI requests fail right after startup**: the Config Server serves requests only once both shards have registered, and each Master stays in safe mode until ChunkServers have reported (at most 60 seconds). `GET /shards` on a Master (see Inspect) shows the ranges it has loaded; `owned` is null until then.
+- **S3 or CLI requests fail right after startup**: the cluster takes requests once all first Masters are up, and writes once ChunkServers have reported to them, which takes a few seconds. `GET /raft/state` on a Master (see Inspect) shows its ranges.
 
 ## Clean up
 

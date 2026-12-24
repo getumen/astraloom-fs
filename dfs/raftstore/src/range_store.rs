@@ -9,7 +9,7 @@ use std::sync::Arc;
 /// lives. 0 is never used.
 pub type RangeId = u64;
 
-/// The range of a Master or Config Server process, which runs one group.
+/// The range of a node that runs one group.
 pub const ONLY_RANGE: RangeId = 1;
 
 /// First byte of the keys of the Raft logs.

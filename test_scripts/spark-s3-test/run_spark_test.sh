@@ -4,6 +4,7 @@ source "$(dirname "$0")/../lib/tls.sh"
 
 # Change to the directory containing this script
 cd "$(dirname "$0")"
+source ./jars.sh
 
 echo "============================================="
 echo "Spark S3 Integration Test Runner (Minimal)"
@@ -103,9 +104,14 @@ buckets = [b["Name"] for b in response.get("Buckets", [])]
 print(f"Available buckets: {buckets}")
 EOF
 
-# Step 4: Run Spark test with local jars (no Maven download)
+# Step 4: Put the jars of S3A in place
 echo ""
-echo "Step 4: Running Spark S3 integration test..."
+echo "Step 4: Getting the jars of S3A..."
+put_jars
+
+# Step 5: Run Spark test
+echo ""
+echo "Step 5: Running Spark S3 integration test..."
 docker compose exec -T spark-submit /opt/spark/bin/spark-submit \
     --master local[*] \
     --jars /app/deps/hadoop-aws-3.3.4.jar,/app/deps/aws-java-sdk-bundle-1.12.262.jar \

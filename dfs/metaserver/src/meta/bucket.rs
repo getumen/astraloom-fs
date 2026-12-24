@@ -13,9 +13,9 @@
 //! A deletion that stops half way leaves the bucket closing, which refuses
 //! writes, until `delete` is called again or the marker is swept (sweep.rs).
 
+use super::checks::NOT_EMPTY;
 use super::step::{Done, Step, Steps};
 use super::*;
-use crate::master::NOT_EMPTY;
 
 pub const NO_SUCH_BUCKET: &str = "File not found";
 

@@ -1,7 +1,6 @@
 #!/bin/bash
 
-# Rename Test Script - Tests same-shard and cross-shard rename operations
-# using Transaction Record pattern
+# Rename Test Script - renames a file twice and checks its content
 
 set -e
 source "$(dirname "$0")/lib/tls.sh"
@@ -51,31 +50,31 @@ docker cp rename_test.txt dfs-master1:/rename_test.txt
 # ============================================================================
 echo ""
 echo "📁 Test 1: Upload file"
-docker exec dfs-master1 /app/dfs_cli --master localhost:50051 put /rename_test.txt /original.txt
+docker exec dfs-master1 /app/dfs_cli put /rename_test.txt /original.txt
 pass "File uploaded as /original.txt"
 
 # List files
 echo ""
 echo "Files in DFS:"
-docker exec dfs-master1 /app/dfs_cli --master localhost:50051 ls
+docker exec dfs-master1 /app/dfs_cli ls
 
 # ============================================================================
-# Test 2: Same-shard rename
+# Test 2: Rename
 # ============================================================================
 echo ""
-echo "📝 Test 2: Same-shard rename"
-docker exec dfs-master1 /app/dfs_cli --master localhost:50051 rename /original.txt /renamed.txt
+echo "📝 Test 2: Rename"
+docker exec dfs-master1 /app/dfs_cli rename /original.txt /renamed.txt
 pass "File renamed to /renamed.txt"
 
 # Verify the file is renamed
 echo ""
 echo "Files after rename:"
-docker exec dfs-master1 /app/dfs_cli --master localhost:50051 ls
+docker exec dfs-master1 /app/dfs_cli ls
 
 # Check original file no longer exists (should fail or show not found)
 echo ""
 echo "Verifying original file is gone..."
-if docker exec dfs-master1 /app/dfs_cli --master localhost:50051 get /original.txt /tmp/should_not_exist.txt 2>&1 | grep -q "not found"; then
+if docker exec dfs-master1 /app/dfs_cli get /original.txt /tmp/should_not_exist.txt 2>&1 | grep -q "not found"; then
     pass "Original file correctly removed"
 else
     fail "Original file should not exist after rename"
@@ -84,7 +83,7 @@ fi
 # Download renamed file and verify content
 echo ""
 echo "📥 Downloading renamed file..."
-docker exec dfs-master1 /app/dfs_cli --master localhost:50051 get /renamed.txt /renamed_downloaded.txt
+docker exec dfs-master1 /app/dfs_cli get /renamed.txt /renamed_downloaded.txt
 pass "Renamed file downloaded"
 
 # Verify content
@@ -102,18 +101,18 @@ fi
 # ============================================================================
 echo ""
 echo "📂 Test 3: Rename to nested path"
-docker exec dfs-master1 /app/dfs_cli --master localhost:50051 rename /renamed.txt /folder/nested/file.txt
+docker exec dfs-master1 /app/dfs_cli rename /renamed.txt /folder/nested/file.txt
 pass "File renamed to /folder/nested/file.txt"
 
 # Verify
 echo ""
 echo "Files after nested rename:"
-docker exec dfs-master1 /app/dfs_cli --master localhost:50051 ls
+docker exec dfs-master1 /app/dfs_cli ls
 
 # Download and verify content again
 echo ""
 echo "📥 Downloading nested file..."
-docker exec dfs-master1 /app/dfs_cli --master localhost:50051 get /folder/nested/file.txt /nested_downloaded.txt
+docker exec dfs-master1 /app/dfs_cli get /folder/nested/file.txt /nested_downloaded.txt
 pass "Nested file downloaded"
 
 docker cp dfs-master1:/nested_downloaded.txt nested_downloaded.txt
@@ -128,7 +127,7 @@ fi
 # ============================================================================
 echo ""
 echo "❌ Test 4: Rename non-existent file (expected to fail)"
-if docker exec dfs-master1 /app/dfs_cli --master localhost:50051 rename /does_not_exist.txt /another.txt 2>&1 | grep -qi "not found"; then
+if docker exec dfs-master1 /app/dfs_cli rename /does_not_exist.txt /another.txt 2>&1 | grep -qi "not found"; then
     pass "Correctly rejected rename of non-existent file"
 else
     fail "Should have rejected rename of non-existent file"

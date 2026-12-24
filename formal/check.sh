@@ -29,98 +29,6 @@ if [[ $status -ne 12 ]] || ! grep -Fq 'Invariant Monotonic is violated' "$tmp/co
     exit 1
 fi
 
-java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/shard-epoch" \
-    -config "$root/formal/tla/ShardEpoch.cfg" "$root/formal/tla/ShardEpoch.tla"
-for variant in Shared:LeaderNotFencedByOtherShard Unfenced:NoStaleAdmit AnyNode:LeaderNotFencedByNonLeader; do
-    mode=${variant%%:*}
-    invariant=${variant#*:}
-    set +e
-    java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/shard-epoch-$mode" \
-        -config "$root/formal/tla/ShardEpoch-$mode.cfg" "$root/formal/tla/ShardEpoch.tla" > "$tmp/shard-epoch-$mode.log" 2>&1
-    status=$?
-    set -e
-    cat "$tmp/shard-epoch-$mode.log"
-    if [[ $status -ne 12 ]] || ! grep -Fq "Invariant $invariant is violated" "$tmp/shard-epoch-$mode.log"; then
-        echo "Expected the $mode shard epoch variant to violate $invariant (TLC exit 12)." >&2
-        exit 1
-    fi
-done
-
-java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/rename" \
-    -config "$root/formal/tla/Rename.cfg" "$root/formal/tla/Rename.tla"
-set +e
-java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/rename-unsafe" \
-    -config "$root/formal/tla/RenameUnsafe.cfg" "$root/formal/tla/Rename.tla" > "$tmp/rename-counterexample" 2>&1
-status=$?
-set -e
-cat "$tmp/rename-counterexample"
-if [[ $status -ne 12 ]] || ! grep -Fq 'Invariant NoDataLoss is violated' "$tmp/rename-counterexample"; then
-    echo 'Expected the unsafe rename model to violate NoDataLoss (TLC exit 12).' >&2
-    exit 1
-fi
-
-java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/rename-decision" \
-    -config "$root/formal/tla/RenameDecision.cfg" "$root/formal/tla/RenameDecision.tla"
-set +e
-java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/rename-undecided" \
-    -config "$root/formal/tla/RenameDecision-Undecided.cfg" "$root/formal/tla/RenameDecision.tla" > "$tmp/undecided-counterexample" 2>&1
-status=$?
-set -e
-cat "$tmp/undecided-counterexample"
-if [[ $status -ne 12 ]] || ! grep -Fq 'Invariant EndsAtomically is violated' "$tmp/undecided-counterexample"; then
-    echo 'Expected the undecided rename model to violate EndsAtomically (TLC exit 12).' >&2
-    exit 1
-fi
-set +e
-java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/rename-collected" \
-    -config "$root/formal/tla/RenameDecision-Collected.cfg" "$root/formal/tla/RenameDecision.tla" > "$tmp/collected-counterexample" 2>&1
-status=$?
-set -e
-cat "$tmp/collected-counterexample"
-if [[ $status -ne 12 ]] || ! grep -Fq 'Invariant EndsAtomically is violated' "$tmp/collected-counterexample"; then
-    echo 'Expected the collected rename model to violate EndsAtomically (TLC exit 12).' >&2
-    exit 1
-fi
-
-java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/rename-concurrent" \
-    -config "$root/formal/tla/RenameConcurrent.cfg" "$root/formal/tla/RenameConcurrent.tla"
-set +e
-java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/rename-unlocked" \
-    -config "$root/formal/tla/RenameConcurrentUnlocked.cfg" "$root/formal/tla/RenameConcurrent.tla" > "$tmp/unlocked-counterexample" 2>&1
-status=$?
-set -e
-cat "$tmp/unlocked-counterexample"
-if [[ $status -ne 12 ]] || ! grep -Fq 'Invariant AtMostOneWinner is violated' "$tmp/unlocked-counterexample"; then
-    echo 'Expected the unlocked rename model to violate AtMostOneWinner (TLC exit 12).' >&2
-    exit 1
-fi
-
-java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/rename-source" \
-    -config "$root/formal/tla/RenameSource.cfg" "$root/formal/tla/RenameSource.tla"
-set +e
-java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/rename-source-read" \
-    -config "$root/formal/tla/RenameSource-ContentAtRead.cfg" "$root/formal/tla/RenameSource.tla" > "$tmp/rename-source-counterexample" 2>&1
-status=$?
-set -e
-cat "$tmp/rename-source-counterexample"
-if [[ $status -ne 12 ]] || ! grep -Fq 'Invariant LatestKept is violated' "$tmp/rename-source-counterexample"; then
-    echo 'Expected the rename of the content read to violate LatestKept (TLC exit 12).' >&2
-    exit 1
-fi
-
-java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/block-locations" \
-    -config "$root/formal/tla/BlockLocations.cfg" "$root/formal/tla/BlockLocations.tla"
-set +e
-java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/block-locations-unfixed" \
-    -config "$root/formal/tla/BlockLocationsUnfixed.cfg" "$root/formal/tla/BlockLocations.tla" > "$tmp/block-locations-counterexample" 2>&1
-status=$?
-set -e
-cat "$tmp/block-locations-counterexample"
-if [[ $status -ne 12 ]] || ! grep -Fq 'Invariant LocationsHeld is violated' "$tmp/block-locations-counterexample"; then
-    echo 'Expected the unfixed block location model to violate LocationsHeld (TLC exit 12).' >&2
-    exit 1
-fi
-
 java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/block-write" \
     -config "$root/formal/tla/BlockWrite.cfg" "$root/formal/tla/BlockWrite.tla"
 for variant in RecordAllocated:LocationsHeld OneCopy:Durable; do
@@ -140,8 +48,7 @@ done
 
 java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/moving-blocks" \
     -config "$root/formal/tla/MovingBlocks.cfg" "$root/formal/tla/MovingBlocks.tla"
-# DestCopies is a known gap in the code, not a former design (formal/README.md).
-for mode in RecordWhileLocked DestCopies; do
+for mode in RecordWhileLocked Unnamed; do
     set +e
     java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/moving-blocks-$mode" \
         -config "$root/formal/tla/MovingBlocks-$mode.cfg" "$root/formal/tla/MovingBlocks.tla" > "$tmp/moving-blocks-$mode.log" 2>&1
@@ -159,7 +66,7 @@ for mode in "" -Three; do
         -config "$root/formal/tla/BlockAudit$mode.cfg" "$root/formal/tla/BlockAudit.tla"
 done
 for variant in "NoAudit:13:Temporal properties were violated" "NoInPlace:13:Temporal properties were violated" \
-    "NoRecheck:13:Temporal properties were violated" "Overlap:12:Invariant NoDeleteOfListed is violated"; do
+    "NoRecheck:13:Temporal properties were violated" "Unnamed:12:Invariant NoDeleteOfListed is violated"; do
     IFS=: read -r mode code message <<< "$variant"
     set +e
     java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/block-audit-$mode" \
@@ -186,21 +93,6 @@ for variant in "NoRespread:13:Temporal properties were violated" "BlindMoves:13:
     cat "$tmp/rack-spread-$mode.log"
     if [[ $status -ne $code ]] || ! grep -Fq "$message" "$tmp/rack-spread-$mode.log"; then
         echo "Expected the $mode rack variant to fail: $message (TLC exit $code)." >&2
-        exit 1
-    fi
-done
-
-java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/shard-split" \
-    -config "$root/formal/tla/ShardSplit.cfg" "$root/formal/tla/ShardSplit.tla"
-for mode in deleteFirst noFreeze noTombstones lastSentBase; do
-    set +e
-    java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/shard-split-$mode" \
-        -config "$root/formal/tla/ShardSplit-$mode.cfg" "$root/formal/tla/ShardSplit.tla" > "$tmp/shard-split-$mode.log" 2>&1
-    status=$?
-    set -e
-    cat "$tmp/shard-split-$mode.log"
-    if [[ $status -ne 12 ]] || ! grep -Fq 'Invariant NoLostWrite is violated' "$tmp/shard-split-$mode.log"; then
-        echo "Expected the $mode shard split variant to violate NoLostWrite (TLC exit 12)." >&2
         exit 1
     fi
 done
@@ -305,7 +197,7 @@ done
 
 java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers auto -metadir "$tmp/RaftRemoval" \
     -config "$root/formal/tla/RaftRemoval.cfg" "$root/formal/tla/RaftRemoval.tla"
-for model in RangeSplit SplitSnapshots SplitQuorum SplitQuorum-Removed RequestRecord RenameLock RenameLock-Opposite BucketClose CopyNames DiskId RangeMerge RecoverAlone MasterList HealRacks HealShards HealShards-Spares; do
+for model in RangeSplit SplitSnapshots SplitQuorum SplitQuorum-Removed RequestRecord RenameLock RenameLock-Opposite BucketClose CopyNames DiskId RangeMerge RecoverAlone MasterList Contacts HealRacks HealShards HealShards-Spares; do
     java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/$model" \
         -config "$root/formal/tla/$model.cfg" "$root/formal/tla/${model%%-*}.tla"
 done
@@ -334,7 +226,9 @@ for variant in "RangeSplit-NoVersion:12:Invariant RightState is violated" "Range
     "MasterList-First:13:Temporal properties were violated" "MasterList-SeedsOnce:13:Temporal properties were violated" \
     "MasterList-StaysOut:13:Temporal properties were violated" "MasterList-Latest:13:Action property NeverBack is violated" \
     "MasterList-SameNumber:12:Invariant OneList is violated" "MasterList-DropRecord:12:Invariant Remembers is violated" \
-    "MasterList-Lost:12:Invariant NeverLost is violated"; do
+    "MasterList-Lost:12:Invariant NeverLost is violated" \
+    "Contacts-Alone:12:Invariant OneKnows is violated" "Contacts-Forgets:12:Invariant OneKnows is violated" \
+    "Contacts-Silent:13:Temporal properties were violated" "Contacts-Unnamed:13:Temporal properties were violated"; do
     IFS=: read -r mode code message <<< "$variant"
     set +e
     java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/$mode" \
@@ -344,53 +238,6 @@ for variant in "RangeSplit-NoVersion:12:Invariant RightState is violated" "Range
     cat "$tmp/$mode.log"
     if [[ $status -ne $code ]] || ! grep -Fq "$message" "$tmp/$mode.log"; then
         echo "Expected $mode to fail: $message (TLC exit $code)." >&2
-        exit 1
-    fi
-done
-
-java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/client-dedup" \
-    -config "$root/formal/tla/ClientDedup.cfg" "$root/formal/tla/ClientDedup.tla"
-for variant in NoTable:AppliedOnce NewSeq:AppliedOnce AckOwn:AnswersFirst NoStaleCheck:AppliedOnce; do
-    mode=${variant%%:*}
-    invariant=${variant#*:}
-    set +e
-    java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/client-dedup-$mode" \
-        -config "$root/formal/tla/ClientDedup-$mode.cfg" "$root/formal/tla/ClientDedup.tla" > "$tmp/client-dedup-$mode.log" 2>&1
-    status=$?
-    set -e
-    cat "$tmp/client-dedup-$mode.log"
-    if [[ $status -ne 12 ]] || ! grep -Fq "Invariant $invariant is violated" "$tmp/client-dedup-$mode.log"; then
-        echo "Expected the $mode client dedup variant to violate $invariant (TLC exit 12)." >&2
-        exit 1
-    fi
-done
-
-java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/client-session-expiry" \
-    -config "$root/formal/tla/ClientSessionExpiry.cfg" "$root/formal/tla/ClientSessionExpiry.tla"
-for mode in Recreate NoTombstone MoveUncertain; do
-    set +e
-    java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/client-session-expiry-$mode" \
-        -config "$root/formal/tla/ClientSessionExpiry-$mode.cfg" "$root/formal/tla/ClientSessionExpiry.tla" > "$tmp/client-session-expiry-$mode.log" 2>&1
-    status=$?
-    set -e
-    cat "$tmp/client-session-expiry-$mode.log"
-    if [[ $status -ne 12 ]] || ! grep -Fq "Invariant AppliedOnce is violated" "$tmp/client-session-expiry-$mode.log"; then
-        echo "Expected the $mode session expiry variant to violate AppliedOnce (TLC exit 12)." >&2
-        exit 1
-    fi
-done
-
-java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/bucket-delete" \
-    -config "$root/formal/tla/BucketDelete.cfg" "$root/formal/tla/BucketDelete.tla"
-for mode in checkThenDelete noCommitCheck; do
-    set +e
-    java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/bucket-delete-$mode" \
-        -config "$root/formal/tla/BucketDelete-$mode.cfg" "$root/formal/tla/BucketDelete.tla" > "$tmp/bucket-delete-$mode.log" 2>&1
-    status=$?
-    set -e
-    cat "$tmp/bucket-delete-$mode.log"
-    if [[ $status -ne 12 ]] || ! grep -Fq "Invariant NoOrphans is violated" "$tmp/bucket-delete-$mode.log"; then
-        echo "Expected the $mode bucket delete variant to violate NoOrphans (TLC exit 12)." >&2
         exit 1
     fi
 done

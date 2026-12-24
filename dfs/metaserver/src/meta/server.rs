@@ -2,14 +2,13 @@
 //! the blocks, the gRPC service, and the HTTP port that the Masters use among
 //! themselves.
 
+use super::contacts::Contacts;
 use super::keeper::{Config, Keeper};
-use super::placement::{Node, Placement, REPLICAS};
+use super::placement::{Known, Node, Placement, REPLICAS};
 use super::service::Service;
 use super::step::{http, Done, Local, Router, Step};
 use super::*;
-use crate::dfs::config_service_client::ConfigServiceClient;
 use crate::dfs::master_service_server::MasterServiceServer;
-use crate::dfs::{RegisterMasterRequest, ShardHeartbeatRequest};
 use axum::{body::Bytes, extract::State, http::StatusCode, routing, Json};
 use dfs_common::security::{ClusterTls, HttpAccess, Role};
 use raftstore::multi::node::{decode_messages, HttpTransport, MultiNode};
@@ -33,12 +32,9 @@ pub struct Args {
     pub dead_ms: u64,
     pub grpc: std::net::SocketAddr,
     pub http: std::net::SocketAddr,
-    /// The gRPC address that others reach this node at.
+    /// The gRPC address that ChunkServers and clients reach this node at.
     pub advertise: String,
     pub storage: PathBuf,
-    /// The name that the shard map has for all Masters.
-    pub cluster: String,
-    pub config_servers: Vec<String>,
     pub min_write_replicas: usize,
     /// See `Service::survive_rack_loss`.
     pub survive_rack_loss: bool,
@@ -52,6 +48,7 @@ type Steps = Router<MultiNode, http::HttpPeers>;
 #[derive(Clone)]
 struct Web {
     db: Arc<rocksdb::DB>,
+    contacts: Arc<Contacts>,
     /// Once this node takes part.
     running: Arc<std::sync::OnceLock<Running>>,
 }
@@ -103,22 +100,56 @@ pub fn recover_alone(args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// Where the others were when this node ran last, and `--peers`, which come
+/// from the operator and count more.
+fn contacts(
+    args: &Args,
+    db: &Arc<rocksdb::DB>,
+    transport: &HttpTransport,
+) -> Result<Arc<Contacts>> {
+    let mut known = MultiRaft::contacts(db)?;
+    known.extend(args.nodes.clone());
+    known.remove(&args.id);
+    // All at once: a power failure now must not leave less than there was.
+    MultiRaft::set_contacts(db, &known)?;
+    for (node, url) in &known {
+        transport.set_url(*node, url.clone());
+    }
+    let (on_disk, transport) = (db.clone(), transport.clone());
+    let contacts = Contacts::new(args.id, known, move |node, urls| {
+        // Without it on disk this node may not find the others when it starts
+        // again, but until then it can go on.
+        if let Err(e) = MultiRaft::set_contacts(&on_disk, urls) {
+            tracing::error!("The URLs of the other nodes are not on disk: {e:#}");
+        }
+        transport.set_url(node, urls[&node].clone());
+    });
+    Ok(Arc::new(contacts))
+}
+
 pub async fn run(args: Args) -> Result<()> {
     std::fs::create_dir_all(&args.storage)?;
     let db = Arc::new(rocksdb::DB::open_default(args.storage.join("ranges"))?);
     let disk = MultiRaft::disk_id(&db)?;
+    let masters = {
+        let on_disk = db.clone();
+        let keep = move |cluster| MultiRaft::set_cluster(&on_disk, cluster);
+        Arc::new(Known::new(MultiRaft::cluster(&db)?, keep))
+    };
     let timeout = Duration::from_secs(10);
     let client = args.tls.http_client(Role::Master, timeout)?;
-    let peers = http::HttpPeers::new(client.clone(), args.nodes.clone());
+    let transport = HttpTransport::new(client.clone(), args.nodes[&args.id].clone());
+    let contacts = contacts(&args, &db, &transport)?;
+    let peers = http::HttpPeers::new(client.clone(), contacts.clone());
     let web = Web {
         db: db.clone(),
+        contacts: contacts.clone(),
         running: Default::default(),
     };
     let app = axum::Router::new()
         .route("/health", routing::get(|| async { "OK" }))
         .route("/metrics", routing::get(metrics))
         .route("/raft/state", routing::get(state))
-        .route("/shards", routing::get(state))
         .route("/raft/ranges", routing::post(messages))
         .route("/raft/step", routing::post(step))
         .route("/raft/ask", routing::post(ask))
@@ -137,21 +168,19 @@ pub async fn run(args: Args) -> Result<()> {
     // majority: it asks nobody.
     if MultiRaft::is_empty(&db)? {
         if args.joins {
-            enter(&args, disk, &peers).await?;
+            enter(&args, disk, &peers, &contacts).await?;
         } else {
             meet_all(&args, disk, &client).await?;
         }
     }
     let raft = hosted(&args, db)?;
-    let members: Vec<NodeId> = args.nodes.keys().copied().collect();
-    let transport = HttpTransport::new(client.clone(), args.nodes.clone());
-    let node = MultiNode::start(raft, transport.clone())?;
+    let node = MultiNode::start(raft, transport)?;
     let local = Local::new(Arc::new(node.clone()));
 
     let steps = Arc::new(Steps {
         local,
         me: args.id,
-        others: std::sync::RwLock::new(members.into_iter().filter(|n| *n != args.id).collect()),
+        contacts: contacts.clone(),
         peers,
         patience: Duration::from_secs(5),
     });
@@ -169,28 +198,17 @@ pub async fn run(args: Args) -> Result<()> {
     let placement = Placement {
         id: args.id,
         url: args.nodes[&args.id].clone(),
+        address: args.advertise.clone(),
         rack: args.rack.clone(),
         disk,
         every: Duration::from_secs(5),
         dead_ms: args.dead_ms,
+        masters: masters.clone(),
     };
     {
         let (node, steps) = (node.clone(), steps.clone());
-        tokio::spawn(async move {
-            let known = |other: &Node| {
-                transport.set_url(other.id, other.url.clone());
-                steps.peers.set_url(other.id, other.url.clone());
-                steps.add(other.id);
-            };
-            placement.run(&node, &*steps, known).await
-        });
+        tokio::spawn(async move { placement.run(&node, &*steps, &contacts).await });
     }
-    tokio::spawn(register(
-        args.tls.clone(),
-        args.config_servers,
-        args.advertise.clone(),
-        args.cluster.clone(),
-    ));
 
     let service = Service {
         steps,
@@ -198,7 +216,8 @@ pub async fn run(args: Args) -> Result<()> {
         keeper,
         node_id: args.id,
         address: args.advertise,
-        cluster: args.cluster,
+        masters,
+        dead_ms: args.dead_ms,
         min_write_replicas: args.min_write_replicas,
         survive_rack_loss: args.survive_rack_loss,
     };
@@ -253,11 +272,14 @@ async fn meet_all(args: &Args, disk: u64, client: &reqwest::Client) -> Result<()
 }
 
 /// A node that comes to a cluster enters its list of nodes before it takes any
-/// replica, and is refused if the list has its id with another disk.
-async fn enter(args: &Args, disk: u64, peers: &http::HttpPeers) -> Result<()> {
+/// replica, and is refused if the list has its id with another disk. It then
+/// reads the list, so that it knows all who came before it.
+async fn enter(args: &Args, disk: u64, peers: &http::HttpPeers, contacts: &Contacts) -> Result<()> {
     let myself = Node {
         id: args.id,
         url: args.nodes[&args.id].clone(),
+        address: args.advertise.clone(),
+        listed: true,
         rack: args.rack.clone(),
         disk,
         at_ms: 0,
@@ -267,8 +289,15 @@ async fn enter(args: &Args, disk: u64, peers: &http::HttpPeers) -> Result<()> {
     };
     loop {
         for other in args.nodes.keys().filter(|n| **n != args.id) {
-            match peers.ask(*other, &Step::Alive(myself.clone())).await {
-                Ok(Ok(Done::Yes(true))) => return Ok(()),
+            let mut answer = peers.ask(*other, &Step::Alive(myself.clone())).await;
+            if matches!(answer, Ok(Ok(Done::Yes(true)))) {
+                answer = peers.ask(*other, &Step::Nodes).await;
+            }
+            match answer {
+                Ok(Ok(Done::Nodes(Some(all)))) => {
+                    contacts.read(&all.nodes);
+                    return Ok(());
+                }
                 Ok(Ok(Done::Yes(false))) => anyhow::bail!(
                     "node {} had another disk; a node that lost its disk needs a new id",
                     args.id
@@ -277,36 +306,6 @@ async fn enter(args: &Args, disk: u64, peers: &http::HttpPeers) -> Result<()> {
             }
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-}
-
-/// Tells the Config Servers of this Master, so that clients and ChunkServers
-/// find it.
-async fn register(tls: ClusterTls, servers: Vec<String>, address: String, cluster: String) {
-    let mut interval = tokio::time::interval(Duration::from_secs(5));
-    loop {
-        interval.tick().await;
-        for server in &servers {
-            let register = async {
-                let channel = tls.connect(server, Role::ConfigServer).await?;
-                let mut client = ConfigServiceClient::new(channel);
-                let request = RegisterMasterRequest {
-                    address: address.clone(),
-                    shard_id: cluster.clone(),
-                };
-                client.register_master(request).await?;
-                let heartbeat = ShardHeartbeatRequest {
-                    address: address.clone(),
-                    ..Default::default()
-                };
-                client.shard_heartbeat(heartbeat).await?;
-                anyhow::Ok(())
-            };
-            // One that does not lead refuses.
-            if let Err(e) = register.await {
-                tracing::debug!("Registering with {server}: {e:#}");
-            }
-        }
     }
 }
 
@@ -323,11 +322,15 @@ async fn meet(
 }
 
 async fn messages(State(web): State<Web>, body: Bytes) -> StatusCode {
+    let contacts = web.contacts.clone();
     let Ok(web) = web.running() else {
         return StatusCode::SERVICE_UNAVAILABLE;
     };
     match decode_messages(&body) {
-        Ok(messages) => {
+        Ok((url, messages)) => {
+            if let Some(first) = messages.first() {
+                contacts.learn(first.from, &url);
+            }
             web.node.receive(messages);
             StatusCode::OK
         }
@@ -339,7 +342,7 @@ async fn messages(State(web): State<Web>, body: Bytes) -> StatusCode {
 }
 
 async fn step(State(web): State<Web>, body: Bytes) -> std::result::Result<Vec<u8>, StatusCode> {
-    http::serve(&web.running()?.steps.local, &body)
+    http::serve(&web.running()?.steps.local, &web.contacts, &body)
         .await
         .map_err(|e| {
             tracing::warn!("{e:#}");
@@ -348,7 +351,7 @@ async fn step(State(web): State<Web>, body: Bytes) -> std::result::Result<Vec<u8
 }
 
 async fn ask(State(web): State<Web>, body: Bytes) -> std::result::Result<Vec<u8>, StatusCode> {
-    http::serve(&*web.running()?.steps, &body)
+    http::serve(&*web.running()?.steps, &web.contacts, &body)
         .await
         .map_err(|e| {
             tracing::warn!("{e:#}");

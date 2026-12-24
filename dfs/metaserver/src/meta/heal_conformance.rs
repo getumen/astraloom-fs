@@ -15,9 +15,10 @@
 //! many states as TLC finds. A server that is lost (`lost`) only makes no copy
 //! and gets none, which here is a step that does not happen.
 
+use super::blocks::{heal_under_replicated_blocks, Blocks, ChunkServerStatus};
 use super::change::{change, Change, Changed};
 use super::*;
-use crate::master::{heal_under_replicated_blocks, ChunkServerStatus, MasterState};
+
 use raftstore::kv::MemKv;
 use std::collections::BTreeSet;
 
@@ -115,8 +116,7 @@ impl Model {
             }],
             ..Default::default()
         };
-        let mut state = MasterState {
-            named_copies: true,
+        let mut state = Blocks {
             survive_rack_loss: true,
             ..Default::default()
         };
@@ -134,7 +134,7 @@ impl Model {
         state.files.insert(PATH.into(), file.clone());
         heal_under_replicated_blocks(&mut state);
 
-        let copies: Vec<_> = state.copy_tracker.copies.into_values().collect();
+        let copies: Vec<_> = state.copies.into_values().collect();
         assert!(copies.len() <= 1, "only one copy has the next name");
         let copy = copies.into_iter().next()?;
         let store = MemKv::default();
@@ -240,8 +240,7 @@ fn shards_outlive_a_rack_with_spares() {
 /// block has enough others, when these are all in one rack.
 #[test]
 fn a_bad_copy_in_the_other_rack_is_made_anew() {
-    let mut state = MasterState {
-        named_copies: true,
+    let mut state = Blocks {
         survive_rack_loss: true,
         ..Default::default()
     };
@@ -264,12 +263,12 @@ fn a_bad_copy_in_the_other_rack_is_made_anew() {
     };
     state.files.insert(PATH.into(), file);
     heal_under_replicated_blocks(&mut state);
-    assert!(state.copy_tracker.copies.is_empty(), "all are good");
+    assert!(state.copies.is_empty(), "all are good");
 
     let bad = HashSet::from(["b1".to_string()]);
     state.bad_block_locations.insert("b".into(), bad);
     heal_under_replicated_blocks(&mut state);
-    let copies: Vec<_> = state.copy_tracker.copies.values().collect();
+    let copies: Vec<_> = state.copies.values().collect();
     assert_eq!(copies.len(), 1);
     assert_eq!((&*copies[0].target, &*copies[0].replaces), ("b1", "b1"));
 }

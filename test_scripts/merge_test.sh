@@ -12,7 +12,7 @@ fail() { echo -e "❌ FAIL: $1"; exit 1; }
 export RANGE_SPLIT_BYTES=8000 HEAL_INTERVAL_SECS=3 HEAL_SETTLE_SECS=5
 export VERSION_KEEP_SECS=0 GC_GRACE_SECS=1 GC_INTERVAL_SECS=1
 CLIENT=dfs-chunkserver-extra # any container with dfs_cli
-CLI=(docker exec "$CLIENT" /app/dfs_cli --config-servers config-server:50050)
+CLI=(docker exec "$CLIENT" /app/dfs_cli)
 trap 'docker compose down -v >/dev/null 2>&1 || true' EXIT
 
 # How many ranges there are, by who leads them.

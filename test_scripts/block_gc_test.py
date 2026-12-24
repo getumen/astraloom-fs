@@ -4,7 +4,7 @@ The Masters run with a 5 s grace period. Checks that:
   1. the blocks of an overwritten object, a deleted object and an aborted
      multipart upload leave every ChunkServer, and the current version of
      the overwritten object still reads back;
-  2. the blocks of a file renamed to another shard are kept, and it reads
+  2. the blocks of a file renamed are kept, and it reads
      back after the grace period;
   3. a write whose client died is aborted after STAGED_WRITE_TTL_SECS, and
      its blocks are deleted.
@@ -19,13 +19,11 @@ import boto3
 import botocore
 
 ENDPOINT = os.environ.get("S3_ENDPOINT", "http://localhost:9000")
-# "/g..." is served by shard 1, "/z..." by shard 2.
 BUCKET = f"gc-{uuid.uuid4().hex[:8]}"
 MASTER = "dfs-master1"
 # The container's environment gives dfs_cli the admin certificate (mutual
-# TLS); internal addresses are host:port.
-CLI = ["docker", "exec", MASTER, "/app/dfs_cli", "--master", "localhost:50051",
-       "--config-servers", "config-server:50050"]
+# TLS) and the addresses of the Masters.
+CLI = ["docker", "exec", MASTER, "/app/dfs_cli"]
 
 
 def client():
@@ -117,7 +115,7 @@ def main():
     check(part, f"the upload's blocks (record and part) are stored ({sorted(part)})")
     s3.abort_multipart_upload(Bucket=BUCKET, Key="aborted", UploadId=upload)
 
-    # A rename to another shard.
+    # A rename.
     s3.put_object(Bucket=BUCKET, Key="renamed", Body=b"renamed")
     renamed = blocks_of(f"/{BUCKET}/renamed")
     # The gateway encrypts objects: compare the stored bytes.

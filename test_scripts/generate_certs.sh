@@ -7,14 +7,13 @@
 # dfs.internal (see dfs/common/src/security.rs):
 #
 #   master.crt       master.dfs.internal       Masters (server and client)
-#   config.crt       config.dfs.internal       Config Servers (server and client)
 #   chunkserver.crt  chunkserver.dfs.internal  ChunkServers (server and client)
 #   client.crt       client.dfs.internal       the S3 gateway (client only)
 #   admin.crt        admin.dfs.internal        dfs_cli (client only)
 #
 # Clients verify a server by its role name, not its host name. The server
 # certificates also name localhost and 127.0.0.1, so that curl can verify the
-# HTTPS observability endpoints (/health, /metrics, /raft/state, /shards).
+# HTTPS observability endpoints (/health, /metrics, /raft/state).
 set -euo pipefail
 
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
@@ -49,7 +48,6 @@ EOF
 
 SERVER_NAMES=",DNS:localhost,IP:127.0.0.1"
 issue master master serverAuth,clientAuth "$SERVER_NAMES"
-issue config config serverAuth,clientAuth "$SERVER_NAMES"
 issue chunkserver chunkserver serverAuth,clientAuth "$SERVER_NAMES"
 issue client client clientAuth
 issue admin admin clientAuth

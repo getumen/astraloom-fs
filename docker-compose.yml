@@ -1,27 +1,5 @@
 
 services:
-  config-server:
-    build:
-      context: .
-      secrets:
-        - ca_cert
-    container_name: dfs-config-server
-    command: /app/config_server --addr 0.0.0.0:50050 --id 1 --peers "" --raft-url https://config-server:8080 --http-port 8080 --storage-dir /data/config-raft --advertise-addr config-server:50050 --initial-layout "=masters" --ca-cert /certs/ca.crt --tls-cert /certs/config.crt --tls-key /certs/config.key
-    environment:
-      # For dfs_cli run with docker exec; the server takes its own certificate by flag.
-      - DFS_CA_CERT=/certs/ca.crt
-      - DFS_TLS_CERT=/certs/admin.crt
-      - DFS_TLS_KEY=/certs/admin.key
-      - RUST_LOG=info,raftstore=warn
-    ports:
-      - "8080:8080"
-    networks:
-      - dfs-sharded-network
-    volumes:
-      - ./certs:/certs:ro
-      - config-server-data:/data/config-raft
-    mem_limit: 512m
-
   # Masters: the metadata is in ranges, each on all three (docs/multi_raft.md)
   master1:
     build:
@@ -29,10 +7,11 @@ services:
       secrets:
         - ca_cert
     container_name: dfs-master1
-    command: /app/master --ranges --addr 0.0.0.0:50051 --id 1 --peers 2=https://master2:8080,3=https://master3:8080 --raft-url https://master1:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master1:50051 --shard-id masters --config-servers config-server:50050 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
+    command: /app/master --addr 0.0.0.0:50051 --id 1 --peers 2=https://master2:8080,3=https://master3:8080 --raft-url https://master1:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master1:50051 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
     environment:
       - RACK_ID=${MASTER1_RACK:-}
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
+      - MASTERS=dfs-master1:50051,dfs-master2:50051,dfs-master3:50051
       - DFS_CA_CERT=/certs/ca.crt
       - DFS_TLS_CERT=/certs/admin.crt
       - DFS_TLS_KEY=/certs/admin.key
@@ -54,9 +33,7 @@ services:
     ports:
       - "8081:8080"
     networks:
-      - dfs-sharded-network
-    depends_on:
-      - config-server
+      - dfs-network
     volumes:
       - ./certs:/certs:ro
       - master1-data:/data/raft
@@ -73,10 +50,11 @@ services:
       secrets:
         - ca_cert
     container_name: dfs-master2
-    command: /app/master --ranges --addr 0.0.0.0:50051 --id 2 --peers 1=https://master1:8080,3=https://master3:8080 --raft-url https://master2:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master2:50051 --shard-id masters --config-servers config-server:50050 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
+    command: /app/master --addr 0.0.0.0:50051 --id 2 --peers 1=https://master1:8080,3=https://master3:8080 --raft-url https://master2:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master2:50051 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
     environment:
       - RACK_ID=${MASTER2_RACK:-}
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
+      - MASTERS=dfs-master1:50051,dfs-master2:50051,dfs-master3:50051
       - DFS_CA_CERT=/certs/ca.crt
       - DFS_TLS_CERT=/certs/admin.crt
       - DFS_TLS_KEY=/certs/admin.key
@@ -98,9 +76,7 @@ services:
     ports:
       - "8091:8080"
     networks:
-      - dfs-sharded-network
-    depends_on:
-      - config-server
+      - dfs-network
     volumes:
       - ./certs:/certs:ro
       - master2-data:/data/raft
@@ -117,10 +93,11 @@ services:
       secrets:
         - ca_cert
     container_name: dfs-master3
-    command: /app/master --ranges --addr 0.0.0.0:50051 --id 3 --peers 1=https://master1:8080,2=https://master2:8080 --raft-url https://master3:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master3:50051 --shard-id masters --config-servers config-server:50050 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
+    command: /app/master --addr 0.0.0.0:50051 --id 3 --peers 1=https://master1:8080,2=https://master2:8080 --raft-url https://master3:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master3:50051 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
     environment:
       - RACK_ID=${MASTER3_RACK:-}
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
+      - MASTERS=dfs-master1:50051,dfs-master2:50051,dfs-master3:50051
       - DFS_CA_CERT=/certs/ca.crt
       - DFS_TLS_CERT=/certs/admin.crt
       - DFS_TLS_KEY=/certs/admin.key
@@ -142,9 +119,7 @@ services:
     ports:
       - "8101:8080"
     networks:
-      - dfs-sharded-network
-    depends_on:
-      - config-server
+      - dfs-network
     volumes:
       - ./certs:/certs:ro
       - master3-data:/data/raft
@@ -163,10 +138,11 @@ services:
       secrets:
         - ca_cert
     container_name: dfs-master4
-    command: /app/master --ranges --new-node --addr 0.0.0.0:50051 --id 4 --peers 1=https://master1:8080,2=https://master2:8080 --raft-url https://master4:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master4:50051 --shard-id masters --config-servers config-server:50050 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
+    command: /app/master --new-node --addr 0.0.0.0:50051 --id 4 --peers 1=https://master1:8080,2=https://master2:8080 --raft-url https://master4:8080 --http-port 8080 --storage-dir /data/raft --advertise-addr dfs-master4:50051 --ca-cert /certs/ca.crt --tls-cert /certs/master.crt --tls-key /certs/master.key
     environment:
       - RACK_ID=${MASTER4_RACK:-}
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
+      - MASTERS=dfs-master1:50051,dfs-master2:50051,dfs-master3:50051
       - DFS_CA_CERT=/certs/ca.crt
       - DFS_TLS_CERT=/certs/admin.crt
       - DFS_TLS_KEY=/certs/admin.key
@@ -188,9 +164,7 @@ services:
     ports:
       - "8111:8080"
     networks:
-      - dfs-sharded-network
-    depends_on:
-      - config-server
+      - dfs-network
     volumes:
       - ./certs:/certs:ro
       - master4-data:/data/raft
@@ -201,51 +175,51 @@ services:
       timeout: 3s
       retries: 3
 
-  chunkserver1-shard1:
+  chunkserver1:
     build:
       context: .
       secrets:
         - ca_cert
-    container_name: dfs-chunkserver1-shard1
-    command: /app/chunkserver --addr 0.0.0.0:50052 --config-servers config-server:50050 --storage-dir /data/cs1 --cold-storage-dir /data/cold --advertise-addr dfs-chunkserver1-shard1:50052 --ca-cert /certs/ca.crt --tls-cert /certs/chunkserver.crt --tls-key /certs/chunkserver.key
+    container_name: dfs-chunkserver1
+    command: /app/chunkserver --addr 0.0.0.0:50052 --storage-dir /data/cs1 --cold-storage-dir /data/cold --advertise-addr dfs-chunkserver1:50052 --ca-cert /certs/ca.crt --tls-cert /certs/chunkserver.crt --tls-key /certs/chunkserver.key
     environment:
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
+      - MASTERS=dfs-master1:50051,dfs-master2:50051,dfs-master3:50051
       - DFS_CA_CERT=/certs/ca.crt
       - DFS_TLS_CERT=/certs/admin.crt
       - DFS_TLS_KEY=/certs/admin.key
     networks:
-      - dfs-sharded-network
+      - dfs-network
     depends_on:
       - master1
-      - config-server
     volumes:
       - ./certs:/certs:ro
-      - cs1-shard1-data:/data/cs1
-      - cs1-shard1-cold:/data/cold
+      - cs1-data:/data/cs1
+      - cs1-cold:/data/cold
     mem_limit: 256m
 
 
-  chunkserver1-shard2:
+  chunkserver2:
     build:
       context: .
       secrets:
         - ca_cert
-    container_name: dfs-chunkserver1-shard2
-    command: /app/chunkserver --addr 0.0.0.0:50052 --config-servers config-server:50050 --storage-dir /data/cs1 --cold-storage-dir /data/cold --advertise-addr dfs-chunkserver1-shard2:50052 --ca-cert /certs/ca.crt --tls-cert /certs/chunkserver.crt --tls-key /certs/chunkserver.key
+    container_name: dfs-chunkserver2
+    command: /app/chunkserver --addr 0.0.0.0:50052 --storage-dir /data/cs1 --cold-storage-dir /data/cold --advertise-addr dfs-chunkserver2:50052 --ca-cert /certs/ca.crt --tls-cert /certs/chunkserver.crt --tls-key /certs/chunkserver.key
     environment:
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
+      - MASTERS=dfs-master1:50051,dfs-master2:50051,dfs-master3:50051
       - DFS_CA_CERT=/certs/ca.crt
       - DFS_TLS_CERT=/certs/admin.crt
       - DFS_TLS_KEY=/certs/admin.key
     networks:
-      - dfs-sharded-network
+      - dfs-network
     depends_on:
       - master2
-      - config-server
     volumes:
       - ./certs:/certs:ro
-      - cs1-shard2-data:/data/cs1
-      - cs1-shard2-cold:/data/cold
+      - cs2-data:/data/cs1
+      - cs2-cold:/data/cold
     mem_limit: 256m
 
   chunkserver-extra:
@@ -254,16 +228,15 @@ services:
       secrets:
         - ca_cert
     container_name: dfs-chunkserver-extra
-    command: /app/chunkserver --addr 0.0.0.0:50052 --config-servers config-server:50050 --storage-dir /data/cs-extra --cold-storage-dir /data/cold --advertise-addr dfs-chunkserver-extra:50052 --ca-cert /certs/ca.crt --tls-cert /certs/chunkserver.crt --tls-key /certs/chunkserver.key
+    command: /app/chunkserver --addr 0.0.0.0:50052 --storage-dir /data/cs-extra --cold-storage-dir /data/cold --advertise-addr dfs-chunkserver-extra:50052 --ca-cert /certs/ca.crt --tls-cert /certs/chunkserver.crt --tls-key /certs/chunkserver.key
     environment:
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
+      - MASTERS=dfs-master1:50051,dfs-master2:50051,dfs-master3:50051
       - DFS_CA_CERT=/certs/ca.crt
       - DFS_TLS_CERT=/certs/admin.crt
       - DFS_TLS_KEY=/certs/admin.key
     networks:
-      - dfs-sharded-network
-    depends_on:
-      - config-server
+      - dfs-network
     volumes:
       - ./certs:/certs:ro
       - cs-extra-data:/data/cs-extra
@@ -276,16 +249,15 @@ services:
       secrets:
         - ca_cert
     container_name: dfs-chunkserver-extra2
-    command: /app/chunkserver --addr 0.0.0.0:50052 --config-servers config-server:50050 --storage-dir /data/cs-extra2 --cold-storage-dir /data/cold --advertise-addr dfs-chunkserver-extra2:50052 --ca-cert /certs/ca.crt --tls-cert /certs/chunkserver.crt --tls-key /certs/chunkserver.key
+    command: /app/chunkserver --addr 0.0.0.0:50052 --storage-dir /data/cs-extra2 --cold-storage-dir /data/cold --advertise-addr dfs-chunkserver-extra2:50052 --ca-cert /certs/ca.crt --tls-cert /certs/chunkserver.crt --tls-key /certs/chunkserver.key
     environment:
       # For dfs_cli run with docker exec; the server takes its own certificate by flag.
+      - MASTERS=dfs-master1:50051,dfs-master2:50051,dfs-master3:50051
       - DFS_CA_CERT=/certs/ca.crt
       - DFS_TLS_CERT=/certs/admin.crt
       - DFS_TLS_KEY=/certs/admin.key
     networks:
-      - dfs-sharded-network
-    depends_on:
-      - config-server
+      - dfs-network
     volumes:
       - ./certs:/certs:ro
       - cs-extra2-data:/data/cs-extra2
@@ -306,8 +278,8 @@ services:
       - DFS_CA_CERT=/certs/ca.crt
       - DFS_TLS_CERT=/certs/client.crt
       - DFS_TLS_KEY=/certs/client.key
-      - MASTER_ADDR=dfs-master1:50051
-      - CONFIG_SERVERS=config-server:50050
+      # Some Masters of the cluster; the others are found from them.
+      - MASTERS=dfs-master1:50051,dfs-master2:50051,dfs-master3:50051
       - AUDIT_HMAC_SECRET=chaos_test_audit_secret_key_16bytes
       # Required (64 hex chars): the gateway encrypts every object and does not
       # start without it. Generate one with `openssl rand -hex 32`; the test
@@ -321,26 +293,24 @@ services:
     ports:
       - "9000:9000"
     networks:
-      - dfs-sharded-network
+      - dfs-network
     depends_on:
       - master1
-      - config-server
     mem_limit: 512m
 
 networks:
-  dfs-sharded-network:
+  dfs-network:
     driver: bridge
 
 volumes:
-  config-server-data:
   master1-data:
   master2-data:
   master3-data:
   master4-data:
-  cs1-shard1-data:
-  cs1-shard1-cold:
-  cs1-shard2-data:
-  cs1-shard2-cold:
+  cs1-data:
+  cs1-cold:
+  cs2-data:
+  cs2-cold:
   cs-extra-data:
   cs-extra-cold:
   cs-extra2-data:

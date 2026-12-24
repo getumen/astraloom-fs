@@ -1,8 +1,7 @@
 ------------------------------ MODULE BlockAudit ------------------------------
 (* Finding and replacing copies of a replicated block that are gone: a disk
-   was replaced or lost files, or a late DELETE removed a copy
-   (MovingBlocks-DestCopies.cfg). audit_copies and heal_under_replicated_blocks
-   in dfs/metaserver/src/master.rs, CHECK in dfs/chunkserver.
+   was replaced or lost files. audit_copies and heal_under_replicated_blocks in
+   dfs/metaserver/src/meta/blocks.rs, CHECK in dfs/chunkserver.
 
    The Master lists the servers it believes hold the block. An audit asks a
    listed server whether it does; one that does not is marked bad. The healer
@@ -17,16 +16,18 @@
    copies marked bad verified, and a good one loses its mark. Without it, a
    block whose only good copy is marked has nothing to heal from, for good.
 
-   Two copies of the block can be under way. Disjoint: they are not about the
-   same server, as target or as the one replaced. Without it, one copy can be
-   made in place on a server that the other replaces and has deleted.
+   One copy of the block is under way at a time. Copies have names, as in
+   CopyNames.tla: a new one on a server has a higher name than any before, and
+   a DELETE is only for the copy with its name. So of the DELETEs on their way
+   this model needs only the servers that still hold the copy it is for:
+   a new copy there makes it do nothing. Named = FALSE: it deletes the new one.
 
    Copies vanish at most MaxLost times, and never the last one: nothing could
    be done then. Servers are live; a copy whose source is gone fails, and any
    copy can be lost. *)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Servers, Initial, MaxLost, Audit, InPlace, Recheck, Disjoint
+CONSTANTS Servers, Initial, MaxLost, Audit, InPlace, Recheck, Named
 
 VARIABLES
     loc,     \* servers the Master lists
@@ -34,8 +35,8 @@ VARIABLES
     bad,     \* servers whose copy the Master believes to be bad
     absent,  \* servers that answered "I do not have it", not yet recorded
     good,    \* servers that verified their copy, not yet recorded
-    copies,  \* copies under way: [tgt, rpl], rpl = tgt for one in place
-    deletes, \* servers told to delete their copy
+    copies,  \* the copy under way, if any: [tgt, rpl], rpl = tgt for one in place
+    deletes, \* servers told to delete the copy that they hold
     lost     \* copies that vanished so far
 
 vars == <<loc, disk, bad, absent, good, copies, deletes, lost>>
@@ -82,19 +83,17 @@ Clear(s) ==
     /\ bad' = bad \ {s}
     /\ UNCHANGED <<loc, disk, absent, copies, deletes, lost>>
 
-Busy == IF Disjoint THEN UNION {{c.tgt, c.rpl} : c \in copies} ELSE {c.tgt : c \in copies}
-
 \* A bad server that is listed is replaced by a free one, or, if there is
-\* none, by itself. Copies under way count as made.
+\* none, by itself.
 Heal ==
-    /\ Cardinality(loc \ bad) + Cardinality(copies) < Cardinality(Initial)
+    /\ copies = {}
+    /\ Cardinality(loc \ bad) < Cardinality(Initial)
     /\ loc \ bad # {}
-    /\ LET free == Servers \ (loc \cup deletes \cup {c.tgt : c \in copies})
-           lostOnes == (loc \cap bad) \ Busy
-       IN \/ \E t \in free, r \in lostOnes : copies' = copies \cup {[tgt |-> t, rpl |-> r]}
+    /\ LET free == Servers \ loc
+       IN \/ \E t \in free, r \in loc \cap bad : copies' = {[tgt |-> t, rpl |-> r]}
           \/ /\ InPlace
              /\ free = {}
-             /\ \E r \in lostOnes \ deletes : copies' = copies \cup {[tgt |-> r, rpl |-> r]}
+             /\ \E r \in loc \cap bad : copies' = {[tgt |-> r, rpl |-> r]}
     /\ UNCHANGED <<loc, disk, bad, absent, good, deletes, lost>>
 
 \* A copy is made from a server believed good, and recorded, which clears
@@ -104,11 +103,10 @@ Finish ==
          /\ copies' = copies \ {c}
          /\ IF src \in disk
             THEN /\ disk' = disk \cup {c.tgt}
-                 /\ loc' = IF c.rpl # c.tgt /\ c.rpl \in loc
-                           THEN (loc \ {c.rpl}) \cup {c.tgt} ELSE loc \cup {c.tgt}
+                 /\ loc' = (loc \ {c.rpl}) \cup {c.tgt}
                  /\ bad' = bad \ {c.tgt, c.rpl}
-                 /\ deletes' = IF c.rpl # c.tgt /\ c.rpl \in loc
-                               THEN deletes \cup {c.rpl} ELSE deletes
+                 /\ deletes' = (IF Named THEN deletes \ {c.tgt} ELSE deletes)
+                               \cup ({c.rpl} \cap (disk \ {c.tgt}))
             ELSE UNCHANGED <<disk, loc, bad, deletes>>
     /\ UNCHANGED <<absent, good, lost>>
 

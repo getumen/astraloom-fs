@@ -20,6 +20,8 @@ impl Cluster {
         let node = |id: &NodeId| Node {
             id: *id,
             url: String::new(),
+            address: String::new(),
+            listed: true,
             rack: (self.rack)(*id),
             disk: 0,
             at_ms: 0,
@@ -166,6 +168,8 @@ fn moving_a_range_does_not_wait_for_a_leader() {
     let node = |id: NodeId, rack: &str, leads| Node {
         id,
         url: String::new(),
+        address: String::new(),
+        listed: true,
         rack: rack.to_string(),
         disk: 0,
         at_ms: 0,

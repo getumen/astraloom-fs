@@ -52,13 +52,8 @@ wait_for_docker() {
 docker_cleanup() {
     echo "🧹 [run_all_tests] Cleaning up Docker state before next test..."
     wait_for_docker
-    # Bring down all known compose stacks
-    docker compose                               down -v 2>/dev/null || true
-    docker compose -f docker-compose.shards.yml down -v 2>/dev/null || true
-    docker compose -f docker-compose.toxiproxy-sharded.yml down -v 2>/dev/null || true
-    if [ -f docker-compose.auto-scaling.yml ]; then
-        docker compose -f docker-compose.auto-scaling.yml down -v 2>/dev/null || true
-    fi
+    # Bring down the cluster
+    docker compose --profile fourth down -v 2>/dev/null || true
     # Remove any remaining project containers by label
     docker ps -aq --filter "name=dfs-" | xargs docker rm -f 2>/dev/null || true
     # NOTE: docker network prune is intentionally omitted - it can temporarily
@@ -111,18 +106,14 @@ trap print_timings EXIT
 echo "🔨 Pre-building Docker images..."
 step_start=$(date +%s)
 docker compose build
-docker compose -f docker-compose.shards.yml build
 echo "✅ Docker images built successfully"
 TIMINGS+=("$(( $(date +%s) - step_start ))" "docker build")
-if [ -f docker-compose.auto-scaling.yml ]; then
-    docker compose -f docker-compose.auto-scaling.yml build
-fi
 
 # Tag main images for the spark-s3-test compose (same Dockerfile, different
 # project name). Compose names images after the project, the directory name.
 echo "🏷️  Tagging images for spark-s3-test..."
 project=$(basename "$PWD")
-for svc in config-server master1-shard1 master1-shard2 chunkserver1-shard1 chunkserver1-shard2 s3-server; do
+for svc in master1 chunkserver1 chunkserver2 s3-server; do
     docker tag "$project-$svc:latest" "spark-s3-test-$svc:latest"
 done
 

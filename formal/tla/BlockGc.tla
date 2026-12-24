@@ -1,17 +1,19 @@
 ---------------------------- MODULE BlockGc ----------------------------
 (* Deleting the blocks of discarded versions and staged writes
-   (dfs/metaserver/src/master.rs: install, discard_blocks, collect_garbage,
-   is_moving_away; simple_raft.rs: DeleteFile, AbortWrite, ForgetGarbage).
+   (dfs/metaserver/src/meta.rs: publish, keep, discard; meta/step.rs: Forget;
+   meta/sweep.rs; meta/keeper.rs: collect).
 
-   Two shards, one path each (P[A] on shard A, P[B] on shard B). A write
-   stages one new block; publishing a write, or composing two, replaces the
-   path's version; aborting drops a staged write; deleting drops the
-   version. Each of these records as garbage the blocks it drops and the new
-   version does not list. A cross-shard rename moves A's version to B:
-   B installs it, and A drops it later, without recording garbage (the
-   blocks moved). Readers fetch a version's blocks and read them within G
-   ticks. The leader of a shard notes when it first sees a garbage block
-   and deletes it G ticks later; a new leader starts over.
+   Two paths, P["A"] and P["B"], which may be in different ranges. A write
+   stages one new block. Publishing a write, or composing two, replaces the
+   path's version, and deleting drops it. A version that is replaced or
+   deleted is kept as an old one, with the time at which that was, and can be
+   restored. Once it is forgotten, its blocks are garbage since that time.
+   The blocks of staged writes that are aborted, or that a composed version
+   does not list, are garbage at once. A rename locks A, places its version
+   at B and drops it at A later, without garbage (the blocks moved). Readers
+   fetch a version's blocks and read them within G ticks. Garbage is deleted
+   when it has been garbage for more than G ticks, by whoever leads the range
+   then: the time is in the metadata.
 
    Variants: NoGrace deletes garbage at once; GcRenameSource records the
    rename's source as garbage; DropKept records a composed version's own
@@ -20,133 +22,141 @@
 EXTENDS Naturals, FiniteSets
 CONSTANTS Blocks, G, MaxTime, NoGrace, GcRenameSource, DropKept, ReadSource
 
-Shards == {"A", "B"}
-None == MaxTime + 1  \* "not seen yet"
+Paths == {"A", "B"}
 VARIABLES
-    now,      \* logical clock
-    file,     \* blocks of the version of each shard's path ({} = no version)
-    writes,   \* staged single-block writes of each shard
+    now,      \* the clock of the leaders
+    file,     \* blocks of the version of each path ({} = no version)
+    old,      \* old versions of each path: <<blocks, since>>
+    writes,   \* staged single-block writes of each path
     used,     \* blocks ever allocated (ids are never reused)
     disk,     \* blocks present on the ChunkServers
-    garbage,  \* recorded garbage of each shard
-    seen,     \* per shard and block: when its leader first saw it as garbage
+    garbage,  \* recorded garbage of each path: <<block, since>>
     rename,   \* "idle", "moving" (B has the version, A still lists it), "done"
     readers   \* active reads: <<block, start time>>
-vars == <<now, file, writes, used, disk, garbage, seen, rename, readers>>
+vars == <<now, file, old, writes, used, disk, garbage, rename, readers>>
 
 Init ==
     /\ now = 0
-    /\ file = [s \in Shards |-> {}]
-    /\ writes = [s \in Shards |-> {}]
+    /\ file = [p \in Paths |-> {}]
+    /\ old = [p \in Paths |-> {}]
+    /\ writes = [p \in Paths |-> {}]
     /\ used = {}
     /\ disk = {}
-    /\ garbage = [s \in Shards |-> {}]
-    /\ seen = [s \in Shards |-> [b \in Blocks |-> None]]
+    /\ garbage = [p \in Paths |-> {}]
     /\ rename = "idle"
     /\ readers = {}
 
 \* A's path is locked while its version is moving.
-Locked(s) == s = "A" /\ rename = "moving"
+Locked(p) == p = "A" /\ rename = "moving"
 
-Discard(s, dropped, kept) ==
-    garbage' = [garbage EXCEPT ![s] = @ \cup (dropped \ kept)]
+Discard(p, dropped, since) ==
+    garbage' = [garbage EXCEPT ![p] = @ \cup {<<b, since>> : b \in dropped}]
 
-Stage(s, b) ==
+\* The current version of p, if there is one, becomes an old one.
+Kept(p) == IF file[p] = {} THEN {} ELSE {<<file[p], now>>}
+
+Stage(p, b) ==
     /\ b \notin used
+    /\ ~Locked(p)
     /\ used' = used \cup {b}
     /\ disk' = disk \cup {b}
-    /\ writes' = [writes EXCEPT ![s] = @ \cup {b}]
-    /\ UNCHANGED <<now, file, garbage, seen, rename, readers>>
+    /\ writes' = [writes EXCEPT ![p] = @ \cup {b}]
+    /\ UNCHANGED <<now, file, old, garbage, rename, readers>>
 
-Publish(s, b) ==
-    /\ b \in writes[s]
-    /\ ~Locked(s)
-    /\ file' = [file EXCEPT ![s] = {b}]
-    /\ writes' = [writes EXCEPT ![s] = @ \ {b}]
-    /\ Discard(s, file[s] \cup {b}, {b})
-    /\ UNCHANGED <<now, used, disk, seen, rename, readers>>
+Publish(p, b) ==
+    /\ b \in writes[p]
+    /\ ~Locked(p)
+    /\ file' = [file EXCEPT ![p] = {b}]
+    /\ old' = [old EXCEPT ![p] = @ \cup Kept(p)]
+    /\ writes' = [writes EXCEPT ![p] = @ \ {b}]
+    /\ UNCHANGED <<now, used, disk, garbage, rename, readers>>
 
 \* A multipart completion: the version is made of two parts' blocks.
-Compose(s, b1, b2) ==
+Compose(p, b1, b2) ==
     /\ b1 # b2
-    /\ {b1, b2} \subseteq writes[s]
-    /\ ~Locked(s)
-    /\ file' = [file EXCEPT ![s] = {b1, b2}]
-    /\ writes' = [writes EXCEPT ![s] = @ \ {b1, b2}]
-    /\ Discard(s, file[s] \cup {b1, b2}, IF DropKept THEN {} ELSE {b1, b2})
-    /\ UNCHANGED <<now, used, disk, seen, rename, readers>>
+    /\ {b1, b2} \subseteq writes[p]
+    /\ ~Locked(p)
+    /\ file' = [file EXCEPT ![p] = {b1, b2}]
+    /\ old' = [old EXCEPT ![p] = @ \cup Kept(p)]
+    /\ writes' = [writes EXCEPT ![p] = @ \ {b1, b2}]
+    /\ IF DropKept THEN Discard(p, {b1, b2}, now) ELSE UNCHANGED garbage
+    /\ UNCHANGED <<now, used, disk, rename, readers>>
 
-Abort(s, b) ==
-    /\ b \in writes[s]
-    /\ writes' = [writes EXCEPT ![s] = @ \ {b}]
-    /\ Discard(s, {b}, {})
-    /\ UNCHANGED <<now, file, used, disk, seen, rename, readers>>
+Abort(p, b) ==
+    /\ b \in writes[p]
+    /\ writes' = [writes EXCEPT ![p] = @ \ {b}]
+    /\ Discard(p, {b}, now)
+    /\ UNCHANGED <<now, file, old, used, disk, rename, readers>>
 
-Delete(s) ==
-    /\ file[s] # {}
-    /\ ~Locked(s)
-    /\ file' = [file EXCEPT ![s] = {}]
-    /\ Discard(s, file[s], {})
-    /\ UNCHANGED <<now, writes, used, disk, seen, rename, readers>>
+Delete(p) ==
+    /\ file[p] # {}
+    /\ ~Locked(p)
+    /\ file' = [file EXCEPT ![p] = {}]
+    /\ old' = [old EXCEPT ![p] = @ \cup Kept(p)]
+    /\ UNCHANGED <<now, writes, used, disk, garbage, rename, readers>>
 
-\* The participant (B) commits: B's path gets A's version.
+Restore(p, v) ==
+    /\ v \in old[p]
+    /\ ~Locked(p)
+    /\ file' = [file EXCEPT ![p] = v[1]]
+    /\ old' = [old EXCEPT ![p] = (@ \ {v}) \cup Kept(p)]
+    /\ UNCHANGED <<now, writes, used, disk, garbage, rename, readers>>
+
+\* Nobody has fetched the version since it was replaced.
+Forget(p, v) ==
+    /\ v \in old[p]
+    /\ old' = [old EXCEPT ![p] = @ \ {v}]
+    /\ Discard(p, v[1], v[2])
+    /\ UNCHANGED <<now, file, writes, used, disk, rename, readers>>
+
+\* A is locked, and B's path gets A's version.
 RenameCommit ==
     /\ rename = "idle"
     /\ file["A"] # {}
     /\ file["B"] = {}
     /\ file' = [file EXCEPT !["B"] = file["A"]]
     /\ rename' = "moving"
-    /\ UNCHANGED <<now, writes, used, disk, garbage, seen, readers>>
+    /\ UNCHANGED <<now, old, writes, used, disk, garbage, readers>>
 
-\* The coordinator (A) deletes the source.
+\* The source is dropped and unlocked.
 RenameFinish ==
     /\ rename = "moving"
     /\ file' = [file EXCEPT !["A"] = {}]
-    /\ IF GcRenameSource THEN Discard("A", file["A"], {}) ELSE UNCHANGED garbage
+    /\ IF GcRenameSource THEN Discard("A", file["A"], now) ELSE UNCHANGED garbage
     /\ rename' = "done"
-    /\ UNCHANGED <<now, writes, used, disk, seen, readers>>
+    /\ UNCHANGED <<now, old, writes, used, disk, readers>>
 
-ReadStart(s) ==
-    /\ file[s] # {}
-    /\ ReadSource \/ ~Locked(s)
-    /\ readers' = readers \cup {<<b, now>> : b \in file[s]}
-    /\ UNCHANGED <<now, file, writes, used, disk, garbage, seen, rename>>
+ReadStart(p) ==
+    /\ file[p] # {}
+    /\ ReadSource \/ ~Locked(p)
+    /\ readers' = readers \cup {<<b, now>> : b \in file[p]}
+    /\ UNCHANGED <<now, file, old, writes, used, disk, garbage, rename>>
 
 ReadEnd(r) ==
     /\ readers' = readers \ {r}
-    /\ UNCHANGED <<now, file, writes, used, disk, garbage, seen, rename>>
+    /\ UNCHANGED <<now, file, old, writes, used, disk, garbage, rename>>
 
 \* Time passes; no read lasts more than G ticks.
 Tick ==
     /\ now < MaxTime
     /\ \A r \in readers : now + 1 - r[2] <= G
     /\ now' = now + 1
-    /\ UNCHANGED <<file, writes, used, disk, garbage, seen, rename, readers>>
+    /\ UNCHANGED <<file, old, writes, used, disk, garbage, rename, readers>>
 
-See(s, b) ==
-    /\ b \in garbage[s]
-    /\ seen[s][b] = None
-    /\ seen' = [seen EXCEPT ![s][b] = now]
-    /\ UNCHANGED <<now, file, writes, used, disk, garbage, rename, readers>>
-
-NewLeader(s) ==
-    /\ seen' = [seen EXCEPT ![s] = [b \in Blocks |-> None]]
-    /\ UNCHANGED <<now, file, writes, used, disk, garbage, rename, readers>>
-
-Collect(s, b) ==
-    /\ b \in garbage[s]
-    /\ NoGrace \/ (seen[s][b] # None /\ now > seen[s][b] + G)
-    /\ disk' = disk \ {b}
-    /\ garbage' = [garbage EXCEPT ![s] = @ \ {b}]
-    /\ seen' = [seen EXCEPT ![s][b] = None]
-    /\ UNCHANGED <<now, file, writes, used, rename, readers>>
+Collect(p, g) ==
+    /\ g \in garbage[p]
+    /\ NoGrace \/ now > g[2] + G
+    /\ disk' = disk \ {g[1]}
+    /\ garbage' = [garbage EXCEPT ![p] = @ \ {g}]
+    /\ UNCHANGED <<now, file, old, writes, used, rename, readers>>
 
 Next ==
-    \/ \E s \in Shards :
-        \/ Delete(s) \/ ReadStart(s) \/ NewLeader(s)
-        \/ \E b \in Blocks :
-            Stage(s, b) \/ Publish(s, b) \/ Abort(s, b) \/ See(s, b) \/ Collect(s, b)
-        \/ \E b1, b2 \in Blocks : Compose(s, b1, b2)
+    \/ \E p \in Paths :
+        \/ Delete(p) \/ ReadStart(p)
+        \/ \E b \in Blocks : Stage(p, b) \/ Publish(p, b) \/ Abort(p, b)
+        \/ \E b1, b2 \in Blocks : Compose(p, b1, b2)
+        \/ \E v \in old[p] : Restore(p, v) \/ Forget(p, v)
+        \/ \E g \in garbage[p] : Collect(p, g)
     \/ RenameCommit \/ RenameFinish \/ Tick
     \/ \E r \in readers : ReadEnd(r)
 
@@ -154,15 +164,17 @@ Spec == Init /\ [][Next]_vars
 
 TypeOK ==
     /\ now \in 0..MaxTime
-    /\ \A s \in Shards : file[s] \subseteq Blocks /\ writes[s] \subseteq Blocks
+    /\ \A p \in Paths : file[p] \subseteq Blocks /\ writes[p] \subseteq Blocks
     /\ disk \subseteq Blocks
 
-\* Every block a version or a staged write lists is stored. The source of a
-\* rename in progress is excepted: its version lives on at B, and nobody may
-\* read it (ReadStart).
+\* Every block that a version, also an old one, or a staged write lists is
+\* stored. The source of a rename in progress is excepted: its version lives
+\* on at B, and nobody may read it (ReadStart).
 Listed ==
-    \A s \in Shards :
-        (~Locked(s) => file[s] \subseteq disk) /\ writes[s] \subseteq disk
+    \A p \in Paths :
+        /\ ~Locked(p) => file[p] \subseteq disk
+        /\ writes[p] \subseteq disk
+        /\ \A v \in old[p] : v[1] \subseteq disk
 
 \* Every block an active reader reads is stored.
 ReadsComplete == \A r \in readers : r[1] \in disk

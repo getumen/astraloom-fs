@@ -2,19 +2,6 @@
 # Source from a test script:  source "$(dirname "$0")/lib/common.sh"
 # Every wait_* helper fails the test (exit 1) on timeout instead of "proceeding anyway".
 
-# Wait until the master behind HTTP port $1 (8081 = shard1, 8091 = shard2) reports Raft role Leader.
-wait_raft_leader() {
-    local port=$1 tries=${2:-60} i
-    for i in $(seq 1 "$tries"); do
-        if curl -fsS "https://localhost:${port}/raft/state" 2>/dev/null | grep -q '"role":"Leader"'; then
-            return 0
-        fi
-        sleep 1
-    done
-    echo "Error: no Raft leader on localhost:${port} after ${tries}s" >&2
-    exit 1
-}
-
 # Wait until the Masters have a leader and the ChunkServers have reported.
 wait_default_cluster() {
     local i port state
@@ -29,40 +16,6 @@ wait_default_cluster() {
         sleep 1
     done
     echo "Error: no Master leads after 90s" >&2
-    exit 1
-}
-
-# With docker-compose.shards.yml: wait until both shards are registered in the
-# Config Server and both shard masters lead.
-wait_shards_cluster() {
-    local i n
-    for i in $(seq 1 60); do
-        n=$(curl -fsS https://localhost:8080/shards 2>/dev/null | jq '.shards | length' 2>/dev/null || echo 0)
-        [ "$n" -ge 2 ] && break
-        if [ "$i" -eq 60 ]; then
-            echo "Error: expected 2 shards in the Config Server, got $n" >&2
-            exit 1
-        fi
-        sleep 1
-    done
-    wait_raft_leader 8081
-    wait_raft_leader 8091
-    wait_master_shard_map 8081 2
-    wait_master_shard_map 8091 2
-}
-
-# Wait until the Master whose HTTP API is on localhost:$1 knows at least $2
-# shards and has loaded the ranges it owns (until then it answers every
-# request with a retryable error).
-wait_master_shard_map() {
-    local port=$1 want=$2 i n owned
-    for i in $(seq 1 30); do
-        n=$(curl -fsS "https://localhost:$port/shards" 2>/dev/null | jq '.shards | length' 2>/dev/null || echo 0)
-        owned=$(curl -fsS "https://localhost:$port/shards" 2>/dev/null | jq -c '.self.owned' 2>/dev/null || echo null)
-        [ "$n" -ge "$want" ] && [ "$owned" != "null" ] && return 0
-        sleep 1
-    done
-    echo "Error: Master on port $port knows $n shards (expected $want), owned ranges: $owned" >&2
     exit 1
 }
 

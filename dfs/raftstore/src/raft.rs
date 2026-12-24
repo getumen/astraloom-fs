@@ -2724,7 +2724,7 @@ impl<M: StateMachine> RaftNode<M> {
             let (peer_id, url) = Self::parse_peer(spec).ok_or_else(|| {
                 format!(
                     "Cannot determine the Raft node ID of peer '{}': use ID=URL \
-                     (e.g. 2=https://host:8080) or a metaserver-N/configserver-N hostname",
+                     (e.g. 2=https://host:8080) or a metaserver-N hostname",
                     spec
                 )
             })?;
@@ -2752,23 +2752,11 @@ impl<M: StateMachine> RaftNode<M> {
     }
 
     /// The node id of a Kubernetes-style hostname: pod index N of
-    /// "...-metaserver-N..." or "...-configserver-N..." is node N + 1.
+    /// "...-metaserver-N..." is node N + 1.
     fn extract_node_id_from_address(address: &str) -> Option<usize> {
-        // Look for patterns like "configserver-N" or "metaserver-N"
-        for pattern in &["configserver-", "metaserver-"] {
-            if let Some(pos) = address.find(pattern) {
-                let after_pattern = &address[pos + pattern.len()..];
-                // Extract digits until we hit a non-digit character
-                let pod_index_str: String = after_pattern
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect();
-                if let Ok(index) = pod_index_str.parse::<usize>() {
-                    return Some(index + 1); // Pod index 0 -> Node ID 1
-                }
-            }
-        }
-        None
+        let (_, after) = address.split_once("metaserver-")?;
+        let digits = after.split(|c: char| !c.is_ascii_digit()).next()?;
+        Some(digits.parse::<usize>().ok()? + 1)
     }
 
     /// Loads the persisted Raft state (`load_raft_state`), and the state
@@ -3612,6 +3600,8 @@ impl<M: StateMachine> RaftNode<M> {
     }
 }
 
+#[cfg(test)]
+mod conformance;
 #[cfg(test)]
 mod tests {
     use super::*;

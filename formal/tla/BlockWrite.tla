@@ -1,7 +1,7 @@
 ------------------------------ MODULE BlockWrite ------------------------------
 (* One replicated write of one block (dfs/chunkserver/src/chunkserver.rs
    store_and_forward, dfs/client/src/mod.rs, CompleteFile in
-   dfs/metaserver/src/master.rs), up to the locations the Master records.
+   dfs/metaserver/src/meta/service.rs), up to the locations the Master records.
 
    The block is allocated to N servers, 1 to N in pipeline order. Each server
    either stores its copy and its acknowledgement reaches the client, stores
@@ -9,7 +9,7 @@
    fails is skipped. The client then reports the servers that acknowledged
    the block, and the Master publishes the write or refuses it.
 
-   BlockLocations.tla starts where this ends: it assumes that every listed
+   CopyNames.tla starts where this ends: it assumes that every listed
    server holds the block, which is LocationsHeld here.
 
    RecordAllocated = TRUE is the former code: the Master listed every server

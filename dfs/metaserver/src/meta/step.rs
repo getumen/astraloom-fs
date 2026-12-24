@@ -15,7 +15,8 @@
 
 use super::bucket::{close, end, is_open, occupied, visit, Closed, Closing};
 use super::change::{change, Change, Changed};
-use super::placement::{alive, drain, nodes, Node, NODES};
+use super::contacts::Contacts;
+use super::placement::{alive, drain, forget, nodes, Node, Nodes, NODES};
 use super::rename::{
     decided, drop_decision, finish, moving, place, prepare, Moving, Placed, Prepared,
 };
@@ -140,6 +141,12 @@ pub enum Step {
         node: NodeId,
         draining: bool,
     },
+    /// Takes a node off the list of the Masters, if it has said nothing for
+    /// `dead_ms`.
+    ForgetNode {
+        node: NodeId,
+        dead_ms: u64,
+    },
 }
 
 /// What came of a step, by kind of step.
@@ -157,7 +164,7 @@ pub enum Done {
     Files(Vec<FileMetadata>, Option<Key>),
     Yes(bool),
     Changed(Changed),
-    Nodes(Vec<Node>),
+    Nodes(Option<Nodes>),
     Versions(Vec<Old>),
     Prepared(Prepared),
     Placed(Placed),
@@ -197,7 +204,9 @@ impl Step {
             }
             Step::Place { moving, .. } => path_key(&moving.to),
             Step::Decided { to, .. } => path_key(to),
-            Step::Alive(_) | Step::Nodes | Step::Drain { .. } => path_key(NODES),
+            Step::Alive(_) | Step::Nodes | Step::Drain { .. } | Step::ForgetNode { .. } => {
+                path_key(NODES)
+            }
             Step::IsOpen { marker } | Step::Close { marker, .. } | Step::End { marker, .. } => {
                 path_key(marker)
             }
@@ -356,6 +365,10 @@ impl Step {
                 let (batch, known) = drain(view, node, draining)?;
                 Ok((batch, Done::Yes(known)))
             }
+            Step::ForgetNode { node, dead_ms } => {
+                let (batch, done) = forget(view, node, dead_ms, now_ms)?;
+                Ok((batch, Done::Yes(done)))
+            }
         }
     }
 }
@@ -454,20 +467,17 @@ pub trait Peers: Send + Sync {
 pub struct Router<S, P> {
     pub local: Local<S>,
     pub me: NodeId,
-    /// The other nodes.
-    pub others: std::sync::RwLock<Vec<NodeId>>,
+    pub contacts: Arc<Contacts>,
     pub peers: P,
     /// How long to look for a leader.
     pub patience: Duration,
 }
 
-impl<S, P> Router<S, P> {
-    /// There is another node.
-    pub fn add(&self, node: NodeId) {
-        let mut others = self.others.write().expect("Lock poisoned");
-        if node != self.me && !others.contains(&node) {
-            others.push(node);
-        }
+/// The node that leads, if the error says so.
+fn leads(error: &KvError) -> Option<NodeId> {
+    match error {
+        KvError::NotLeader(Some(hint)) => hint.parse().ok(),
+        _ => None,
     }
 }
 
@@ -477,7 +487,6 @@ impl<S: Kv, P: Peers> Steps for Router<S, P> {
         let mut to = self.me;
         let mut asked = 0;
         loop {
-            let others = self.others.read().expect("Lock poisoned").clone();
             let done = if to == self.me {
                 self.local.run(step.clone()).await
             } else {
@@ -491,12 +500,10 @@ impl<S: Kv, P: Peers> Steps for Router<S, P> {
                 return Err(error);
             }
             // Where the node says that the leader is, or the next one.
-            let known = others.iter().chain([&self.me]);
-            let hint = match &error {
-                KvError::NotLeader(Some(hint)) => hint.parse().ok(),
-                _ => None,
-            };
-            let hint = known.copied().find(|n| Some(*n) == hint && *n != to);
+            let hint = leads(&error).filter(|leader| {
+                *leader != to && (*leader == self.me || self.contacts.url(*leader).is_some())
+            });
+            let others = self.contacts.listed();
             asked += 1;
             to = hint.unwrap_or_else(|| match asked % (others.len() + 1) {
                 0 => self.me,

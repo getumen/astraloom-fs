@@ -37,7 +37,6 @@ pub const ROLE_DOMAIN: &str = "dfs.internal";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
     Master,
-    ConfigServer,
     ChunkServer,
     /// A file system client such as the S3 gateway.
     Client,
@@ -46,18 +45,11 @@ pub enum Role {
 }
 
 impl Role {
-    pub const ALL: [Role; 5] = [
-        Role::Master,
-        Role::ConfigServer,
-        Role::ChunkServer,
-        Role::Client,
-        Role::Admin,
-    ];
+    pub const ALL: [Role; 4] = [Role::Master, Role::ChunkServer, Role::Client, Role::Admin];
 
     pub fn name(self) -> &'static str {
         match self {
             Role::Master => "master",
-            Role::ConfigServer => "config",
             Role::ChunkServer => "chunkserver",
             Role::Client => "client",
             Role::Admin => "admin",
@@ -114,33 +106,17 @@ pub fn grpc_allowed_roles(path: &str) -> &'static [Role] {
             "dfs.MasterService",
             "GetFileInfo" | "CreateFile" | "AllocateBlock" | "CompleteFile" | "ListFiles"
             | "ListPage" | "ListStagedWrites" | "DeleteFile" | "UpdateAttributes" | "AbortWrite"
-            | "ComposeFile" | "Rename" | "GetSafeModeStatus" | "GetClusterInfo" | "ListVersions"
-            | "RestoreVersion",
+            | "ComposeFile" | "Rename" | "ListVersions" | "RestoreVersion",
         ) => USERS,
-        ("dfs.MasterService", "GetBlockLocations") => &[Client, Admin, ChunkServer],
+        ("dfs.MasterService", "ListMasters") => &[Client, Admin, ChunkServer],
         // A reader that found a copy failing verification.
         ("dfs.MasterService", "ReportBadBlock") => &[Client, Admin],
-        (
-            "dfs.MasterService",
-            "SetSafeMode" | "MoveBlock" | "AddRaftServer" | "RemoveRaftServer" | "SplitRange"
-            | "InitiateShuffle" | "ListNodes" | "DrainNode",
-        ) => &[Admin],
-        // Cross-shard transactions and range moves, between Masters.
-        (
-            "dfs.MasterService",
-            "PrepareTransaction" | "CommitTransaction" | "AbortTransaction" | "InquireTransaction"
-            | "ReceiveRange",
-        ) => &[Master],
-        ("dfs.MasterService", "RegisterChunkServer" | "Heartbeat") => &[ChunkServer],
+        ("dfs.MasterService", "MoveBlock" | "ListNodes" | "DrainNode" | "ForgetNode") => &[Admin],
+        ("dfs.MasterService", "Heartbeat") => &[ChunkServer],
         // The write pipeline and EC reconstruction read and write other
         // ChunkServers; replication is between ChunkServers only.
         ("dfs.ChunkServerService", "WriteBlock" | "ReadBlock") => &[Client, Admin, ChunkServer],
         ("dfs.ChunkServerService", "ReplicateBlock") => &[ChunkServer],
-        ("dfs.ConfigService", "FetchShardMap") => &[Master, ChunkServer, Client, Admin],
-        (
-            "dfs.ConfigService",
-            "RegisterMaster" | "ShardHeartbeat" | "BeginSplit" | "DecideSplit" | "GetSplit",
-        ) => &[Master],
         _ => &[],
     }
 }
@@ -910,11 +886,6 @@ impl HttpAccess {
     pub const MASTER: HttpAccess = HttpAccess {
         open: &["/health", "/metrics", "/raft/state", "/shards"],
         roles: &[Role::Master],
-    };
-    /// A Config Server's HTTP port: Raft from Config Servers.
-    pub const CONFIG_SERVER: HttpAccess = HttpAccess {
-        open: &["/raft/state", "/shards"],
-        roles: &[Role::ConfigServer],
     };
     /// A ChunkServer's HTTP port: observability only.
     pub const CHUNK_SERVER: HttpAccess = HttpAccess {

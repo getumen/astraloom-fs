@@ -14,7 +14,7 @@ export RANGE_SPLIT_BYTES=3000
 export MASTER1_RACK=${RACKS-a} MASTER2_RACK=${RACKS-a} MASTER3_RACK=${RACKS-b} MASTER4_RACK=${RACKS-c}
 COMPOSE="docker compose --profile fourth"
 CLIENT=dfs-chunkserver-extra # any container with dfs_cli
-CLI=(docker exec "$CLIENT" /app/dfs_cli --config-servers config-server:50050)
+CLI=(docker exec "$CLIENT" /app/dfs_cli)
 trap '$COMPOSE down -v >/dev/null 2>&1 || true' EXIT
 
 # "<range> <members>" for each range that a Master leads.

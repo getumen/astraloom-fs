@@ -5,23 +5,22 @@ md5_of() {
     if command -v md5sum >/dev/null 2>&1; then md5sum "$1" | cut -d" " -f1; else md5 -q "$1"; fi
 }
 
-# Chaos Monkey Test Script for Rust Hadoop DFS (Sharded)
-# This script tests replication resilience in a sharded cluster
+# Chaos Monkey Test Script for Rust Hadoop DFS
+# This script tests replication resilience
 
 set -e
 source "$(dirname "$0")/lib/tls.sh"
 
-# Configuration for sharded cluster
+# Configuration
 COMPOSE_FILE="docker-compose.yml"
-NETWORK="rust-hadoop_dfs-sharded-network"
 MASTER_CONTAINER="dfs-master1"
-CHUNKSERVERS=("chunkserver1-shard1" "chunkserver1-shard2")
-MASTERS=("master1" "master2")
+CHUNKSERVERS=("chunkserver1" "chunkserver2")
+MASTERS=("master1" "master2" "master3")
 
 TEST_FILE="chaos_test_data.txt"
 DFS_PATH="/chaos_test.txt"
 
-echo "🐵 Starting Chaos Monkey Test for Rust Hadoop DFS (Sharded)"
+echo "🐵 Starting Chaos Monkey Test for Rust Hadoop DFS"
 echo "============================================================"
 
 # Cleanup any previous state
@@ -46,7 +45,7 @@ create_test_data() {
 upload_file() {
     echo "📤 Uploading file to DFS..."
     docker cp $TEST_FILE $MASTER_CONTAINER:/tmp/$TEST_FILE
-    docker exec $MASTER_CONTAINER /app/dfs_cli --config-servers config-server:50050 put /tmp/$TEST_FILE $DFS_PATH
+    docker exec $MASTER_CONTAINER /app/dfs_cli put /tmp/$TEST_FILE $DFS_PATH
     echo "✓ File uploaded"
 }
 
@@ -54,7 +53,7 @@ upload_file() {
 download_file() {
     local output_file=$1
     echo "📥 Downloading file from DFS..."
-    docker exec $MASTER_CONTAINER /app/dfs_cli --config-servers config-server:50050 get $DFS_PATH /tmp/$output_file || return 1
+    docker exec $MASTER_CONTAINER /app/dfs_cli get $DFS_PATH /tmp/$output_file || return 1
     docker cp $MASTER_CONTAINER:/tmp/$output_file ./$output_file || return 1
     echo "✓ File downloaded to $output_file"
 }
@@ -93,7 +92,7 @@ restart_chunkserver() {
 # Function to list files
 list_files() {
     echo "📋 Listing files in DFS..."
-    docker exec $MASTER_CONTAINER /app/dfs_cli --config-servers config-server:50050 ls || true
+    docker exec $MASTER_CONTAINER /app/dfs_cli ls || true
 }
 
 # Function to get cluster status
@@ -117,11 +116,6 @@ cluster_status() {
             echo "  ✗ $master: STOPPED"
         fi
     done
-    if docker ps --filter "name=dfs-config-server" --filter "status=running" | grep -q "dfs-config-server"; then
-        echo "  ✓ config-server: RUNNING"
-    else
-        echo "  ✗ config-server: STOPPED"
-    fi
     echo ""
 }
 
@@ -149,11 +143,11 @@ main() {
     echo "Phase 2: Chaos Testing - ChunkServer Failures"
     echo "=============================================="
 
-    # Test 1: Kill ChunkServer on Shard 1
+    # Test 1: Kill a ChunkServer
     echo ""
-    echo "Test 1: Shard 1 ChunkServer failure"
+    echo "Test 1: failure of chunkserver1"
     echo "-----------------------------------"
-    kill_chunkserver "chunkserver1-shard1"
+    kill_chunkserver "chunkserver1"
     cluster_status
 
     # ChunkServers are a shared pool (4 servers, replication factor 3), so a
@@ -162,38 +156,45 @@ main() {
     download_file "download1.txt" || { echo "✗ Download failed with one ChunkServer down"; exit 1; }
     verify_file "download1.txt"
 
-    restart_chunkserver "chunkserver1-shard1"
+    restart_chunkserver "chunkserver1"
     cluster_status
 
-    # Test 2: Kill ChunkServer on Shard 2
+    # Test 2: Kill another ChunkServer
     echo ""
-    echo "Test 2: Shard 2 ChunkServer failure"
+    echo "Test 2: failure of chunkserver2"
     echo "-----------------------------------"
-    kill_chunkserver "chunkserver1-shard2"
+    kill_chunkserver "chunkserver2"
     cluster_status
 
     echo "Attempting download with one ChunkServer down..."
     download_file "download2.txt" || { echo "✗ Download failed with one ChunkServer down"; exit 1; }
     verify_file "download2.txt"
 
-    restart_chunkserver "chunkserver1-shard2"
+    restart_chunkserver "chunkserver2"
     cluster_status
 
     echo ""
     echo "Phase 3: Master Failure Test"
     echo "============================"
 
-    # Test 3: Kill Master on Shard 1
+    # Test 3: Kill a Master
     echo ""
-    echo "Test 3: Shard 1 Master failure"
+    echo "Test 3: Master failure"
     echo "------------------------------"
     docker compose -f $COMPOSE_FILE stop master1
     echo "✓ master1 stopped"
     cluster_status
 
-    # Try to access via Shard 2
-    echo "Attempting to list files via Shard 2..."
-    docker exec dfs-master2 /app/dfs_cli --config-servers config-server:50050 ls || true
+    # Two of three are a majority: they lead what master1 led.
+    echo "Attempting download with one Master down..."
+    MASTER_CONTAINER=dfs-master2
+    for i in $(seq 1 30); do
+        download_file "download3.txt" 2>/dev/null && break
+        [ "$i" -lt 30 ] || { echo "✗ Download failed with one Master down"; exit 1; }
+        sleep 1
+    done
+    verify_file "download3.txt"
+    MASTER_CONTAINER=dfs-master1
 
     # Restart Master
     docker compose -f $COMPOSE_FILE start master1
@@ -216,7 +217,7 @@ main() {
     echo "🎉 Chaos Monkey Test Completed!"
     echo "================================"
     echo "Summary:"
-    echo "  - Tested ChunkServer failures on both shards"
+    echo "  - Tested ChunkServer failures"
     echo "  - Tested Master failure and recovery"
     echo "  - System handled failures gracefully"
 }

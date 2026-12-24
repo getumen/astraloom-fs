@@ -66,13 +66,18 @@ impl Peers for Calls {
 type Node = Router<MultiNode, Calls>;
 
 /// Serves the steps of a node over HTTP, from now on until the test ends.
-async fn listen(local: Local<MultiNode>, listener: tokio::net::TcpListener) {
+async fn listen(
+    local: Local<MultiNode>,
+    contacts: Arc<Contacts>,
+    listener: tokio::net::TcpListener,
+) {
     use axum::{body::Bytes, extract::State, routing::post, Router as Routes};
-    let serve = |State(local): State<Local<MultiNode>>, body: Bytes| async move {
-        http::serve(&local, &body).await.unwrap()
+    type Here = (Local<MultiNode>, Arc<Contacts>);
+    let serve = |State((local, contacts)): State<Here>, body: Bytes| async move {
+        http::serve(&local, &contacts, &body).await.unwrap()
     };
     let app = Routes::new().route("/raft/step", post(serve));
-    let app = app.with_state(local);
+    let app = app.with_state((local, contacts));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 }
 
@@ -80,7 +85,7 @@ async fn cluster(dir: &std::path::Path) -> (Net, Vec<Arc<Node>>) {
     let net = Net::default();
     let mut routers = Vec::new();
     let mut listeners = Vec::new();
-    let mut urls = HashMap::new();
+    let mut urls = std::collections::BTreeMap::new();
     for me in 1..=3 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         urls.insert(me, format!("http://{}", listener.local_addr().unwrap()));
@@ -97,15 +102,16 @@ async fn cluster(dir: &std::path::Path) -> (Net, Vec<Arc<Node>>) {
         let node = MultiNode::start(raft, Wire(net.clone())).unwrap();
         let local = Local::new(Arc::new(node.clone()));
         net.nodes.lock().unwrap().insert(me, node);
-        listen(local.clone(), listener).await;
+        let contacts = Arc::new(Contacts::new(me, urls.clone(), |_, _| {}));
+        listen(local.clone(), contacts.clone(), listener).await;
         routers.push(Arc::new(Router {
             local,
             me,
-            others: std::sync::RwLock::new((1..=3).filter(|n| *n != me).collect()),
+            contacts: contacts.clone(),
             peers: Calls {
                 net: net.clone(),
                 me,
-                http: http::HttpPeers::new(reqwest::Client::new(), urls.clone()),
+                http: http::HttpPeers::new(reqwest::Client::new(), contacts),
             },
             patience: Duration::from_secs(2),
         }));

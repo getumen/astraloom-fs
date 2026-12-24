@@ -47,7 +47,6 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked && \
     strip target/release/master && \
     strip target/release/chunkserver && \
-    strip target/release/config_server && \
     strip target/release/dfs_cli && \
     strip target/release/s3-server
 
@@ -65,7 +64,6 @@ WORKDIR /app
 # Copy binaries from builder
 COPY --from=builder /app/target/release/master /app/master
 COPY --from=builder /app/target/release/chunkserver /app/chunkserver
-COPY --from=builder /app/target/release/config_server /app/config_server
 COPY --from=builder /app/target/release/dfs_cli /app/dfs_cli
 COPY --from=builder /app/target/release/s3-server /app/s3-server
 

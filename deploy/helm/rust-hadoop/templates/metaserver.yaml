@@ -79,7 +79,7 @@ spec:
                 fi
               done
               PEERS=${PEERS%,}
-              exec /app/master --ranges $JOIN \
+              exec /app/master $JOIN \
                 --ca-cert /certs/ca.crt --tls-cert /certs/tls.crt --tls-key /certs/tls.key \
                 --id $ID \
                 --addr 0.0.0.0:{{ .Values.metaserver.port }} \
@@ -88,9 +88,7 @@ spec:
                 --peers "${PEERS}" \
                 --storage-dir /data/raft \
                 --http-port {{ .Values.metaserver.httpPort }} \
-                --shard-id {{ .Values.metaserver.shardId }} \
-                --min-write-replicas {{ $.Values.metaserver.minWriteReplicas }} \
-                --config-servers {{ include "rust-hadoop.configServers" . }}
+                --min-write-replicas {{ $.Values.metaserver.minWriteReplicas }}
           env:
             - name: VERSION_KEEP_SECS
               value: {{ .Values.metaserver.versionKeepSeconds | int64 | quote }}

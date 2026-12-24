@@ -3,6 +3,7 @@ set -e
 source "$(dirname "$0")/../lib/tls.sh"
 
 cd "$(dirname "$0")"
+source ./jars.sh
 
 echo "============================================="
 echo "Spark S3 Integration Test Runner (OIDC+STS)"
@@ -108,9 +109,7 @@ except Exception as e:
 EOF
 
 echo "Step 4: Ensuring required Spark dependencies exist..."
-docker compose -f docker-compose-oidc.yml exec -T spark-submit bash -c "mkdir -p /app/deps"
-docker compose -f docker-compose-oidc.yml exec -T spark-submit bash -c "if [ ! -f /app/deps/hadoop-aws-3.3.4.jar ]; then wget -qO /app/deps/hadoop-aws-3.3.4.jar https://repo1.maven.org/maven2/org/apache/hadoop/hadoop-aws/3.3.4/hadoop-aws-3.3.4.jar; fi"
-docker compose -f docker-compose-oidc.yml exec -T spark-submit bash -c "if [ ! -f /app/deps/aws-java-sdk-bundle-1.12.262.jar ]; then wget -qO /app/deps/aws-java-sdk-bundle-1.12.262.jar https://repo1.maven.org/maven2/com/amazonaws/aws-java-sdk-bundle/1.12.262/aws-java-sdk-bundle-1.12.262.jar; fi"
+put_jars -f docker-compose-oidc.yml
 
 echo "Step 5: Running Spark S3 integration test with STS SessionToken..."
 # AWS SessionProvider configuration added for STS token injection into Hadoop

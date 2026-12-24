@@ -1,20 +1,19 @@
 //! Looks after the copies of the blocks of the ranges that a node leads.
 //!
 //! Every Master hears from every ChunkServer, and remembers what it heard in
-//! a `MasterState`, whose code for healing, checking, balancing and encoding is
-//! used as it is. That code works on `MasterState::files`. Here they are in
-//! the key-value store: a round takes the files of the node's ranges into it
-//! a page at a time, and forgets them again.
+//! `Blocks` (blocks.rs), which schedules healing, checks, balancing and
+//! encoding for the files in `Blocks::files`. A round takes the files of the
+//! node's ranges into it a page at a time, and forgets them again.
 //!
 //! What was scheduled is remembered in memory, and lost with the node or when
 //! another one leads the range. This is safe, because copies have names
 //! (formal/tla/CopyNames.tla): whatever comes late does nothing wrong.
 
+use super::blocks::{heal_under_replicated_blocks, Blocks, PendingCopy};
 use super::change::{Change, Changed};
 use super::step::{Done, Load, Sample, Step, Steps};
 use super::*;
-use crate::dfs::{ChunkServerCommand, HeartbeatRequest, ReplicaReport};
-use crate::master::{heal_under_replicated_blocks, MasterState};
+use crate::dfs::{ChunkServerCommand, HeartbeatRequest};
 use raftstore::multi::node::MultiNode;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -102,7 +101,7 @@ impl Round {
 }
 
 pub struct Keeper {
-    pub state: Mutex<MasterState>,
+    pub state: Mutex<Blocks>,
     /// Discarded blocks whose copies are being deleted: their path, and the
     /// servers that have not said that theirs is gone.
     collecting: Mutex<HashMap<String, (String, HashSet<String>)>>,
@@ -117,13 +116,10 @@ pub struct Keeper {
 
 impl Keeper {
     pub fn new(config: Config) -> Self {
-        let mut state = MasterState {
-            named_copies: true,
+        let state = Blocks {
             survive_rack_loss: config.survive_rack_loss,
             ..Default::default()
         };
-        // Its commands have names instead of a term.
-        state.set_leadership(1);
         Keeper {
             state: Mutex::new(state),
             collecting: Default::default(),
@@ -134,7 +130,7 @@ impl Keeper {
         }
     }
 
-    fn state(&self) -> std::sync::MutexGuard<'_, MasterState> {
+    fn state(&self) -> std::sync::MutexGuard<'_, Blocks> {
         self.state.lock().expect("Mutex poisoned")
     }
 
@@ -164,12 +160,8 @@ impl Keeper {
         {
             let mut state = self.state();
             state.observe_heartbeat(&mut req, now);
-            state.confirm_deletes(&server, &req.deleted_blocks);
             for report in req.new_replicas {
-                let copy = state.copy_tracker.copies.get(&report.command_id).cloned();
-                if state.take_pending_copy(&report.command_id, &report.block_id, &report.location) {
-                    copied.extend(copy.map(|copy| (report, copy)));
-                }
+                copied.extend(state.take_pending_copy(&report));
             }
             for report in &req.encoded_blocks {
                 if let Err(e) = state.encode_reported(report, &server) {
@@ -183,8 +175,8 @@ impl Keeper {
                 }
             }
         }
-        for (report, copy) in copied {
-            self.record_copy(steps, report, copy).await;
+        for copy in copied {
+            self.record_copy(steps, copy).await;
         }
         for encode in converted {
             let change = Change::Encoded {
@@ -202,19 +194,16 @@ impl Keeper {
                 }
             };
             // The replicated copies are garbage by now (`Change::Encoded`).
-            self.state().ec_converted(&encode, done, &[]);
+            if !done {
+                self.state().discard_shards(&encode);
+            }
         }
         self.deleted(steps, &server, req.deleted_blocks).await;
         let mut state = self.state();
         state.pending_commands.remove(&server).unwrap_or_default()
     }
 
-    async fn record_copy(
-        &self,
-        steps: &impl Steps,
-        report: ReplicaReport,
-        copy: crate::master::PendingCopy,
-    ) {
+    async fn record_copy(&self, steps: &impl Steps, copy: PendingCopy) {
         let change = Change::Copied {
             block_id: copy.block_id.clone(),
             version: copy.version,
@@ -230,29 +219,7 @@ impl Keeper {
                 return;
             }
         };
-        let mut state = self.state();
-        if state.copy_tracker.waiting.remove(&copy.block_id) {
-            state.heal_wanted = true;
-        }
-        if changed == Changed::No {
-            tracing::info!(
-                "The copy of block {} on {} was made for old locations",
-                copy.block_id,
-                copy.target
-            );
-            return;
-        }
-        state.replica_recorded(&report, false); // it is good
-        if let Changed::Replaced { server, name } = changed {
-            tracing::info!(
-                "Block {} moved to {}; deleting copy {} on {}",
-                copy.block_id,
-                copy.target,
-                name,
-                server
-            );
-            state.delete_copy(&server, &copy.block_id, Some(name));
-        }
+        self.state().copied(&copy, changed);
     }
 
     /// Discarded blocks whose last copy is gone are forgotten.
@@ -323,8 +290,6 @@ impl Keeper {
                     .into_iter()
                     .collect();
                 round.audit = std::mem::take(&mut state.audit_wanted);
-                // With names, nothing has to wait for these.
-                state.copy_tracker.deletes.clear();
             }
             if round.tier {
                 self.write_reads(steps).await;
@@ -488,7 +453,7 @@ impl Keeper {
         cold
     }
 
-    fn tier(&self, state: &mut MasterState, now: u64) -> Vec<(String, u64)> {
+    fn tier(&self, state: &mut Blocks, now: u64) -> Vec<(String, u64)> {
         let old = |at: u64, limit: u64| at > 0 && now.saturating_sub(at) > limit;
         let mut cold = Vec::new();
         let mut encode = Vec::new();

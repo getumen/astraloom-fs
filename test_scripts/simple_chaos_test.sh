@@ -1,11 +1,11 @@
 #!/bin/bash
 
-# Simple chaos test - kills one server at a time (Sharded version)
+# Simple chaos test - kills one server at a time
 
 set -e
 source "$(dirname "$0")/lib/tls.sh"
 
-echo "🧪 Simple Chaos Test (Sharded)"
+echo "🧪 Simple Chaos Test"
 echo "==============================="
 
 COMPOSE_FILE="docker-compose.yml"
@@ -35,24 +35,24 @@ echo "Hello from Rust Hadoop DFS! This is a test of the replication system." > s
 # Upload via container
 echo "Uploading file..."
 docker cp simple_test.txt $MASTER_CONTAINER:/tmp/simple_test.txt
-docker exec $MASTER_CONTAINER /app/dfs_cli --master localhost:50051 put /tmp/simple_test.txt /simple.txt
+docker exec $MASTER_CONTAINER /app/dfs_cli put /tmp/simple_test.txt /simple.txt
 
 echo "✓ File uploaded"
 
 # List files
 echo ""
 echo "Files in DFS:"
-docker exec $MASTER_CONTAINER /app/dfs_cli --master localhost:50051 ls || true
+docker exec $MASTER_CONTAINER /app/dfs_cli ls || true
 
 # Kill a chunkserver
 echo ""
-echo "💀 Stopping chunkserver1-shard1..."
-docker compose -f $COMPOSE_FILE stop chunkserver1-shard1
+echo "💀 Stopping chunkserver1..."
+docker compose -f $COMPOSE_FILE stop chunkserver1
 
-# Try to download (may fail if file is on shard1)
+# The other servers have copies
 echo ""
 echo "📥 Downloading file with one server down..."
-if docker exec $MASTER_CONTAINER /app/dfs_cli --master localhost:50051 get /simple.txt /tmp/downloaded_simple.txt; then
+if docker exec $MASTER_CONTAINER /app/dfs_cli get /simple.txt /tmp/downloaded_simple.txt; then
     docker cp $MASTER_CONTAINER:/tmp/downloaded_simple.txt ./downloaded_simple.txt
     echo "✓ File downloaded successfully!"
 
@@ -72,14 +72,14 @@ fi
 
 # Restart server
 echo ""
-echo "♻️  Restarting chunkserver1-shard1..."
-docker compose -f $COMPOSE_FILE start chunkserver1-shard1
+echo "♻️  Restarting chunkserver1..."
+docker compose -f $COMPOSE_FILE start chunkserver1
 sleep 5
 
 # Verify download works after recovery
 echo ""
 echo "📥 Downloading file after recovery..."
-docker exec $MASTER_CONTAINER /app/dfs_cli --master localhost:50051 get /simple.txt /tmp/downloaded_recovery.txt
+docker exec $MASTER_CONTAINER /app/dfs_cli get /simple.txt /tmp/downloaded_recovery.txt
 docker cp $MASTER_CONTAINER:/tmp/downloaded_recovery.txt ./downloaded_recovery.txt
 echo "✓ File downloaded after recovery!"
 

@@ -17,8 +17,8 @@ pass() { echo "✅ $1"; }
 fail() { echo -e "❌ FAIL: $1"; exit 1; }
 
 COMPOSE="docker compose -f docker-compose.yml"
-CLI=(/app/dfs_cli --config-servers config-server:50050)
-CLIENT=dfs-master1 # any container with dfs_cli; routing uses the ShardMap
+CLI=(/app/dfs_cli)
+CLIENT=dfs-master1 # any container with dfs_cli
 WORK=$(mktemp -d)
 
 cleanup() {
@@ -190,7 +190,7 @@ for attempt in 1 2 3 4 5; do
 done
 [ "$first" -gt 0 ] || fail "no pipeline began with the stopped server, so nothing was tested"
 pass "12 writes succeeded, $first of them past a stopped first server"
-# The Master of the shard that has /replica_healing.
+# The Master that leads the range of /replica_healing.
 for _ in $(seq 1 30); do
     docker logs --since 40s dfs-master2 2>&1 | grep -q "ChunkServer $GONE:50052 is dead" && break
     sleep 1

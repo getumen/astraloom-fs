@@ -34,7 +34,7 @@ echo "🚀 Starting cluster..."
 docker compose down -v 2>/dev/null || true
 docker compose up -d --no-build
 
-# Wait for the S3 gateway, both shards and their Raft leaders
+# Wait for the S3 gateway, and the Masters
 source "$TEST_DIR/lib/common.sh"
 wait_s3_ready "$S3_ENDPOINT"
 wait_default_cluster

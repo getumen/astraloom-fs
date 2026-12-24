@@ -2,7 +2,7 @@
 # Three Masters whose metadata is in ranges (docs/multi_raft.md):
 #   - ranges split by themselves, and every node serves every file;
 #   - histories of concurrent clients are linearizable while ranges split and
-#     Masters are killed and paused;
+#     Masters are paused, killed, cut off and stopped, and a ChunkServer is killed;
 #   - a file that was deleted can be restored;
 #   - a node that is lost with its disk is replaced by a new one: every range
 #     gets three replicas again, without help;
@@ -17,7 +17,7 @@ fail() { echo -e "❌ FAIL: $1"; exit 1; }
 export RANGE_SPLIT_BYTES=3000 HEAL_INTERVAL_SECS=3 HEAL_SETTLE_SECS=5 NODE_DEAD_SECS=20 VERSION_KEEP_SECS=600
 COMPOSE="docker compose --profile fourth"
 CLIENT=dfs-chunkserver-extra # any container with dfs_cli that is never stopped
-CLI=(docker exec "$CLIENT" /app/dfs_cli --config-servers config-server:50050)
+CLI=(docker exec "$CLIENT" /app/dfs_cli)
 trap '$COMPOSE down -v >/dev/null 2>&1 || true' EXIT
 
 # "<range> <start> <leads> <member>,..." for each replica of the Master on port $1.
@@ -73,23 +73,37 @@ version=$("${CLI[@]}" versions /precious 2>/dev/null | grep ETag | cut -f1)
 "${CLI[@]}" delete /precious >/dev/null 2>&1
 pass "a deleted file was restored"
 
-for round in 1 2 3 4; do
+NETWORK="$(basename "$PWD")_dfs-network"
+round=0
+for fault in pause kill cut-off stop chunkserver; do
+    round=$((round + 1))
     for f in $("${CLI[@]}" ls 2>/dev/null | grep lin_ || true); do "${CLI[@]}" delete "$f" >/dev/null 2>&1; done
     "${CLI[@]}" workload --ops 100 --clients 5 --key-space 4 --rename-ratio 0.3 \
         --history "/tmp/h$round.jsonl" >/dev/null 2>&1 &
     workload=$!
     sleep 1
     victim=$(leader)
-    if [ $((round % 2)) -eq 0 ]; then
-        docker kill "$victim" >/dev/null && sleep 4 && docker start "$victim" >/dev/null
-    else
-        docker pause "$victim" >/dev/null && sleep 4 && docker unpause "$victim" >/dev/null
-    fi
-    wait $workload || fail "the workload of round $round failed"
+    case $fault in
+        pause) docker pause "$victim" >/dev/null && sleep 4 && docker unpause "$victim" >/dev/null ;;
+        kill) docker kill "$victim" >/dev/null && sleep 4 && docker start "$victim" >/dev/null ;;
+        cut-off)
+            docker network disconnect "$NETWORK" "$victim" && sleep 8
+            docker network connect --alias "$victim" --alias "${victim#dfs-}" "$NETWORK" "$victim"
+            ;;
+        stop) docker stop "$victim" >/dev/null && sleep 4 && docker start "$victim" >/dev/null ;;
+        chunkserver)
+            docker kill dfs-chunkserver1 >/dev/null && sleep 4 && docker start dfs-chunkserver1 >/dev/null
+            ;;
+    esac
+    wait $workload || fail "the workload of round $round ($fault) failed"
     checked=$("${CLI[@]}" check-history "/tmp/h$round.jsonl" 2>&1) || true
-    [[ "$checked" == *PASSED* ]] || fail "round $round is not linearizable: $checked"
+    [[ "$checked" == *PASSED* ]] || fail "round $round ($fault) is not linearizable: $checked"
+    # A history in which everything failed is linearizable too.
+    done_ok=$(docker exec "$CLIENT" cat "/tmp/h$round.jsonl" | jq -s '[.[] | select(.type == "return")
+        | select(.result == "ok" or .result == "not_found" or (.result | test("^(put|get)_ok:")))] | length')
+    [ "$done_ok" -ge 25 ] || fail "only $done_ok operations of round $round ($fault) succeeded"
 done
-pass "four histories are linearizable with a leader killed or paused in each"
+pass "$round histories are linearizable with a leader paused, killed, cut off or stopped, or a ChunkServer killed"
 
 docker rm -f dfs-master3 >/dev/null
 docker volume rm "$(basename "$PWD")_master3-data" >/dev/null

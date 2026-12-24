@@ -52,7 +52,7 @@ echo "Waiting for cluster to be ready (20s)..."
 sleep 20
 
 # Verify cluster is healthy
-if ! docker exec "$MASTER_CONTAINER" /app/dfs_cli --master localhost:50051 ls > /dev/null 2>&1; then
+if ! docker exec "$MASTER_CONTAINER" /app/dfs_cli ls > /dev/null 2>&1; then
     fail "Cluster failed to start"
 fi
 pass "Cluster started"
@@ -74,7 +74,7 @@ info "Generated 64KB test file"
 # Upload with EC RS(2,2): 2 data shards + 2 parity shards = 4 ChunkServers
 docker cp /tmp/ec_test_original.bin "${MASTER_CONTAINER}:/ec_test_original.bin"
 OUTPUT=$(docker exec "$MASTER_CONTAINER" \
-    /app/dfs_cli --master localhost:50051 \
+    /app/dfs_cli \
     put /ec_test_original.bin /ec/test.bin --ec-data 2 --ec-parity 2 2>&1)
 
 if ! echo "$OUTPUT" | grep -qi "EC RS(2,2)"; then
@@ -85,7 +85,7 @@ pass "EC file written: RS(2,2)"
 
 # Download and verify content
 docker exec "$MASTER_CONTAINER" \
-    /app/dfs_cli --master localhost:50051 \
+    /app/dfs_cli \
     get /ec/test.bin /ec_test_downloaded.bin
 
 docker cp "${MASTER_CONTAINER}:/ec_test_downloaded.bin" /tmp/ec_test_downloaded.bin
@@ -105,7 +105,7 @@ echo ""
 echo "🔍 Test 2: inspect shows EC metadata"
 
 INSPECT=$(docker exec "$MASTER_CONTAINER" \
-    /app/dfs_cli --master localhost:50051 \
+    /app/dfs_cli \
     inspect /ec/test.bin 2>&1)
 
 if ! echo "$INSPECT" | grep -q "EC RS(2,2)"; then
@@ -143,7 +143,7 @@ sleep 3
 rm -f /tmp/ec_test_degraded.bin
 docker exec "$MASTER_CONTAINER" rm -f /ec_test_degraded.bin
 if ! docker exec "$MASTER_CONTAINER" \
-    /app/dfs_cli --master localhost:50051 \
+    /app/dfs_cli \
     get /ec/test.bin /ec_test_degraded.bin; then
     fail "Degraded read: get failed with 1 CS down"
 fi
@@ -174,14 +174,14 @@ echo "🔀 Test 4: EC and replicated files coexist"
 echo "Hello, replicated world!" > /tmp/rep_test.txt
 docker cp /tmp/rep_test.txt "${MASTER_CONTAINER}:/rep_test.txt"
 docker exec "$MASTER_CONTAINER" \
-    /app/dfs_cli --master localhost:50051 \
+    /app/dfs_cli \
     put /rep_test.txt /rep/test.txt
 
 pass "Replicated file written"
 
 # Verify the EC file is still readable
 docker exec "$MASTER_CONTAINER" \
-    /app/dfs_cli --master localhost:50051 \
+    /app/dfs_cli \
     get /ec/test.bin /ec_verify.bin
 docker cp "${MASTER_CONTAINER}:/ec_verify.bin" /tmp/ec_test_downloaded.bin
 
@@ -193,7 +193,7 @@ fi
 
 # Verify replicated file is readable
 docker exec "$MASTER_CONTAINER" \
-    /app/dfs_cli --master localhost:50051 \
+    /app/dfs_cli \
     get /rep/test.txt /rep_downloaded.txt
 docker cp "${MASTER_CONTAINER}:/rep_downloaded.txt" /tmp/rep_downloaded.txt
 
@@ -205,9 +205,9 @@ fi
 
 # Inspect both files to verify storage policies
 EC_POLICY=$(docker exec "$MASTER_CONTAINER" \
-    /app/dfs_cli --master localhost:50051 inspect /ec/test.bin 2>&1 | grep "Storage:")
+    /app/dfs_cli inspect /ec/test.bin 2>&1 | grep "Storage:")
 REP_POLICY=$(docker exec "$MASTER_CONTAINER" \
-    /app/dfs_cli --master localhost:50051 inspect /rep/test.txt 2>&1 | grep "Storage:")
+    /app/dfs_cli inspect /rep/test.txt 2>&1 | grep "Storage:")
 
 info "EC file:  $EC_POLICY"
 info "Rep file: $REP_POLICY"

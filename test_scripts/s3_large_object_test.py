@@ -53,8 +53,8 @@ def data(n, seed):
 
 def blocks_of(key):
     out = subprocess.run(
-        ["docker", "exec", "dfs-master1", "/app/dfs_cli", "--master",
-         "localhost:50051", "inspect", f"/{BUCKET}/{key}"],
+        ["docker", "exec", "dfs-master1", "/app/dfs_cli",
+         "inspect", f"/{BUCKET}/{key}"],
         capture_output=True, text=True, check=True,
     ).stdout
     for line in out.splitlines():
@@ -120,7 +120,9 @@ def s3_server_state():
 def s3_server_memory_peak():
     """The highest memory use of the gateway's container since it started."""
     out = subprocess.run(
-        ["docker", "exec", "dfs-s3-server", "cat", "/sys/fs/cgroup/memory.peak"],
+        # Of cgroup v2, or else of v1.
+        ["docker", "exec", "dfs-s3-server", "sh", "-c",
+         "cd /sys/fs/cgroup && { cat memory.peak 2>/dev/null || cat memory/memory.max_usage_in_bytes; }"],
         capture_output=True, text=True,
     )
     check(out.returncode == 0, f"the gateway is running to report its memory ({s3_server_state()})")

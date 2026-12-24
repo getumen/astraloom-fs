@@ -67,7 +67,7 @@ spec:
                 --ca-cert /certs/ca.crt --tls-cert /certs/tls.crt --tls-key /certs/tls.key \
                 --addr 0.0.0.0:{{ .Values.chunkserver.port }} \
                 --advertise-addr ${HOSTNAME}.{{ include "rust-hadoop.fullname" . }}-chunkserver:{{ .Values.chunkserver.port }} \
-                --config-servers {{ include "rust-hadoop.configServers" . }} \
+                --masters {{ include "rust-hadoop.masters" . }} \
                 --storage-dir /data/chunks \
                 {{- if .Values.chunkserver.coldStorageDir }}
                 --cold-storage-dir {{ .Values.chunkserver.coldStorageDir }} \

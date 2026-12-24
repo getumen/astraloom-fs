@@ -50,7 +50,7 @@ spec:
   ca:
     secretName: {{ $ca }}
 {{- end }}
-{{- range $role := list "master" "config" "chunkserver" "client" }}
+{{- range $role := list "master" "chunkserver" "client" }}
 ---
 apiVersion: cert-manager.io/v1
 kind: Certificate

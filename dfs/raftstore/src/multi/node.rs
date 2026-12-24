@@ -358,10 +358,14 @@ impl<T: Transport> Runner<T> {
 }
 
 /// Messages over HTTP: POST `<url of the node>/raft/ranges`, with all messages
-/// that wait for a node in one request, one request to a node at a time.
+/// that wait for a node in one request, one request to a node at a time. Each
+/// request says where its sender is reached, as not every node that gets
+/// messages knows who sends them.
 #[derive(Clone)]
 pub struct HttpTransport {
     client: reqwest::Client,
+    /// The URL of this node.
+    own: String,
     nodes: Arc<RwLock<HashMap<NodeId, Outbox>>>,
 }
 
@@ -371,16 +375,13 @@ struct Outbox {
 }
 
 impl HttpTransport {
-    /// Must be called in a Tokio runtime. `client` authenticates both ends.
-    pub fn new(client: reqwest::Client, urls: HashMap<NodeId, String>) -> Self {
-        let transport = Self {
+    /// `client` authenticates both ends.
+    pub fn new(client: reqwest::Client, own: String) -> Self {
+        Self {
             client,
+            own,
             nodes: Default::default(),
-        };
-        for (node, url) in urls {
-            transport.set_url(node, url);
         }
-        transport
     }
 
     /// A node is there now, also one that is new. Must be called in a runtime.
@@ -389,16 +390,17 @@ impl HttpTransport {
         if nodes.get(&node).is_some_and(|o| o.url == url) {
             return;
         }
-        let messages = Self::outbox(self.client.clone(), format!("{url}/raft/ranges"));
+        let messages = self.outbox(format!("{url}/raft/ranges"));
         nodes.insert(node, Outbox { url, messages });
     }
 
-    fn outbox(client: reqwest::Client, url: String) -> mpsc::Sender<RangeMessage> {
+    fn outbox(&self, url: String) -> mpsc::Sender<RangeMessage> {
         let (tx, mut rx) = mpsc::channel(OUTBOX);
+        let (client, own) = (self.client.clone(), self.own.clone());
         tokio::spawn(async move {
             let mut messages = Vec::new();
             while rx.recv_many(&mut messages, BATCH).await > 0 {
-                let body = match encode_messages(&messages) {
+                let body = match encode_messages(&own, &messages) {
                     Ok(body) => body,
                     Err(e) => {
                         tracing::error!("Raft messages cannot be encoded: {:#}", e);
@@ -427,12 +429,13 @@ impl Transport for HttpTransport {
     }
 }
 
-fn encode_messages(messages: &[RangeMessage]) -> Result<Vec<u8>> {
-    Ok(postcard::to_stdvec(messages)?)
+fn encode_messages(own: &str, messages: &[RangeMessage]) -> Result<Vec<u8>> {
+    Ok(postcard::to_stdvec(&(own, messages))?)
 }
 
-/// The messages in the body of a POST to `/raft/ranges`.
-pub fn decode_messages(body: &[u8]) -> Result<Vec<RangeMessage>> {
+/// The URL of the sender and the messages in the body of a POST to
+/// `/raft/ranges`.
+pub fn decode_messages(body: &[u8]) -> Result<(String, Vec<RangeMessage>)> {
     postcard::from_bytes(body).context("Raft messages")
 }
 

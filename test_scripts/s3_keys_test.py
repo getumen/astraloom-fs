@@ -264,7 +264,7 @@ def requests(results):
 
     # A policy that cannot be read denies.
     subprocess.run(["docker", "exec", "dfs-master1", "sh", "-c",
-                    "echo '{' > /tmp/p && /app/dfs_cli --config-servers config-server:50050 "
+                    "echo '{' > /tmp/p && /app/dfs_cli "
                     "put /tmp/p /music/.s3_bucket_policy"], check=True, capture_output=True)
     _check(results, "a bucket whose policy cannot be read is closed",
            request("GET", "/music/k", ADMIN), denied)

@@ -1,8 +1,6 @@
 use clap::{Parser, Subcommand};
-use dfs_client::dfs::master_service_client::MasterServiceClient;
-use dfs_client::dfs::*;
 use dfs_client::Client;
-use dfs_common::security::{ClusterTls, Role, TlsArgs};
+use dfs_common::security::{ClusterTls, TlsArgs};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -15,11 +13,16 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
     long_about = "Rust Hadoop DFS CLI\n\nAutomatically discovers the Leader Master node and retries operations on failure."
 )]
 struct Cli {
-    #[arg(short, long, default_value = "127.0.0.1:50051")]
-    master: String,
-
-    #[arg(long, value_delimiter = ',')]
-    config_servers: Vec<String>,
+    /// Addresses (host:port) of some Masters, separated by commas. The others
+    /// are found from them.
+    #[arg(
+        short,
+        long,
+        env = "MASTERS",
+        value_delimiter = ',',
+        default_value = "127.0.0.1:50051"
+    )]
+    masters: Vec<String>,
 
     #[arg(long, default_value_t = 5)]
     max_retries: usize,
@@ -79,30 +82,12 @@ enum Commands {
     Delete {
         path: String,
     },
-    /// Rename a file (supports cross-shard rename)
+    /// Rename a file
     Rename {
         /// Source file path
         source: String,
         /// Destination file path
         dest: String,
-    },
-    /// Get or set Safe Mode status
-    SafeMode {
-        #[command(subcommand)]
-        action: SafeModeAction,
-    },
-    /// Raft cluster management
-    Cluster {
-        #[command(subcommand)]
-        action: ClusterAction,
-    },
-    /// Trigger background data shuffling for a prefix
-    Shuffle {
-        prefix: String,
-    },
-    /// Move the key range [split_key, end of its range) to a standby shard
-    Split {
-        split_key: String,
     },
     /// Move one replica of a block of a file to another ChunkServer
     MoveBlock {
@@ -133,6 +118,11 @@ enum Commands {
         /// Let it have ranges again
         #[arg(long)]
         undo: bool,
+    },
+    /// Take a Master that is gone for good off the list that ChunkServers and
+    /// clients get. Refused while the others hear it.
+    Forget {
+        id: u64,
     },
     /// Run performance benchmarks
     Benchmark {
@@ -220,34 +210,6 @@ pub enum BenchmarkAction {
     },
 }
 
-#[derive(Subcommand)]
-enum SafeModeAction {
-    /// Get current Safe Mode status
-    Get,
-    /// Enter Safe Mode (block writes)
-    Enter,
-    /// Leave Safe Mode (allow writes)
-    Leave,
-}
-
-#[derive(Subcommand)]
-enum ClusterAction {
-    /// Get cluster information
-    Info,
-    /// Add a server to the Raft cluster
-    AddServer {
-        /// Server ID to add
-        server_id: u32,
-        /// The server's Raft URL, https://HOST:HTTP-PORT
-        server_address: String,
-    },
-    /// Remove a server from the Raft cluster
-    RemoveServer {
-        /// Server ID to remove
-        server_id: u32,
-    },
-}
-
 fn parse_s3_url(url: &str) -> anyhow::Result<(String, String)> {
     let path = url
         .strip_prefix("s3://")
@@ -301,13 +263,8 @@ async fn main() -> anyhow::Result<()> {
             .ok_or_else(|| missing("--tls-key (DFS_TLS_KEY)"))?,
     })?;
 
-    let master_addrs: Vec<String> = cli
-        .master
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .collect();
-
-    let client = Client::new(master_addrs, cli.config_servers, tls.clone())
+    let masters: Vec<String> = cli.masters.iter().map(|m| m.trim().to_string()).collect();
+    let client = Client::new(masters, tls.clone())
         .with_retry_config(cli.max_retries, cli.initial_backoff_ms);
 
     for alias_pair in cli.host_alias {
@@ -318,14 +275,6 @@ async fn main() -> anyhow::Result<()> {
 
     let client = Arc::new(client);
 
-    async fn connect_master(
-        master: &str,
-        tls: &ClusterTls,
-    ) -> anyhow::Result<MasterServiceClient<tonic::transport::Channel>> {
-        Ok(MasterServiceClient::new(
-            tls.connect(master, Role::Master).await?,
-        ))
-    }
     match cli.command {
         Commands::Ls => {
             let files = client.list_all_files().await?;
@@ -398,17 +347,6 @@ async fn main() -> anyhow::Result<()> {
                 println!("File not found: {}", path);
             }
         }
-        Commands::Split { split_key } => {
-            let split = client.split_range(&split_key).await?;
-            println!(
-                "Split {}: moving [{}, {}) from {} to {}",
-                split.split_id,
-                split.start,
-                split.end.as_deref().unwrap_or("end"),
-                split.source_shard,
-                split.target_shard
-            );
-        }
         Commands::Versions { path } => {
             for old in client.list_versions(&path).await? {
                 let version = old.metadata.unwrap_or_default();
@@ -439,6 +377,10 @@ async fn main() -> anyhow::Result<()> {
                 }
             );
         }
+        Commands::Forget { id } => {
+            client.forget_node(id).await?;
+            println!("Node {id} is not on the list any more; it returns if it runs again");
+        }
         Commands::MoveBlock {
             path,
             block_id,
@@ -456,127 +398,6 @@ async fn main() -> anyhow::Result<()> {
         Commands::Rename { source, dest } => {
             client.rename_file(&source, &dest).await?;
             println!("File renamed successfully: {} -> {}", source, dest);
-        }
-        Commands::SafeMode { action } => {
-            let mut grpc_client = connect_master(&cli.master, &tls).await?;
-
-            match action {
-                SafeModeAction::Get => {
-                    let response = grpc_client
-                        .get_safe_mode_status(GetSafeModeStatusRequest {})
-                        .await?
-                        .into_inner();
-
-                    println!("Safe Mode Status:");
-                    println!("  Active: {}", response.is_safe_mode);
-                    println!("  Manual: {}", response.is_manual);
-                    println!("  ChunkServers: {}", response.chunk_server_count);
-                    println!(
-                        "  Blocks: {}/{}",
-                        response.reported_blocks, response.expected_blocks
-                    );
-                    println!("  Threshold: {}%", (response.threshold * 100.0) as u32);
-                }
-                SafeModeAction::Enter => {
-                    let response = grpc_client
-                        .set_safe_mode(SetSafeModeRequest { enter: true })
-                        .await?
-                        .into_inner();
-
-                    if response.success {
-                        println!("Entered Safe Mode");
-                    } else {
-                        println!("Failed to enter Safe Mode: {}", response.error_message);
-                    }
-                }
-                SafeModeAction::Leave => {
-                    let response = grpc_client
-                        .set_safe_mode(SetSafeModeRequest { enter: false })
-                        .await?
-                        .into_inner();
-
-                    if response.success {
-                        println!("Left Safe Mode");
-                    } else {
-                        println!("Failed to leave Safe Mode: {}", response.error_message);
-                    }
-                }
-            }
-        }
-        Commands::Cluster { action } => {
-            let mut grpc_client = connect_master(&cli.master, &tls).await?;
-
-            match action {
-                ClusterAction::Info => {
-                    let response = grpc_client
-                        .get_cluster_info(GetClusterInfoRequest {})
-                        .await?
-                        .into_inner();
-
-                    println!("Raft Cluster Info:");
-                    println!("  Node ID: {}", response.node_id);
-                    println!("  Role: {}", response.role);
-                    println!("  Term: {}", response.current_term);
-                    println!("  Leader ID: {}", response.leader_id);
-                    println!("  Leader Address: {}", response.leader_address);
-                    println!("  Commit Index: {}", response.commit_index);
-                    println!("  Last Applied: {}", response.last_applied);
-                    println!("  Members ({}):", response.members.len());
-                    for member in response.members {
-                        println!(
-                            "    - [{}] {} {}",
-                            member.server_id,
-                            member.address,
-                            if member.is_self { "(self)" } else { "" }
-                        );
-                    }
-                }
-                ClusterAction::AddServer {
-                    server_id,
-                    server_address,
-                } => {
-                    let response = grpc_client
-                        .add_raft_server(AddRaftServerRequest {
-                            server_id,
-                            server_address: server_address.clone(),
-                        })
-                        .await?
-                        .into_inner();
-
-                    if response.success {
-                        println!(
-                            "Adding server {} ({}): catch-up started, then joint consensus",
-                            server_id, server_address
-                        );
-                    } else {
-                        anyhow::bail!(
-                            "Failed to add server: {}{}",
-                            response.error_message,
-                            leader_hint_suffix(&response.leader_hint)
-                        );
-                    }
-                }
-                ClusterAction::RemoveServer { server_id } => {
-                    let response = grpc_client
-                        .remove_raft_server(RemoveRaftServerRequest { server_id })
-                        .await?
-                        .into_inner();
-
-                    if response.success {
-                        println!("Removing server {}: joint consensus started", server_id);
-                    } else {
-                        anyhow::bail!(
-                            "Failed to remove server: {}{}",
-                            response.error_message,
-                            leader_hint_suffix(&response.leader_hint)
-                        );
-                    }
-                }
-            }
-        }
-        Commands::Shuffle { prefix } => {
-            client.initiate_shuffle(&prefix).await?;
-            println!("Triggered background shuffling for prefix: {}", prefix);
         }
         Commands::Presign { .. } | Commands::CheckHistory { .. } => {
             unreachable!("offline commands are handled before connecting")
@@ -875,14 +696,6 @@ fn print_stats(
     println!("----------------------------------------");
 }
 
-fn leader_hint_suffix(hint: &str) -> String {
-    if hint.is_empty() {
-        String::new()
-    } else {
-        format!(" (leader hint: {})", hint)
-    }
-}
-
 /// Commands that do not talk to the cluster.
 fn run_offline(command: Commands) -> anyhow::Result<()> {
     match command {
@@ -990,8 +803,9 @@ fn describe_node(node: &dfs_client::dfs::MasterNode, now_ms: u64) -> String {
         format!("{} ranges\tleads {}", node.replicas, node.leads)
     };
     let draining = if node.draining { "\tdraining" } else { "" };
+    let forgotten = if node.listed { "" } else { "\tforgotten" };
     format!(
-        "{}\t{}\track {:?}\t{state}{draining}",
+        "{}\t{}\track {:?}\t{state}{draining}{forgotten}",
         node.id, node.url, node.rack
     )
 }
@@ -1036,6 +850,8 @@ mod tests {
             replicas: 5,
             leads: 2,
             rack: "a".to_string(),
+            address: "m3:50051".to_string(),
+            listed: true,
         };
         let line = |now| super::describe_node(&node, now);
         assert_eq!(

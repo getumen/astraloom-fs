@@ -22,7 +22,7 @@ fail() { echo -e "${RED}✗ $1${NC}"; exit 1; }
 info() { echo -e "${YELLOW}  $1${NC}"; }
 
 MASTER_CONTAINER="dfs-master1"
-CLI=(docker exec "$MASTER_CONTAINER" /app/dfs_cli --master localhost:50051)
+CLI=(docker exec "$MASTER_CONTAINER" /app/dfs_cli)
 FILE=/conv/data.bin
 WORK=$(mktemp -d)
 STOPPED=""

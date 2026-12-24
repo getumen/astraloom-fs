@@ -100,7 +100,7 @@ def test_complex_operations(spark, bucket_name):
     print("\n=== Test: SQL and Aggregations ===")
 
     output_path = f"s3a://{bucket_name}/test-data/employees.csv"
-    df = spark.read.option("header", "true").inferSchema(True).csv(output_path)
+    df = spark.read.option("header", "true").option("inferSchema", "true").csv(output_path)
     df.createOrReplaceTempView("employees")
 
     # SQL Test

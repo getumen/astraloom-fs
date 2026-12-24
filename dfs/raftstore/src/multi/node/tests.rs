@@ -32,7 +32,9 @@ impl Cluster {
                     "/raft/ranges",
                     post(|State(slot): State<Slot>, body: Bytes| async move {
                         if let Some(node) = &*slot.lock().unwrap() {
-                            node.receive(decode_messages(&body).unwrap());
+                            let (from, messages) = decode_messages(&body).unwrap();
+                            assert!(from.starts_with("http://127.0.0.1:"));
+                            node.receive(messages);
                         }
                     }),
                 )
@@ -58,7 +60,10 @@ impl Cluster {
         };
         raft.open(1, all, &[1, 2, 3]).unwrap();
         raft.open_others().unwrap();
-        let transport = HttpTransport::new(reqwest::Client::new(), self.urls.clone());
+        let transport = HttpTransport::new(reqwest::Client::new(), self.urls[&n].clone());
+        for (other, url) in &self.urls {
+            transport.set_url(*other, url.clone());
+        }
         let node = MultiNode::start(raft, transport).unwrap();
         *self.slots[&n].lock().unwrap() = Some(node);
     }

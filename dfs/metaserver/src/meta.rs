@@ -1,7 +1,6 @@
 //! The metadata of files on a key-value store (docs/multi_raft.md).
 //!
-//! **Not in use yet**: the Master still applies `MasterCommand`s to a
-//! `MasterState`. Here are staging a write, allocating its blocks, publishing
+//! Here are staging a write, allocating its blocks, publishing
 //! it, also as one version of several parts, aborting it, changing a file's
 //! attributes, deleting it, and renaming it (rename.rs), deleting a bucket
 //! (bucket.rs), what a leader changes by itself (change.rs), and what it does
@@ -18,12 +17,11 @@
 //! (formal/tla/RequestRecord.tla).
 
 use crate::dfs::{BlockInfo, BlockReport, ComposeFileRequest, FileMetadata, WritePrecondition};
-use crate::master::{
-    check_precondition, fill_reports, reports_every_block, BAD_BLOCK_REPORTS, INVALID_PART,
-    NO_SUCH_UPLOAD, PATH_LOCKED_ERROR, PRECONDITION_FAILED,
-};
-use crate::sessions::STALE_REQUEST;
 use anyhow::{Context as _, Result};
+use checks::{
+    check_precondition, fill_reports, reports_every_block, BAD_BLOCK_REPORTS, INVALID_PART,
+    NO_SUCH_UPLOAD, PATH_LOCKED_ERROR, PRECONDITION_FAILED, STALE_REQUEST,
+};
 use prost::Message;
 use raftstore::kv::{update, Key, Kv, KvError, Latches, View, WriteBatch};
 use serde::{Deserialize, Serialize};
@@ -38,6 +36,7 @@ mod kind {
     pub const FILE: u8 = b'f';
     pub const GARBAGE: u8 = b'g';
     pub const LOCK: u8 = b't';
+    pub const MASTERS: u8 = b'm';
     pub const NODE: u8 = b'n';
     pub const OLD: u8 = b'o';
     pub const PUBLISHED: u8 = b'p';
@@ -948,8 +947,11 @@ fn failed(e: anyhow::Error) -> KvError {
     KvError::Other(format!("{e:#}"))
 }
 
+pub mod blocks;
 pub mod bucket;
 pub mod change;
+pub mod checks;
+pub mod contacts;
 pub mod keeper;
 pub mod placement;
 pub mod rename;
@@ -961,10 +963,24 @@ pub mod sweep;
 use step::{Done, Step, Steps};
 
 #[cfg(test)]
-mod against_master;
+mod audit_conformance;
 #[cfg(test)]
 mod conformance;
 #[cfg(test)]
+mod encode_conformance;
+#[cfg(test)]
+mod fork;
+#[cfg(test)]
+mod garbage_conformance;
+#[cfg(test)]
 mod heal_conformance;
 #[cfg(test)]
+mod moving_conformance;
+#[cfg(test)]
+mod put_conformance;
+#[cfg(test)]
+mod spread_conformance;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod write_conformance;

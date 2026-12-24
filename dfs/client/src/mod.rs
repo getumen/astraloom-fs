@@ -12,8 +12,8 @@ use crate::dfs::{
 };
 use anyhow::{anyhow, bail};
 use dfs_common::integrity::{self, Hash};
+use dfs_common::masters::Masters;
 use dfs_common::security::{ClusterTls, Role};
-use dfs_common::sharding::ShardMap;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -37,34 +37,29 @@ const MASTER_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const PIPELINE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Time allowed for one metadata RPC; Masters answer in milliseconds when healthy.
 const MASTER_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a client asks for the list of the Masters, and for how long.
+const LIST_EVERY: Duration = Duration::from_secs(30);
+const LIST_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// This client's session at the Masters (ClientSession in dfs.proto): each
-/// request that changes state gets a sequence number, and every attempt of
-/// it is sent with the same one, so that a shard applies it at most once
-/// however often it is retried. Shared by the clones of a Client. When a
-/// shard says the session expired, later requests use a new client id (a new
-/// session): an expired one is never accepted again. A request no attempt of
-/// which may have been applied moves to the new session too; any other
-/// fails with its outcome unknown.
+/// Gives the requests that change state their identity (ClientSession in
+/// dfs.proto): every attempt of a request has the same, so that it is done at
+/// most once however often it is tried. Shared by the clones of a Client.
 #[derive(Debug)]
 struct Session {
-    client_id: std::sync::RwLock<String>,
+    client_id: String,
     last_seq: std::sync::atomic::AtomicU64,
-    /// The requests not answered (nor given up) yet.
-    outstanding: std::sync::Mutex<std::collections::BTreeSet<u64>>,
 }
 
 impl Session {
     fn new() -> Arc<Self> {
         Arc::new(Session {
-            client_id: std::sync::RwLock::new(uuid::Uuid::new_v4().to_string()),
+            client_id: uuid::Uuid::new_v4().to_string(),
             last_seq: std::sync::atomic::AtomicU64::new(0),
-            outstanding: Default::default(),
         })
     }
 
     /// Starts a request that changes state.
-    fn begin(self: &Arc<Self>) -> Arc<Mutation> {
+    fn begin(&self) -> crate::dfs::ClientSession {
         // Rises with every request, and is otherwise the time in milliseconds:
         // the Masters forget the answers to old requests by it.
         let now = std::time::SystemTime::now()
@@ -72,114 +67,17 @@ impl Session {
             .map_or(0, |d| d.as_millis() as u64);
         let order = std::sync::atomic::Ordering::SeqCst;
         self.last_seq.fetch_max(now.saturating_sub(1), order);
-        let seq = self.last_seq.fetch_add(1, order) + 1;
-        self.outstanding.lock().expect("Mutex poisoned").insert(seq);
-        Arc::new(Mutation {
-            session: self.clone(),
-            client_id: std::sync::Mutex::new(self.current_id()),
-            seq,
-            uncertain: std::sync::atomic::AtomicBool::new(false),
-            unanswered: std::sync::atomic::AtomicUsize::new(0),
-        })
-    }
-
-    fn current_id(&self) -> String {
-        self.client_id.read().expect("RwLock poisoned").clone()
-    }
-
-    /// The session `expired` expired at a shard: requests started from now
-    /// on use a new client id, which this returns.
-    fn expired(&self, expired: &str) -> String {
-        let mut id = self.client_id.write().expect("RwLock poisoned");
-        if *id == expired {
-            *id = uuid::Uuid::new_v4().to_string();
-        }
-        id.clone()
-    }
-}
-
-/// One request that changes state, for all its attempts. Dropping it (the
-/// request answered, or given up) lets the shards forget its response.
-#[derive(Debug)]
-struct Mutation {
-    session: Arc<Session>,
-    /// The client id the request is sent under: the same in every attempt,
-    /// unless the session expired before any attempt may have been applied.
-    client_id: std::sync::Mutex<String>,
-    seq: u64,
-    /// An attempt's outcome is unknown: it may have been applied.
-    uncertain: std::sync::atomic::AtomicBool,
-    /// Attempts sent and not observed: one dropped unanswered (a timeout,
-    /// a hedge that lost) may have been applied.
-    unanswered: std::sync::atomic::AtomicUsize,
-}
-
-impl Mutation {
-    /// The session field of an attempt, which is then sent and its result
-    /// passed to `observed`.
-    fn proto(&self) -> Option<crate::dfs::ClientSession> {
-        use std::sync::atomic::Ordering::SeqCst;
-        if self.unanswered.fetch_add(1, SeqCst) > 0 {
-            self.uncertain.store(true, SeqCst);
-        }
-        let outstanding = self.session.outstanding.lock().expect("Mutex poisoned");
-        Some(crate::dfs::ClientSession {
-            client_id: self.client_id.lock().expect("Mutex poisoned").clone(),
-            seq: self.seq,
-            acked_below: outstanding.first().copied().unwrap_or(self.seq),
-        })
-    }
-
-    /// Notes the result of an attempt. A shard that says the session
-    /// expired moves later requests to a new session, and this one too if
-    /// none of its attempts may have been applied: then it is retried.
-    fn observed<T>(&self, result: Result<T, tonic::Status>) -> Result<T, tonic::Status> {
-        self.unanswered
-            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        let Err(status) = &result else {
-            return result;
-        };
-        let msg = status.message();
-        if msg.starts_with("SESSION_EXPIRED") {
-            let mut id = self.client_id.lock().expect("Mutex poisoned");
-            let new_id = self.session.expired(&id);
-            if !self.uncertain.load(std::sync::atomic::Ordering::SeqCst) {
-                *id = new_id;
-                return Err(tonic::Status::unavailable(format!(
-                    "{}; never applied, so sent again in a new session",
-                    msg
-                )));
-            }
-            return result;
-        }
-        // Refused before it was proposed, or refused when applied without
-        // being applied (a range that moved away).
-        let not_applied = msg.starts_with("Not Leader")
-            || msg.starts_with("REDIRECT:")
-            || msg.starts_with("RANGE_UNAVAILABLE")
-            || status.code() == tonic::Code::InvalidArgument;
-        if !not_applied {
-            self.uncertain
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-        result
-    }
-}
-
-impl Drop for Mutation {
-    fn drop(&mut self) {
-        if let Ok(mut outstanding) = self.session.outstanding.lock() {
-            outstanding.remove(&self.seq);
+        crate::dfs::ClientSession {
+            client_id: self.client_id.clone(),
+            seq: self.last_seq.fetch_add(1, order) + 1,
         }
     }
 }
 
 #[derive(Clone)]
 pub struct Client {
-    master_addrs: Vec<String>,
-    shard_map: Arc<RwLock<ShardMap>>,
-    host_aliases: Arc<RwLock<HashMap<String, String>>>,
-    config_server_addrs: Vec<String>,
+    masters: Arc<Masters>,
+    host_aliases: Aliases,
     max_retries: usize,
     initial_backoff_ms: u64,
     /// This client's identity for mutual TLS with the cluster.
@@ -395,7 +293,6 @@ pub struct BlockWriter {
     dest: String,
     writer_id: String,
     opts: WriteOptions,
-    alloc_masters: Vec<String>,
     /// Data of the next block.
     pending: Vec<u8>,
     blocks: Vec<crate::dfs::BlockReport>,
@@ -450,7 +347,7 @@ impl BlockWriter {
     async fn write_block(&mut self, block: Vec<u8>) -> anyhow::Result<()> {
         let info = self
             .client
-            .write_next_block(&self.dest, &self.writer_id, &self.alloc_masters, block)
+            .write_next_block(&self.dest, &self.writer_id, block)
             .await?;
         self.blocks.push(info);
         Ok(())
@@ -473,13 +370,13 @@ impl BlockWriter {
             .unwrap()
             .as_millis() as u64;
         let opts = &self.opts;
-        let m = self.client.session.begin();
+        let session = self.client.session.begin();
         let (complete_resp, _) = self
             .client
-            .execute_rpc(Some(&self.dest), |mut client| {
-                let m = m.clone();
+            .execute_rpc(|mut client| {
+                let session = session.clone();
                 let complete_req = tonic::Request::new(CompleteFileRequest {
-                    session: m.proto(),
+                    session: Some(session),
                     path: self.dest.clone(),
                     writer_id: self.writer_id.clone(),
                     size: self.size,
@@ -492,7 +389,7 @@ impl BlockWriter {
                     part_of: opts.part_of.clone().unwrap_or_default(),
                     container: opts.container.clone().unwrap_or_default(),
                 });
-                async move { m.observed(client.complete_file(complete_req).await) }
+                async move { client.complete_file(complete_req).await }
             })
             .await?;
         published(complete_resp.into_inner())
@@ -514,24 +411,25 @@ fn published(resp: crate::dfs::CompleteFileResponse) -> anyhow::Result<crate::df
 }
 
 impl Client {
-    pub fn new(
-        master_addrs: Vec<String>,
-        config_server_addrs: Vec<String>,
-        tls: ClusterTls,
-    ) -> Self {
-        // Initialize with default (empty) ShardMap.
-        Self {
-            master_addrs,
-            shard_map: Arc::new(RwLock::new(ShardMap::new())),
+    /// `seeds` are the addresses of some Masters of the cluster; the others are
+    /// found from them (docs/finding_masters.md). In a Tokio runtime, a task
+    /// keeps the list up to date for as long as a clone of the client is there.
+    pub fn new(seeds: Vec<String>, tls: ClusterTls) -> Self {
+        let client = Self {
+            masters: Arc::new(Masters::new(seeds)),
             host_aliases: Arc::new(RwLock::new(HashMap::new())),
-            config_server_addrs,
             max_retries: MAX_RETRIES,
             initial_backoff_ms: INITIAL_BACKOFF_MS,
             tls,
             hedge_delay_ms: None,
             block_size: DEFAULT_BLOCK_SIZE,
             session: Session::new(),
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let (masters, tls) = (Arc::downgrade(&client.masters), client.tls.clone());
+            runtime.spawn(keep_list(masters, tls, client.host_aliases.clone()));
         }
+        client
     }
 
     pub fn with_retry_config(mut self, max_retries: usize, initial_backoff_ms: u64) -> Self {
@@ -555,24 +453,13 @@ impl Client {
         self
     }
 
-    pub fn set_shard_map(&self, map: ShardMap) {
-        let mut w = self.shard_map.write().unwrap();
-        *w = map;
-    }
-
     pub fn add_host_alias(&self, alias: impl Into<String>, real: impl Into<String>) {
         let mut w = self.host_aliases.write().unwrap();
         w.insert(alias.into(), real.into());
     }
 
     fn resolve_url(&self, url: &str) -> String {
-        let map = self.host_aliases.read().unwrap();
-        for (alias, real) in map.iter() {
-            if url.contains(alias) {
-                return url.replace(alias, real);
-            }
-        }
-        url.to_string()
+        resolve(&self.host_aliases, url)
     }
 
     async fn connect_endpoint(&self, addr: &str, server: Role) -> anyhow::Result<Channel> {
@@ -607,13 +494,10 @@ impl Client {
 
     pub async fn list_files(&self, path: &str) -> anyhow::Result<Vec<String>> {
         let (response, _) = self
-            .execute_rpc(Some(path), |mut client| {
+            .execute_rpc(|mut client| {
                 let path = path.to_string();
                 async move {
-                    let request = tonic::Request::new(ListFilesRequest {
-                        path,
-                        whole_shard: false,
-                    });
+                    let request = tonic::Request::new(ListFilesRequest { path });
                     client.list_files(request).await
                 }
             })
@@ -622,51 +506,13 @@ impl Client {
         Ok(response.into_inner().files)
     }
 
-    /// The Masters of each shard (the configured Masters as one shard if
-    /// there is no shard map), after refreshing the shard map.
-    async fn shard_peer_lists(&self) -> Vec<Vec<String>> {
-        if !self.config_server_addrs.is_empty() {
-            let _ = self.refresh_shard_map().await;
-        }
-        let map = self.shard_map.read().unwrap();
-        let shards = map.get_all_shards();
-        if shards.is_empty() {
-            return vec![self.master_addrs.clone()];
-        }
-        shards
-            .iter()
-            .map(|shard_id| map.get_shard_peers(shard_id).unwrap_or_default())
-            .filter(|peers| !peers.is_empty())
-            .collect()
-    }
-
-    /// Every file of every shard. Fails if a shard cannot be reached.
+    /// Every file.
     pub async fn list_all_files(&self) -> anyhow::Result<Vec<String>> {
-        let mut all_files = std::collections::HashSet::new();
-        for peers in self.shard_peer_lists().await {
-            let (response, _) = self
-                .execute_rpc_internal(
-                    &peers,
-                    self.max_retries,
-                    self.initial_backoff_ms,
-                    |mut client| async move {
-                        let request = tonic::Request::new(ListFilesRequest {
-                            path: "/".to_string(),
-                            whole_shard: true,
-                        });
-                        client.list_files(request).await
-                    },
-                )
-                .await?;
-            all_files.extend(response.into_inner().files);
-        }
-        Ok(all_files.into_iter().collect())
+        self.list_files("/").await
     }
 
-    /// One page of the files under `prefix` across all shards (see
-    /// `ListPageRequest`): each shard returns at most `max_entries` entries,
-    /// and the page is the first `max_entries` of their union. Fails if a
-    /// shard cannot be reached.
+    /// One page of the files under `prefix`, of at most `max_entries` entries
+    /// (see `ListPageRequest`).
     pub async fn list_page(
         &self,
         prefix: &str,
@@ -675,56 +521,41 @@ impl Client {
         max_entries: u32,
         exclude: &[String],
     ) -> anyhow::Result<ListedPage> {
-        let mut pages = Vec::new();
-        for peers in self.shard_peer_lists().await {
-            let (response, _) = self
-                .execute_rpc_internal(
-                    &peers,
-                    self.max_retries,
-                    self.initial_backoff_ms,
-                    |mut client| {
-                        let request = crate::dfs::ListPageRequest {
-                            prefix: prefix.to_string(),
-                            delimiter: delimiter.to_string(),
-                            start_after: start_after.to_string(),
-                            max_entries,
-                            exclude: exclude.to_vec(),
-                        };
-                        async move { client.list_page(request).await }
-                    },
-                )
-                .await?;
-            pages.push(response.into_inner());
-        }
-        Ok(merge_pages(pages, max_entries as usize))
+        let (response, _) = self
+            .execute_rpc(|mut client| {
+                let request = crate::dfs::ListPageRequest {
+                    prefix: prefix.to_string(),
+                    delimiter: delimiter.to_string(),
+                    start_after: start_after.to_string(),
+                    max_entries,
+                    exclude: exclude.to_vec(),
+                };
+                async move { client.list_page(request).await }
+            })
+            .await?;
+        Ok(merge_pages(
+            vec![response.into_inner()],
+            max_entries as usize,
+        ))
     }
 
-    /// The staged writes of every shard whose path and writer id start with
-    /// the given prefixes, sorted by writer id. Fails if a shard cannot be
-    /// reached.
+    /// The staged writes whose path and writer id start with the given prefixes,
+    /// sorted by writer id.
     pub async fn list_staged_writes(
         &self,
         path_prefix: &str,
         writer_id_prefix: &str,
     ) -> anyhow::Result<Vec<crate::dfs::StagedWrite>> {
-        let mut writes = Vec::new();
-        for peers in self.shard_peer_lists().await {
-            let (response, _) = self
-                .execute_rpc_internal(
-                    &peers,
-                    self.max_retries,
-                    self.initial_backoff_ms,
-                    |mut client| {
-                        let request = crate::dfs::ListStagedWritesRequest {
-                            path_prefix: path_prefix.to_string(),
-                            writer_id_prefix: writer_id_prefix.to_string(),
-                        };
-                        async move { client.list_staged_writes(request).await }
-                    },
-                )
-                .await?;
-            writes.extend(response.into_inner().writes);
-        }
+        let (response, _) = self
+            .execute_rpc(|mut client| {
+                let request = crate::dfs::ListStagedWritesRequest {
+                    path_prefix: path_prefix.to_string(),
+                    writer_id_prefix: writer_id_prefix.to_string(),
+                };
+                async move { client.list_staged_writes(request).await }
+            })
+            .await?;
+        let mut writes = response.into_inner().writes;
         writes.sort_by(|a, b| a.writer_id.cmp(&b.writer_id));
         Ok(writes)
     }
@@ -787,31 +618,23 @@ impl Client {
             .writer_id
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let m = self.session.begin();
-        let (create_resp, success_addr) = self
-            .execute_rpc(Some(dest), |mut client| {
+        let session = self.session.begin();
+        let (create_resp, _) = self
+            .execute_rpc(|mut client| {
                 let dest = dest.to_string();
                 let writer_id = writer_id.clone();
                 let precondition = opts.precondition.clone();
-                let m = m.clone();
+                let session = session.clone();
                 async move {
                     let create_req = tonic::Request::new(CreateFileRequest {
-                        session: m.proto(),
+                        session: Some(session),
                         path: dest,
                         writer_id,
                         ec_data_shards: 0,
                         ec_parity_shards: 0,
                         precondition,
                     });
-                    let response = m.observed(client.create_file(create_req).await)?;
-                    let inner = response.get_ref();
-                    if !inner.success && inner.error_message == "Not Leader" {
-                        return Err(tonic::Status::unavailable(format!(
-                            "Not Leader|{}",
-                            inner.leader_hint
-                        )));
-                    }
-                    Ok(response)
+                    client.create_file(create_req).await
                 }
             })
             .await?;
@@ -819,20 +642,11 @@ impl Client {
         if !create_resp.success {
             bail!("Failed to create file: {}", create_resp.error_message);
         }
-        // Blocks are allocated at the Master that created the file first,
-        // for read-your-writes.
-        let mut alloc_masters = vec![success_addr];
-        for addr in &self.master_addrs {
-            if !alloc_masters.contains(addr) {
-                alloc_masters.push(addr.clone());
-            }
-        }
         Ok(BlockWriter {
             client: self.clone(),
             dest: dest.to_string(),
             writer_id,
             opts,
-            alloc_masters,
             pending: Vec::new(),
             blocks: Vec::new(),
             size: 0,
@@ -853,38 +667,24 @@ impl Client {
         &self,
         dest: &str,
         writer_id: &str,
-        alloc_masters: &[String],
         buffer: Vec<u8>,
     ) -> anyhow::Result<crate::dfs::BlockReport> {
         let writer_id = writer_id.to_string();
-        let m = self.session.begin();
+        let session = self.session.begin();
         let (alloc_resp, _) = self
-            .execute_rpc_internal(
-                alloc_masters,
-                self.max_retries,
-                self.initial_backoff_ms,
-                |mut client| {
-                    let dest = dest.to_string();
-                    let writer_id = writer_id.clone();
-                    let m = m.clone();
-                    async move {
-                        let alloc_req = tonic::Request::new(AllocateBlockRequest {
-                            path: dest,
-                            writer_id,
-                            session: m.proto(),
-                        });
-                        let response = m.observed(client.allocate_block(alloc_req).await)?;
-                        let inner = response.get_ref();
-                        if inner.block.is_none() {
-                            return Err(tonic::Status::unavailable(format!(
-                                "Not Leader|{}",
-                                inner.leader_hint
-                            )));
-                        }
-                        Ok(response)
-                    }
-                },
-            )
+            .execute_rpc(|mut client| {
+                let dest = dest.to_string();
+                let writer_id = writer_id.clone();
+                let session = session.clone();
+                async move {
+                    let alloc_req = tonic::Request::new(AllocateBlockRequest {
+                        path: dest,
+                        writer_id,
+                        session: Some(session),
+                    });
+                    client.allocate_block(alloc_req).await
+                }
+            })
             .await?;
         let alloc_resp = alloc_resp.into_inner();
 
@@ -1029,31 +829,23 @@ impl Client {
         // the EC policy with zeros when it sends its own CreateFileRequest.
         let buffer_len = buffer.len() as u64;
 
-        let m = self.session.begin();
-        let (create_resp, success_addr) = self
-            .execute_rpc(Some(dest), |mut client| {
+        let session = self.session.begin();
+        let (create_resp, _) = self
+            .execute_rpc(|mut client| {
                 let dest = dest.to_string();
                 let writer_id = writer_id.clone();
                 let precondition = opts.precondition.clone();
-                let m = m.clone();
+                let session = session.clone();
                 async move {
                     let create_req = tonic::Request::new(CreateFileRequest {
-                        session: m.proto(),
+                        session: Some(session),
                         path: dest,
                         writer_id,
                         ec_data_shards,
                         ec_parity_shards,
                         precondition,
                     });
-                    let response = m.observed(client.create_file(create_req).await)?;
-                    let inner = response.get_ref();
-                    if !inner.success && inner.error_message == "Not Leader" {
-                        return Err(tonic::Status::unavailable(format!(
-                            "Not Leader|{}",
-                            inner.leader_hint
-                        )));
-                    }
-                    Ok(response)
+                    client.create_file(create_req).await
                 }
             })
             .await?;
@@ -1064,43 +856,21 @@ impl Client {
         *created = true;
 
         // Allocate block (master returns ec_data_shards/ec_parity_shards from file policy)
-        let alloc_masters = {
-            let mut m = vec![success_addr];
-            for addr in &self.master_addrs {
-                if !m.contains(addr) {
-                    m.push(addr.clone());
-                }
-            }
-            m
-        };
-        let m = self.session.begin();
+        let session = self.session.begin();
         let (alloc_resp, _) = self
-            .execute_rpc_internal(
-                &alloc_masters,
-                self.max_retries,
-                self.initial_backoff_ms,
-                |mut client| {
-                    let dest = dest.to_string();
-                    let writer_id = writer_id.clone();
-                    let m = m.clone();
-                    async move {
-                        let alloc_req = tonic::Request::new(AllocateBlockRequest {
-                            path: dest,
-                            writer_id,
-                            session: m.proto(),
-                        });
-                        let response = m.observed(client.allocate_block(alloc_req).await)?;
-                        let inner = response.get_ref();
-                        if inner.block.is_none() {
-                            return Err(tonic::Status::unavailable(format!(
-                                "Not Leader|{}",
-                                inner.leader_hint
-                            )));
-                        }
-                        Ok(response)
-                    }
-                },
-            )
+            .execute_rpc(|mut client| {
+                let dest = dest.to_string();
+                let writer_id = writer_id.clone();
+                let session = session.clone();
+                async move {
+                    let alloc_req = tonic::Request::new(AllocateBlockRequest {
+                        path: dest,
+                        writer_id,
+                        session: Some(session),
+                    });
+                    client.allocate_block(alloc_req).await
+                }
+            })
             .await?;
         let alloc_resp = alloc_resp.into_inner();
         let block = alloc_resp
@@ -1160,10 +930,10 @@ impl Client {
             shard_blake3,
             locations: vec![],
         };
-        let m = self.session.begin();
+        let session = self.session.begin();
         let (complete_resp, _) = self
-            .execute_rpc(Some(dest), |mut client| {
-                let m = m.clone();
+            .execute_rpc(|mut client| {
+                let session = session.clone();
                 let dest = dest.to_string();
                 let blocks = vec![ec_block_report.clone()];
                 let writer_id = writer_id.clone();
@@ -1183,9 +953,9 @@ impl Client {
                         stage_only,
                         part_of: opts.part_of.clone().unwrap_or_default(),
                         container: opts.container.clone().unwrap_or_default(),
-                        session: m.proto(),
+                        session: Some(session),
                     });
-                    m.observed(client.complete_file(complete_req).await)
+                    client.complete_file(complete_req).await
                 }
             })
             .await?;
@@ -1197,7 +967,7 @@ impl Client {
         path: &str,
     ) -> anyhow::Result<Option<crate::dfs::FileMetadata>> {
         let (info_resp, _) = self
-            .execute_rpc(Some(path), |mut client| {
+            .execute_rpc(|mut client| {
                 let path = path.to_string();
                 async move {
                     let info_req = tonic::Request::new(GetFileInfoRequest { path });
@@ -1211,7 +981,7 @@ impl Client {
     pub async fn get_file(&self, source: &str, dest: &Path) -> anyhow::Result<()> {
         // 1. Get file info from Master
         let (info_resp, _) = self
-            .execute_rpc(Some(source), |mut client| {
+            .execute_rpc(|mut client| {
                 let source = source.to_string();
                 async move {
                     let info_req = tonic::Request::new(GetFileInfoRequest { path: source });
@@ -1252,7 +1022,7 @@ impl Client {
     ) -> anyhow::Result<Vec<u8>> {
         // 1. Get file info from Master
         let (info_resp, _) = self
-            .execute_rpc(Some(path), |mut client| {
+            .execute_rpc(|mut client| {
                 let path = path.to_string();
                 async move {
                     let info_req = tonic::Request::new(GetFileInfoRequest { path });
@@ -1393,7 +1163,7 @@ impl Client {
     ) -> anyhow::Result<(crate::dfs::FileMetadata, Vec<u8>)> {
         // 1. Get file info from Master
         let (info_resp, _) = self
-            .execute_rpc(Some(source), |mut client| {
+            .execute_rpc(|mut client| {
                 let source = source.to_string();
                 async move {
                     let info_req = tonic::Request::new(GetFileInfoRequest { path: source });
@@ -1501,7 +1271,7 @@ impl Client {
     /// verification (best effort: the leader of the block's shard keeps it
     /// and asks the server to verify the copy; the other Masters refuse).
     async fn report_bad_block(&self, block_id: &str, location: &str) {
-        for master in self.shard_peer_lists().await.into_iter().flatten() {
+        for master in self.masters.targets() {
             let Ok(channel) = self.connect_endpoint(&master, Role::Master).await else {
                 continue;
             };
@@ -1786,7 +1556,7 @@ impl Client {
         path: &str,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let (info_resp, _) = self
-            .execute_rpc(Some(path), |mut client| {
+            .execute_rpc(|mut client| {
                 let path = path.to_string();
                 async move {
                     let info_req = tonic::Request::new(GetFileInfoRequest { path });
@@ -1795,23 +1565,6 @@ impl Client {
             })
             .await?;
         Ok(info_resp.into_inner().found)
-    }
-
-    /// Moves `[split_key, end of its range)` from the shard that owns
-    /// `split_key` to a standby shard. Returns once the range is frozen; the
-    /// move completes in the background.
-    pub async fn split_range(&self, split_key: &str) -> anyhow::Result<crate::dfs::SplitInfo> {
-        let (resp, _) = self
-            .execute_rpc(Some(split_key), |mut client| {
-                let req = crate::dfs::SplitRangeRequest {
-                    split_key: split_key.to_string(),
-                };
-                async move { client.split_range(tonic::Request::new(req)).await }
-            })
-            .await?;
-        resp.into_inner()
-            .split
-            .ok_or_else(|| anyhow::anyhow!("The Master returned no split"))
     }
 
     /// Moves the copy of `block_id` (a block of `path`) on `source` to
@@ -1825,7 +1578,7 @@ impl Client {
         target: &str,
     ) -> anyhow::Result<()> {
         let (resp, _) = self
-            .execute_rpc(Some(path), |mut client| {
+            .execute_rpc(|mut client| {
                 let req = crate::dfs::MoveBlockRequest {
                     path: path.to_string(),
                     block_id: block_id.to_string(),
@@ -1845,7 +1598,7 @@ impl Client {
     /// The versions of `path` that were replaced or deleted and are still kept.
     pub async fn list_versions(&self, path: &str) -> anyhow::Result<Vec<crate::dfs::OldVersion>> {
         let (resp, _) = self
-            .execute_rpc(Some(path), |mut client| {
+            .execute_rpc(|mut client| {
                 let path = path.to_string();
                 let req = crate::dfs::ListVersionsRequest { path };
                 async move { client.list_versions(tonic::Request::new(req)).await }
@@ -1856,18 +1609,18 @@ impl Client {
 
     /// Makes an old version of `path` the current one again.
     pub async fn restore_version(&self, path: &str, generation: u64) -> anyhow::Result<()> {
-        let m = self.session.begin();
+        let session = self.session.begin();
         let (resp, _) = self
-            .execute_rpc(Some(path), |mut client| {
-                let m = m.clone();
+            .execute_rpc(|mut client| {
+                let session = session.clone();
                 let path = path.to_string();
                 async move {
                     let req = crate::dfs::RestoreVersionRequest {
                         path,
                         generation,
-                        session: m.proto(),
+                        session: Some(session),
                     };
-                    m.observed(client.restore_version(tonic::Request::new(req)).await)
+                    client.restore_version(tonic::Request::new(req)).await
                 }
             })
             .await?;
@@ -1880,7 +1633,7 @@ impl Client {
 
     pub async fn list_nodes(&self) -> anyhow::Result<Vec<crate::dfs::MasterNode>> {
         let (resp, _) = self
-            .execute_rpc(Some("/"), |mut client| async move {
+            .execute_rpc(|mut client| async move {
                 let req = crate::dfs::ListNodesRequest {};
                 client.list_nodes(tonic::Request::new(req)).await
             })
@@ -1891,13 +1644,28 @@ impl Client {
     /// Has all ranges move off the Master `id`, or lets it have some again.
     pub async fn drain_node(&self, id: u64, draining: bool) -> anyhow::Result<()> {
         let (resp, _) = self
-            .execute_rpc(Some("/"), |mut client| async move {
+            .execute_rpc(|mut client| async move {
                 let req = crate::dfs::DrainNodeRequest { id, draining };
                 client.drain_node(tonic::Request::new(req)).await
             })
             .await?;
         if !resp.into_inner().success {
             bail!("There is no node {}", id);
+        }
+        Ok(())
+    }
+
+    /// Has ChunkServers and clients told no longer of the Master `id`, which is
+    /// gone.
+    pub async fn forget_node(&self, id: u64) -> anyhow::Result<()> {
+        let (resp, _) = self
+            .execute_rpc(|mut client| async move {
+                let req = crate::dfs::ForgetNodeRequest { id };
+                client.forget_node(tonic::Request::new(req)).await
+            })
+            .await?;
+        if !resp.into_inner().success {
+            bail!("There is no node {id}, or the others have heard it lately");
         }
         Ok(())
     }
@@ -1917,16 +1685,15 @@ impl Client {
         writer_id: &str,
         prefix: bool,
     ) -> anyhow::Result<()> {
-        let m = self.session.begin();
-        self.execute_rpc(Some(path), |mut client| {
+        let session = self.session.begin();
+        self.execute_rpc(|mut client| {
             let req = crate::dfs::AbortWriteRequest {
                 path: path.to_string(),
                 writer_id: writer_id.to_string(),
                 prefix,
-                session: m.proto(),
+                session: Some(session.clone()),
             };
-            let m = m.clone();
-            async move { m.observed(client.abort_write(tonic::Request::new(req)).await) }
+            async move { client.abort_write(tonic::Request::new(req)).await }
         })
         .await?;
         Ok(())
@@ -1939,13 +1706,12 @@ impl Client {
         req: crate::dfs::ComposeFileRequest,
     ) -> anyhow::Result<crate::dfs::FileMetadata> {
         let path = req.path.clone();
-        let m = self.session.begin();
+        let session = self.session.begin();
         let (resp, _) = self
-            .execute_rpc(Some(&path), |mut client| {
+            .execute_rpc(|mut client| {
                 let mut req = req.clone();
-                req.session = m.proto();
-                let m = m.clone();
-                async move { m.observed(client.compose_file(tonic::Request::new(req)).await) }
+                req.session = Some(session.clone());
+                async move { client.compose_file(tonic::Request::new(req)).await }
             })
             .await?;
         let resp = resp.into_inner();
@@ -1970,29 +1736,21 @@ impl Client {
         empty_prefix: &str,
         also_delete: &[String],
     ) -> anyhow::Result<()> {
-        let m = self.session.begin();
+        let session = self.session.begin();
         let (delete_resp, _) = self
-            .execute_rpc(Some(path), |mut client| {
+            .execute_rpc(|mut client| {
                 let path = path.to_string();
                 let empty_prefix = empty_prefix.to_string();
                 let also_delete = also_delete.to_vec();
-                let m = m.clone();
+                let session = session.clone();
                 async move {
                     let delete_req = tonic::Request::new(DeleteFileRequest {
                         path,
                         empty_prefix,
                         also_delete,
-                        session: m.proto(),
+                        session: Some(session),
                     });
-                    let response = m.observed(client.delete_file(delete_req).await)?;
-                    let inner = response.get_ref();
-                    if !inner.success && inner.error_message == "Not Leader" {
-                        return Err(tonic::Status::unavailable(format!(
-                            "Not Leader|{}",
-                            inner.leader_hint
-                        )));
-                    }
-                    Ok(response)
+                    client.delete_file(delete_req).await
                 }
             })
             .await?;
@@ -2016,27 +1774,18 @@ impl Client {
         attributes: HashMap<String, String>,
         if_generation: u64,
     ) -> anyhow::Result<()> {
-        let m = self.session.begin();
+        let session = self.session.begin();
         let (resp, _) = self
-            .execute_rpc(Some(path), |mut client| {
+            .execute_rpc(|mut client| {
                 let req = crate::dfs::UpdateAttributesRequest {
                     path: path.to_string(),
                     prefix: prefix.to_string(),
                     attributes: attributes.clone(),
                     if_generation,
-                    session: m.proto(),
+                    session: Some(session.clone()),
                 };
-                let m = m.clone();
                 async move {
-                    let response =
-                        m.observed(client.update_attributes(tonic::Request::new(req)).await)?;
-                    let inner = response.get_ref();
-                    if !inner.success && inner.error_message == "Not Leader" {
-                        return Err(tonic::Status::unavailable(format!(
-                            "Not Leader|{}",
-                            inner.leader_hint
-                        )));
-                    }
+                    let response = client.update_attributes(tonic::Request::new(req)).await?;
                     Ok(response)
                 }
             })
@@ -2049,35 +1798,19 @@ impl Client {
     }
 
     pub async fn rename_file(&self, source: &str, dest: &str) -> anyhow::Result<()> {
-        // Use source path for routing
-        let m = self.session.begin();
+        let session = self.session.begin();
         let (rename_resp, _) = self
-            .execute_rpc(Some(source), |mut client| {
+            .execute_rpc(|mut client| {
                 let source = source.to_string();
                 let dest = dest.to_string();
-                let m = m.clone();
+                let session = session.clone();
                 async move {
                     let rename_req = tonic::Request::new(RenameRequest {
                         source_path: source,
                         dest_path: dest,
-                        session: m.proto(),
+                        session: Some(session),
                     });
-                    let response = m.observed(client.rename(rename_req).await)?;
-                    let inner = response.get_ref();
-
-                    if !inner.success && inner.error_message == "Not Leader" {
-                        return Err(tonic::Status::unavailable(format!(
-                            "Not Leader|{}",
-                            inner.leader_hint
-                        )));
-                    }
-                    if !inner.redirect_hint.is_empty() {
-                        return Err(tonic::Status::out_of_range(format!(
-                            "REDIRECT:{}",
-                            inner.redirect_hint
-                        )));
-                    }
-                    Ok(response)
+                    client.rename(rename_req).await
                 }
             })
             .await?;
@@ -2089,92 +1822,9 @@ impl Client {
         }
     }
 
-    pub async fn initiate_shuffle(&self, prefix: &str) -> anyhow::Result<()> {
-        let (resp, _) = self
-            .execute_rpc(Some(prefix), |mut client| {
-                let prefix = prefix.to_string();
-                async move {
-                    let req = tonic::Request::new(crate::dfs::InitiateShuffleRequest { prefix });
-                    let response = client.initiate_shuffle(req).await?;
-                    let inner = response.get_ref();
-                    if !inner.success && inner.error_message == "Not Leader" {
-                        return Err(tonic::Status::unavailable(format!(
-                            "Not Leader|{}",
-                            inner.leader_hint
-                        )));
-                    }
-                    if !inner.error_message.is_empty()
-                        && inner.error_message.starts_with("REDIRECT:")
-                    {
-                        return Err(tonic::Status::out_of_range(inner.error_message.clone()));
-                    }
-                    Ok(response)
-                }
-            })
-            .await?;
-
-        if resp.into_inner().success {
-            Ok(())
-        } else {
-            bail!("Failed to initiate shuffle")
-        }
-    }
-
-    /// Peers of the shard owning `key` in the cached ShardMap (empty if unknown).
-    fn shard_peers_for_key(&self, key: &str) -> Vec<String> {
-        let map = self.shard_map.read().unwrap();
-        map.get_shard(key)
-            .and_then(|shard_id| map.get_shard_peers(&shard_id))
-            .unwrap_or_default()
-    }
-
-    async fn execute_rpc<F, Fut, R>(&self, key: Option<&str>, f: F) -> anyhow::Result<(R, String)>
-    where
-        F: Fn(
-            MasterServiceClient<
-                tonic::service::interceptor::InterceptedService<
-                    Channel,
-                    fn(tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status>,
-                >,
-            >,
-        ) -> Fut,
-        Fut: std::future::Future<Output = Result<R, tonic::Status>>,
-    {
-        let mut initial_targets = Vec::new();
-        if let Some(k) = key {
-            initial_targets = self.shard_peers_for_key(k);
-            // The ShardMap starts empty. When Config Servers are configured, load it
-            // before the first routed RPC instead of falling back to the default
-            // master address (which may be unreachable, so no REDIRECT would ever
-            // trigger a refresh).
-            if initial_targets.is_empty() && !self.config_server_addrs.is_empty() {
-                if let Err(e) = self.refresh_shard_map().await {
-                    tracing::warn!("ShardMap refresh before routing failed: {}", e);
-                }
-                initial_targets = self.shard_peers_for_key(k);
-            }
-        }
-
-        if initial_targets.is_empty() {
-            initial_targets = self.master_addrs.clone();
-        }
-
-        self.execute_rpc_internal(
-            &initial_targets,
-            self.max_retries,
-            self.initial_backoff_ms,
-            f,
-        )
-        .await
-    }
-
-    async fn execute_rpc_internal<F, Fut, T>(
-        &self,
-        masters: &[String],
-        max_retries: usize,
-        initial_backoff_ms: u64,
-        f: F,
-    ) -> anyhow::Result<(T, String)>
+    /// Does a request at any of the Masters: all of them do all requests. It
+    /// begins with the one that answered last.
+    async fn execute_rpc<F, Fut, T>(&self, f: F) -> anyhow::Result<(T, String)>
     where
         F: Fn(
             MasterServiceClient<
@@ -2186,187 +1836,138 @@ impl Client {
         ) -> Fut,
         Fut: std::future::Future<Output = Result<T, tonic::Status>>,
     {
-        let mut attempt = 0;
-        let mut backoff = Duration::from_millis(initial_backoff_ms);
-        let mut leader_hint: Option<String> = None;
-        // Following a leader or shard redirect is routing, not a failed try,
-        // so it does not use up max_retries; it is bounded separately.
-        const MAX_REDIRECTS: usize = 8;
-        let mut redirects = 0;
-
-        loop {
-            attempt += 1;
-
-            let targets = if let Some(hint) = leader_hint.take() {
-                tracing::info!("Using leader hint: {}", hint);
-                let mut t = vec![hint];
-                t.extend_from_slice(masters);
-                t
-            } else {
-                masters.to_vec()
-            };
-
-            for master_addr in targets {
-                if master_addr.is_empty() {
-                    continue;
-                }
-
-                let addr = master_addr.clone();
-                let resolved_addr = self.resolve_url(&addr);
+        let mut backoff = Duration::from_millis(self.initial_backoff_ms);
+        for attempt in 1.. {
+            for address in self.masters.in_order() {
+                let resolved = self.resolve_url(&address);
                 // Bounded, so an unresponsive Master (partitioned, or a black-holed
                 // connection) makes us try the next one instead of hanging forever.
-                let endpoint = match self.tls.grpc_endpoint(&resolved_addr, Role::Master) {
+                let endpoint = match self.tls.grpc_endpoint(&resolved, Role::Master) {
                     Ok(endpoint) => endpoint
                         .connect_timeout(MASTER_CONNECT_TIMEOUT)
                         .timeout(MASTER_RPC_TIMEOUT),
                     Err(e) => {
-                        tracing::error!("Invalid URL {}: {}", resolved_addr, e);
+                        tracing::error!("Invalid URL {}: {}", resolved, e);
                         continue;
                     }
                 };
-
                 let channel = match endpoint.connect().await {
                     Ok(channel) => channel,
                     Err(e) => {
-                        tracing::error!(
-                            "Failed to connect to {} (resolved: {}): {}",
-                            addr,
-                            resolved_addr,
-                            e
-                        );
+                        tracing::warn!("Failed to connect to Master {address} ({resolved}): {e}");
                         continue;
                     }
                 };
-
                 let client = MasterServiceClient::with_interceptor(
                     channel,
                     dfs_common::telemetry::tracing_interceptor
                         as fn(tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status>,
                 );
                 let client = client.max_decoding_message_size(MAX_GRPC_MESSAGE_SIZE);
-
-                match f(client).await {
-                    Ok(res) => return Ok((res, master_addr)),
-                    Err(status) => {
-                        let msg = status.message();
-                        tracing::info!(
-                            "RPC to {} failed: code={:?}, message={}",
-                            master_addr,
-                            status.code(),
-                            msg
-                        );
-                        if msg.starts_with("REDIRECT:") {
-                            let parts: Vec<&str> = msg.splitn(2, ':').collect();
-                            if parts.len() > 1 && !parts[1].is_empty() {
-                                leader_hint = Some(parts[1].to_string());
-                                tracing::info!(
-                                    "Received SHARD REDIRECT to: {}. Refreshing ShardMap...",
-                                    parts[1]
-                                );
-
-                                // Refresh shard map in background or inline
-                                let self_clone = self.clone();
-                                tokio::spawn(async move {
-                                    let _ = self_clone.refresh_shard_map().await;
-                                });
-                                break;
-                            }
-                        }
-
-                        if msg.starts_with("Not Leader|") || msg.starts_with("LEADER_CHANGED|") {
-                            let parts: Vec<&str> = msg.split('|').collect();
-                            if parts.len() > 1 && !parts[1].is_empty() {
-                                leader_hint = Some(parts[1].to_string());
-                                tracing::info!("Received leader hint: {}", parts[1]);
-                                break;
-                            }
-                        }
-
-                        // A range moving between shards: retry, with a fresh map.
-                        if msg.starts_with("RANGE_UNAVAILABLE") {
-                            let self_clone = self.clone();
-                            tokio::spawn(async move {
-                                let _ = self_clone.refresh_shard_map().await;
-                            });
-                        }
-
-                        // A timed-out Master may be partitioned: try the next one.
-                        if msg.contains("Not Leader")
-                            || msg.starts_with("LEADER_CHANGED")
-                            || matches!(
-                                status.code(),
-                                tonic::Code::Unavailable
-                                    | tonic::Code::Cancelled
-                                    | tonic::Code::DeadlineExceeded
-                            )
-                        {
-                            continue;
-                        }
-                        return Err(status.into());
+                let status = match f(client).await {
+                    Ok(res) => {
+                        self.masters.answered(&address);
+                        return Ok((res, address));
                     }
+                    Err(status) => status,
+                };
+                tracing::info!(
+                    "RPC to {address} failed: code={:?}, message={}",
+                    status.code(),
+                    status.message()
+                );
+                // One that times out or finds no leader may be cut off from the
+                // others: try the next one.
+                if !matches!(
+                    status.code(),
+                    tonic::Code::Unavailable
+                        | tonic::Code::Cancelled
+                        | tonic::Code::DeadlineExceeded
+                ) {
+                    return Err(status.into());
                 }
             }
-
-            // A redirect within the budget is followed at once and does not
-            // count as a try. Past it the servers are sending the request in
-            // a circle (during a split, the target redirects to the source,
-            // which answers RANGE_UNAVAILABLE): back off as after a failure.
-            let free_redirect = leader_hint.is_some() && redirects < MAX_REDIRECTS;
-            if free_redirect {
-                redirects += 1;
-                attempt -= 1;
-            }
-            if attempt >= max_retries {
+            if attempt >= self.max_retries {
                 break;
             }
-
-            if free_redirect {
-                tracing::info!("Retrying with leader hint...");
-            } else {
-                tracing::info!("No leader found, retrying in {:?}...", backoff);
-                sleep(backoff).await;
-                backoff = std::cmp::min(backoff * 2, Duration::from_secs(5));
-            }
+            tracing::info!("No Master answers, retrying in {backoff:?}...");
+            // Others may have come since.
+            hear_all(&self.masters, &self.tls, &self.host_aliases).await;
+            sleep(backoff).await;
+            backoff = std::cmp::min(backoff * 2, Duration::from_secs(5));
         }
-
-        bail!("No available leader found after retries")
-    }
-
-    pub async fn refresh_shard_map(&self) -> anyhow::Result<()> {
-        if self.config_server_addrs.is_empty() {
-            return Ok(());
-        }
-
-        use crate::dfs::config_service_client::ConfigServiceClient;
-        use crate::dfs::FetchShardMapRequest;
-
-        for addr in &self.config_server_addrs {
-            if let Ok(channel) = self.connect_endpoint(addr, Role::ConfigServer).await {
-                let mut client = ConfigServiceClient::new(channel);
-                if let Ok(resp) = client.fetch_shard_map(FetchShardMapRequest {}).await {
-                    let resp = resp.into_inner();
-                    let peers = resp
-                        .shards
-                        .into_iter()
-                        .map(|(id, p)| (id, p.peers))
-                        .collect();
-                    let new_map =
-                        ShardMap::from_parts(resp.range_starts.into_iter().collect(), peers)
-                            .map_err(|e| {
-                                anyhow::anyhow!("Invalid ShardMap from {}: {}", addr, e)
-                            })?;
-                    self.set_shard_map(new_map);
-                    tracing::info!(
-                        "Successfully refreshed ShardMap from Config server {}",
-                        addr
-                    );
-                    return Ok(());
-                }
-            }
-        }
-        bail!("Failed to refresh ShardMap from any Config server")
+        bail!("No Master answers after retries")
     }
 }
+
+type Aliases = Arc<RwLock<HashMap<String, String>>>;
+
+fn resolve(aliases: &Aliases, url: &str) -> String {
+    let map = aliases.read().unwrap();
+    for (alias, real) in map.iter() {
+        if url.contains(alias) {
+            return url.replace(alias, real);
+        }
+    }
+    url.to_string()
+}
+
+/// Asks one Master for its list.
+async fn hear(masters: &Masters, tls: &ClusterTls, aliases: &Aliases, address: &str) {
+    let asked = async {
+        let endpoint = tls.grpc_endpoint(&resolve(aliases, address), Role::Master)?;
+        let endpoint = endpoint
+            .connect_timeout(MASTER_CONNECT_TIMEOUT)
+            .timeout(LIST_TIMEOUT);
+        let mut client = MasterServiceClient::new(endpoint.connect().await?);
+        let list = client.list_masters(crate::dfs::ListMastersRequest {});
+        anyhow::Ok(list.await?.into_inner())
+    };
+    match asked.await {
+        Ok(list) => {
+            let listed = list.masters.into_iter().map(|m| (m.id, m.address));
+            let view = dfs_common::masters::View {
+                cluster: list.cluster,
+                number: list.number,
+                list: listed.collect(),
+            };
+            masters.hear(address, view);
+        }
+        Err(e) => tracing::debug!("No list of Masters from {address}: {e:#}"),
+    }
+}
+
+/// Asks all of them at the same time.
+async fn hear_all(masters: &Masters, tls: &ClusterTls, aliases: &Aliases) {
+    let all = masters.targets();
+    let asked = all.iter().map(|a| hear(masters, tls, aliases, a));
+    futures_util::future::join_all(asked).await;
+}
+
+/// Asks all Masters at the start, until there is a list, and then one after the
+/// other: the first that answers may be cut off from the others.
+async fn keep_list(masters: std::sync::Weak<Masters>, tls: ClusterTls, aliases: Aliases) {
+    loop {
+        let pause = {
+            let Some(masters) = masters.upgrade() else {
+                return;
+            };
+            if masters.cluster().is_none() {
+                hear_all(&masters, &tls, &aliases).await;
+            } else if let Some(next) = masters.next_in_turn() {
+                hear(&masters, &tls, &aliases, &next).await;
+            }
+            match masters.cluster() {
+                Some(_) => LIST_EVERY,
+                None => Duration::from_secs(1),
+            }
+        };
+        sleep(pause).await;
+    }
+}
+
+#[cfg(test)]
+mod finding_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2526,7 +2127,7 @@ mod tests {
         bad[G + 5] ^= 1;
         let bad_addr = serve_static(&pki, bad).await;
         let good_addr = serve_static(&pki, good.clone()).await;
-        let client = Client::new(vec![], vec![], pki.tls(&[Role::Client]));
+        let client = Client::new(vec![], pki.tls(&[Role::Client]));
         let both = [bad_addr.clone(), good_addr];
 
         for (offset, length) in [(G as u64, 100), (0, 0), (G as u64 + 5, 1)] {
@@ -2577,7 +2178,7 @@ mod tests {
         for shard in &shards {
             locations.push(serve_static(&pki, shard.clone()).await);
         }
-        let client = Client::new(vec![], vec![], pki.tls(&[Role::Client]));
+        let client = Client::new(vec![], pki.tls(&[Role::Client]));
         let block = crate::dfs::BlockInfo {
             block_id: "00000000-0000-4000-8000-000000000001".into(),
             locations: locations.clone(),
@@ -2635,7 +2236,7 @@ mod tests {
         let down = free.local_addr().unwrap().to_string();
         drop(free);
         let gone = "stopped.invalid:50052".to_string();
-        let client = super::Client::new(vec![], vec![], pki.tls(&[Role::Client]));
+        let client = super::Client::new(vec![], pki.tls(&[Role::Client]));
         for dead in [vec![], vec![down.clone()], vec![gone.clone(), down.clone()]] {
             let mut servers = dead.clone();
             servers.extend([up.clone(), gone.clone()]);
@@ -2662,51 +2263,6 @@ mod tests {
         assert_eq!(writes, TERM_AHEAD_RETRIES + 1);
     }
 
-    /// A server that two Masters send a request around in a circle (as the
-    /// source and target of a split do before the split's commit reaches
-    /// the target): the client backs off instead of giving up at once.
-    #[tokio::test]
-    async fn redirect_loop_backs_off() {
-        use dfs_common::security::{test_certs::TestPki, Role};
-        let pki = TestPki::new();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        let tls = pki.tls(&[Role::Master]);
-        let incoming = tls.bind_grpc(addr).await.unwrap();
-        tokio::spawn(
-            tls.grpc_server()
-                .add_routes(tonic::service::Routes::default())
-                .serve_with_incoming(incoming),
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        let master = addr.to_string();
-        let client = super::Client::new(vec![master.clone()], vec![], pki.tls(&[Role::Client]));
-        let calls = std::sync::atomic::AtomicUsize::new(0);
-        let start = std::time::Instant::now();
-        let result: anyhow::Result<((), String)> = client
-            .execute_rpc_internal(std::slice::from_ref(&master), 3, 100, |_client| {
-                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let master = master.clone();
-                async move {
-                    Err(if n.is_multiple_of(2) {
-                        tonic::Status::out_of_range(format!("REDIRECT:{}", master))
-                    } else {
-                        tonic::Status::unavailable("RANGE_UNAVAILABLE: moving; retry")
-                    })
-                }
-            })
-            .await;
-        assert!(result.is_err());
-        // Past the 8 free redirects, the 3 tries wait 100 ms and 200 ms.
-        assert!(
-            start.elapsed() >= std::time::Duration::from_millis(300),
-            "gave up after {:?} and {} calls",
-            start.elapsed(),
-            calls.load(std::sync::atomic::Ordering::SeqCst)
-        );
-    }
-
     use super::*;
 
     #[test]
@@ -2730,7 +2286,6 @@ mod tests {
     fn make_client() -> Client {
         Client::new(
             vec!["localhost:50051".to_string()],
-            vec![],
             dfs_common::security::test_certs::throwaway(&[Role::Client]),
         )
     }
@@ -2933,71 +2488,11 @@ mod merge_tests {
 mod session_tests {
     use super::*;
 
-    /// Every attempt of a request has its seq and client id; an expired
-    /// session moves later requests, not the attempts of earlier ones, to
-    /// a new client id. A request answered or given up is acknowledged.
     #[test]
-    fn test_requests_keep_their_identity_across_attempts() {
+    fn every_request_has_a_higher_number_under_one_client_id() {
         let session = Session::new();
-        let first = session.begin();
-        let second = session.begin();
-        let a = first.proto().unwrap();
-        let _ = first.observed::<()>(Err(tonic::Status::unavailable("LEADER_CHANGED|x")));
-        let b = first.proto().unwrap();
-        assert_eq!((a.client_id.clone(), a.seq), (b.client_id.clone(), b.seq));
-
-        // The second's only attempt was refused: it moves to the new
-        // session and is retried. The first may have been applied (its
-        // leader changed): it keeps its id and fails.
-        let s1 = second.proto().unwrap();
-        assert_eq!(s1.client_id, a.client_id);
-        let moved = second.observed::<()>(Err(tonic::Status::failed_precondition(
-            "SESSION_EXPIRED: the session of client c expired",
-        )));
-        assert_eq!(
-            moved.unwrap_err().code(),
-            tonic::Code::Unavailable,
-            "retried"
-        );
-        assert_ne!(second.proto().unwrap().client_id, a.client_id);
-        let failed = first.observed::<()>(Err(tonic::Status::failed_precondition(
-            "SESSION_EXPIRED: the session of client c expired",
-        )));
-        assert_eq!(failed.unwrap_err().code(), tonic::Code::FailedPrecondition);
-        assert_eq!(first.proto().unwrap().client_id, a.client_id);
-        let third = session.begin();
-        let c = third.proto().unwrap();
-        assert_ne!(c.client_id, a.client_id, "a new session");
-        assert_eq!(c.client_id, second.proto().unwrap().client_id);
-        assert_eq!(c.acked_below, a.seq, "the first is still outstanding");
-        drop(first);
-        drop(second);
-        assert_eq!(third.proto().unwrap().acked_below, c.seq);
-    }
-
-    /// An attempt dropped unanswered (a timeout, a hedge that lost) may
-    /// have been applied: a request refused as expired after one fails.
-    /// Refusals before proposing (Not Leader) leave a request movable.
-    #[test]
-    fn test_an_unanswered_attempt_keeps_a_request_in_its_session() {
-        let expired = || {
-            Err::<(), _>(tonic::Status::failed_precondition(
-                "SESSION_EXPIRED: the session of client c expired",
-            ))
-        };
-        let session = Session::new();
-        let refused = session.begin();
-        let _ = refused.proto();
-        let _ = refused.observed::<()>(Err(tonic::Status::unavailable("Not Leader|x")));
-        let _ = refused.proto();
-        let moved = refused.observed(expired());
-        assert_eq!(moved.unwrap_err().code(), tonic::Code::Unavailable);
-
-        let hedged = session.begin();
-        let id = hedged.proto().unwrap().client_id;
-        let _ = hedged.proto(); // the first is dropped unanswered
-        let failed = hedged.observed(expired());
-        assert_eq!(failed.unwrap_err().code(), tonic::Code::FailedPrecondition);
-        assert_eq!(hedged.proto().unwrap().client_id, id);
+        let requests: Vec<_> = (0..1000).map(|_| session.begin()).collect();
+        assert!(requests.windows(2).all(|r| r[0].seq < r[1].seq));
+        assert!(requests.iter().all(|r| r.client_id == session.client_id));
     }
 }

@@ -9,40 +9,23 @@ service MasterService {
   rpc AllocateBlock (AllocateBlockRequest) returns (AllocateBlockResponse);
   rpc CompleteFile (CompleteFileRequest) returns (CompleteFileResponse);
   rpc ListFiles (ListFilesRequest) returns (ListFilesResponse);
-  // One page of the files this shard serves under a prefix, in path order,
+  // One page of the files under a prefix, in path order,
   // with their metadata (S3 ListObjects).
   rpc ListPage (ListPageRequest) returns (ListPageResponse);
-  // The staged writes of the paths this shard serves (S3: multipart uploads
+  // The staged writes of some paths (S3: multipart uploads
   // and their parts).
   rpc ListStagedWrites (ListStagedWritesRequest) returns (ListStagedWritesResponse);
   rpc DeleteFile (DeleteFileRequest) returns (DeleteFileResponse);
   rpc UpdateAttributes (UpdateAttributesRequest) returns (UpdateAttributesResponse);
   rpc AbortWrite (AbortWriteRequest) returns (AbortWriteResponse);
   rpc ComposeFile (ComposeFileRequest) returns (ComposeFileResponse);
-
-
-  // Rename operation (supports cross-shard rename via Transaction Record)
+  // Also between two ranges (formal/tla/RenameLock.tla).
   rpc Rename (RenameRequest) returns (RenameResponse);
 
-  // Cross-shard transaction support
-  rpc PrepareTransaction (PrepareTransactionRequest) returns (PrepareTransactionResponse);
-  rpc CommitTransaction (CommitTransactionRequest) returns (CommitTransactionResponse);
-  rpc AbortTransaction (AbortTransactionRequest) returns (AbortTransactionResponse);
-  rpc InquireTransaction (InquireTransactionRequest) returns (InquireTransactionResponse);
-
-  // DataNode registration (simplified)
-  rpc RegisterChunkServer (RegisterChunkServerRequest) returns (RegisterChunkServerResponse);
-
-  // Block recovery
-  rpc GetBlockLocations (GetBlockLocationsRequest) returns (GetBlockLocationsResponse);
   rpc ReportBadBlock (ReportBadBlockRequest) returns (ReportBadBlockResponse);
 
   // Liveness check
   rpc Heartbeat (HeartbeatRequest) returns (HeartbeatResponse);
-
-  // Safe Mode operations
-  rpc GetSafeModeStatus (GetSafeModeStatusRequest) returns (GetSafeModeStatusResponse);
-  rpc SetSafeMode (SetSafeModeRequest) returns (SetSafeModeResponse);
 
   // Move one replica of a block to another ChunkServer (operator tool, same
   // path as the balancer): the target copies it, the Master records the new
@@ -56,20 +39,11 @@ service MasterService {
   rpc ListNodes (ListNodesRequest) returns (ListNodesResponse);
   // Moves every range off a Master, so that it can be taken away.
   rpc DrainNode (DrainNodeRequest) returns (DrainNodeResponse);
-
-  // Raft cluster membership management
-  rpc AddRaftServer (AddRaftServerRequest) returns (AddRaftServerResponse);
-  rpc RemoveRaftServer (RemoveRaftServerRequest) returns (RemoveRaftServerResponse);
-  rpc GetClusterInfo (GetClusterInfoRequest) returns (GetClusterInfoResponse);
-
-  // Shard split (see DYNAMIC_SHARDING.md): an operator asks the shard that
-  // owns split_key to move [split_key, end of its range) to a standby shard.
-  rpc SplitRange (SplitRangeRequest) returns (SplitRangeResponse);
-  // The source shard sends the frozen range to the target shard in chunks.
-  rpc ReceiveRange (ReceiveRangeRequest) returns (ReceiveRangeResponse);
-
-  // Trigger background data shuffling
-  rpc InitiateShuffle (InitiateShuffleRequest) returns (InitiateShuffleResponse);
+  // Takes a Master that is gone off the list that ChunkServers and clients get.
+  rpc ForgetNode (ForgetNodeRequest) returns (ForgetNodeResponse);
+  // How ChunkServers and clients find the Masters (docs/finding_masters.md).
+  // UNAVAILABLE from a Master that has no copy of the list yet.
+  rpc ListMasters (ListMastersRequest) returns (MasterList);
 }
 
 message HeartbeatRequest {
@@ -99,6 +73,9 @@ message HeartbeatRequest {
   repeated string absent_blocks = 12;
   // Blocks whose copy passed a VERIFY command of the Master it heartbeats to.
   repeated string verified_blocks = 13;
+  // The cluster of the ChunkServer's list of Masters. A Master of another one
+  // refuses with FAILED_PRECONDITION.
+  fixed64 cluster = 14;
 }
 
 // The outcome of a VERIFY_EC command: whether every shard of ec_block_id had
@@ -134,13 +111,12 @@ message ReplicaReport {
 }
 
 message HeartbeatResponse {
-  // True only from the shard's leader: a follower or candidate answers false,
-  // no commands and term 0, so that a term no leader has never raises the
-  // ChunkServer's fence. The ChunkServer ignores a response that is false.
-  bool success = 1;
   repeated ChunkServerCommand commands = 2;
-  uint64 master_term = 3; // the leader's term
-  string shard_id = 4; // Raft shard whose term master_term belongs to
+  uint64 master_term = 3; // what the ChunkServer fences writes with
+  // The Master's cluster. A ChunkServer obeys no other than its own.
+  fixed64 cluster = 4;
+  // Absent if the Master has no copy of it yet.
+  MasterList masters = 5;
 }
 
 message ChunkServerCommand {
@@ -230,20 +206,20 @@ message GetFileInfoResponse {
 // CompleteFile publishes it in one step: it checks the precondition against
 // the file's current version and replaces that version (or creates the file)
 // together with the new version's attributes. Concurrent writes to one path
-// each stage separately; the commits are ordered by the shard's Raft log.
+// each stage separately; the commits are ordered by the Raft log of the path's
+// range.
+
 // Identifies a mutating request of a client, for exactly-once execution
-// (Raft dissertation 6.3). Every attempt of a request carries the same
-// client_id and seq; the shard applies a (client_id, seq) at most once and
-// answers a repeat with the response it recorded. A session not used for an
-// hour expires: the shard then refuses every request of that client_id with
-// SESSION_EXPIRED, and the client goes on under a new one.
+// (formal/tla/RequestRecord.tla). Every attempt of a request carries the same
+// client_id and seq. The answer is recorded under them, and a repeat gets it.
+// Answers are forgotten when the floor of the path's range reaches seq, and a
+// request that is not above the floor and has no answer is refused
+// (STALE_REQUEST).
 message ClientSession {
   string client_id = 1;
-  // Unique per request of this client, across all shards.
+  // Rises with every request of this client, and is otherwise the time in
+  // milliseconds since 1970 by its clock.
   uint64 seq = 2;
-  // Every request of this client below this seq has had its response
-  // (or was given up): the shard may forget their responses.
-  uint64 acked_below = 3;
 }
 
 message CreateFileRequest {
@@ -271,7 +247,6 @@ message WritePrecondition {
 message CreateFileResponse {
   bool success = 1;
   string error_message = 2;
-  string leader_hint = 3; // Optional hint about current leader address
 }
 
 message AllocateBlockRequest {
@@ -283,12 +258,11 @@ message AllocateBlockRequest {
 message AllocateBlockResponse {
   BlockInfo block = 1;
   repeated string chunk_server_addresses = 2;
-  string leader_hint = 3; // Optional hint about current leader address
   // Echo of EC policy from the file
   int32 ec_data_shards = 4;
   int32 ec_parity_shards = 5;
   uint64 master_term = 6;
-  string shard_id = 7; // Shard that allocated this block (scopes master_term)
+  string shard_id = 7; // the cluster, which scopes master_term
 }
 
 // CompleteFile must report every block of the write (blocks), each once with
@@ -394,9 +368,6 @@ message AbortWriteResponse {}
 
 message ListFilesRequest {
   string path = 1;
-  // List every file of the receiving shard under `path`, without redirecting
-  // to the shard that owns `path` (used to list all shards one by one).
-  bool whole_shard = 2;
 }
 
 message ListFilesResponse {
@@ -421,7 +392,7 @@ message ListPageResponse {
   // Without their blocks.
   repeated FileMetadata files = 1;
   repeated string common_prefixes = 2;
-  // More entries follow on this shard.
+  // More entries follow.
   bool truncated = 3;
 }
 
@@ -452,7 +423,6 @@ message DeleteFileRequest {
 message DeleteFileResponse {
   bool success = 1;
   string error_message = 2;
-  string leader_hint = 3;
 }
 
 // Replaces, in one step, the attributes of a file's current version whose
@@ -470,18 +440,6 @@ message UpdateAttributesRequest {
 message UpdateAttributesResponse {
   bool success = 1;
   string error_message = 2;
-  string leader_hint = 3;
-}
-
-
-message RegisterChunkServerRequest {
-  string address = 1;
-  uint64 capacity = 2;
-  string rack_id = 3;
-}
-
-message RegisterChunkServerResponse {
-  bool success = 1;
 }
 
 // Creates the block block_id (or one EC shard of it) on this server and, through
@@ -496,7 +454,7 @@ message WriteBlockRequest {
   bytes expected_blake3 = 4; // 32 bytes; required
   int32 shard_index = 5;  // -1 = replicated, 0..k+m-1 = EC shard index
   uint64 master_term = 6; // Epoch-based fencing: Raft term of the master that allocated this block
-  string shard_id = 7;    // Shard whose Raft term master_term belongs to
+  string shard_id = 7;    // see AllocateBlockResponse
 }
 
 message WriteBlockResponse {
@@ -585,7 +543,7 @@ message ReplicateBlockRequest {
   repeated string next_servers = 3; // Remaining servers in the pipeline
   bytes expected_blake3 = 4; // 32 bytes; required
   uint64 master_term = 5; // Epoch-based fencing: Raft term of the master that issued this replication
-  string shard_id = 6;    // Shard whose Raft term master_term belongs to
+  string shard_id = 6;    // see AllocateBlockResponse
   // A REPLICATE copy (expected_blake3 is the Master's record), not the rest
   // of a client's pipeline: a copy the target already holds is kept if it
   // has expected_blake3 and replaced if it does not (it is corrupt). A
@@ -604,17 +562,6 @@ message ReplicateBlockResponse {
   repeated string downstream = 5;    // see WriteBlockResponse
 }
 
-message GetBlockLocationsRequest {
-  string block_id = 1;
-}
-
-message GetBlockLocationsResponse {
-  repeated string locations = 1;
-  bool found = 2;
-  bytes blake3 = 3;               // see BlockInfo
-  repeated bytes shard_blake3 = 4; // see BlockInfo
-}
-
 // A reader found that the copy of block_id on location fails verification
 // against the block's BLAKE3: the Master treats it as a corrupt copy.
 message ReportBadBlockRequest {
@@ -623,73 +570,6 @@ message ReportBadBlockRequest {
 }
 
 message ReportBadBlockResponse {}
-
-service ConfigService {
-  rpc FetchShardMap (FetchShardMapRequest) returns (FetchShardMapResponse);
-
-  // Master node management
-  rpc RegisterMaster (RegisterMasterRequest) returns (RegisterMasterResponse);
-  rpc ShardHeartbeat (ShardHeartbeatRequest) returns (ShardHeartbeatResponse);
-
-  // Shard split: the source shard records a split to a standby shard, and
-  // later asks to commit it (or to abort it); the first decision wins.
-  rpc BeginSplit (BeginSplitRequest) returns (BeginSplitResponse);
-  rpc DecideSplit (DecideSplitRequest) returns (DecideSplitResponse);
-  rpc GetSplit (GetSplitRequest) returns (GetSplitResponse);
-}
-
-message FetchShardMapRequest {}
-
-message ShardPeers {
-  repeated string peers = 1;
-}
-
-message FetchShardMapResponse {
-  map<string, ShardPeers> shards = 1;
-  // Range start -> owning shard. A range ends where the next one starts;
-  // empty until the layout is set. Shards that own no range are standbys.
-  map<string, string> range_starts = 2;
-}
-
-message SplitInfo {
-  string split_id = 1;
-  string source_shard = 2;
-  string target_shard = 3;
-  repeated string target_peers = 4;
-  string start = 5;
-  optional string end = 6;          // unset: the range is unbounded
-  string state = 7;                 // "pending", "committed" or "aborted"
-}
-
-message BeginSplitRequest {
-  string source_shard = 1;
-  string split_key = 2;
-}
-
-message BeginSplitResponse {
-  SplitInfo split = 1;
-}
-
-message DecideSplitRequest {
-  string split_id = 1;
-  bool commit = 2;
-}
-
-message DecideSplitResponse {
-  SplitInfo split = 1;
-}
-
-message GetSplitRequest {
-  string split_id = 1;
-}
-
-message GetSplitResponse {
-  SplitInfo split = 1;
-}
-
-// ============================================================================
-// Rename Operation Messages
-// ============================================================================
 
 message RenameRequest {
   string source_path = 1;     // Source file path
@@ -700,70 +580,10 @@ message RenameRequest {
 message RenameResponse {
   bool success = 1;
   string error_message = 2;
-  string leader_hint = 3;     // Hint for correct leader (if not leader)
-  string redirect_hint = 4;   // Hint for correct shard (if wrong shard)
-}
-
-// ============================================================================
-// Cross-Shard Transaction Messages
-// ============================================================================
-
-message PrepareTransactionRequest {
-  string tx_id = 1;                   // Transaction ID (UUID)
-  string operation_type = 2;          // "CREATE" or "DELETE"
-  string path = 3;                    // Target file path
-  FileMetadata metadata = 4;          // For CREATE operation: file metadata
-  string coordinator_shard = 5;       // Coordinator shard ID (for callback)
-  repeated string coordinator_peers = 6;  // Coordinator shard peers
-}
-
-message PrepareTransactionResponse {
-  bool success = 1;
-  string error_message = 2;
-  string leader_hint = 3;
-}
-
-message CommitTransactionRequest {
-  string tx_id = 1;                   // Transaction ID
-}
-
-message CommitTransactionResponse {
-  bool success = 1;
-  string error_message = 2;
-  string leader_hint = 3;
-  // The participant has aborted the transaction or has no record of it:
-  // it has not committed it, and the coordinator may abort.
-  bool refused = 4;
-}
-
-message AbortTransactionRequest {
-  string tx_id = 1;                   // Transaction ID
-}
-
-message AbortTransactionResponse {
-  bool success = 1;
-  string error_message = 2;
-  string leader_hint = 3;
-}
-
-// ============================================================================
-// Safe Mode Messages
-// ============================================================================
-
-message GetSafeModeStatusRequest {}
-
-message GetSafeModeStatusResponse {
-  bool is_safe_mode = 1;            // Whether cluster is in safe mode
-  bool is_manual = 2;               // Whether safe mode was manually triggered
-  uint32 chunk_server_count = 3;    // Number of registered ChunkServers
-  uint32 expected_blocks = 4;       // Expected number of blocks
-  uint32 reported_blocks = 5;       // Number of reported blocks
-  double threshold = 6;             // Safe mode exit threshold (0.0-1.0)
-  uint64 entered_at = 7;            // Timestamp when safe mode was entered
 }
 
 message MoveBlockRequest {
-  string path = 1;      // file that holds the block (routes to its shard)
+  string path = 1;      // file that holds the block
   string block_id = 2;
   string source = 3;    // a ChunkServer listed for the block
   string target = 4;    // a live ChunkServer not listed for it
@@ -772,132 +592,6 @@ message MoveBlockRequest {
 message MoveBlockResponse {
   bool success = 1;
   string error_message = 2;
-}
-
-message SetSafeModeRequest {
-  bool enter = 1;                   // true = enter safe mode, false = leave safe mode
-}
-
-message SetSafeModeResponse {
-  bool success = 1;
-  string error_message = 2;
-  bool is_safe_mode = 3;            // Current safe mode status after operation
-}
-
-// ============================================================================
-// Raft Cluster Membership Management Messages
-// ============================================================================
-
-message AddRaftServerRequest {
-  uint32 server_id = 1;             // Server ID to add
-  string server_address = 2;        // Server's HTTP address for Raft RPC
-}
-
-message AddRaftServerResponse {
-  bool success = 1;
-  string error_message = 2;
-  string leader_hint = 3;           // Hint if not the leader
-}
-
-message RemoveRaftServerRequest {
-  uint32 server_id = 1;             // Server ID to remove
-}
-
-message RemoveRaftServerResponse {
-  bool success = 1;
-  string error_message = 2;
-  string leader_hint = 3;           // Hint if not the leader
-}
-
-message GetClusterInfoRequest {}
-
-message GetClusterInfoResponse {
-  uint32 node_id = 1;               // This node's ID
-  string role = 2;                  // Current role (Leader, Follower, Candidate)
-  uint64 current_term = 3;          // Current Raft term
-  uint32 leader_id = 4;             // Current leader's ID (0 if unknown)
-  string leader_address = 5;        // Current leader's address
-  repeated ClusterMember members = 6;  // All cluster members
-  uint64 commit_index = 7;          // Current commit index
-  uint64 last_applied = 8;          // Last applied index
-}
-
-message ClusterMember {
-  uint32 server_id = 1;             // Server ID (index in peers list)
-  string address = 2;               // Server's HTTP address
-  bool is_self = 3;                 // True if this is the current node
-}
-
-// ============================================================================
-// Shard Phase 2 Messages
-// ============================================================================
-
-message SplitRangeRequest {
-  string split_key = 1;
-}
-
-message SplitRangeResponse {
-  SplitInfo split = 1;
-}
-
-// One chunk of a range transfer. seq 0 starts a transfer (the target drops
-// what an earlier, incomplete transfer of the split left); each next chunk
-// has the next seq; the chunk with last = true completes it.
-message ReceiveRangeRequest {
-  string split_id = 1;
-  string transfer_id = 2;
-  uint64 seq = 3;
-  string start = 4;
-  optional string end = 5;          // unset: the range is unbounded
-  repeated FileMetadata files = 6;
-  bool last = 7;
-  repeated FileMetadata writes = 8; // staged writes in the range (last chunk)
-  // The source's client sessions (last chunk), JSON: a request applied at
-  // the source before the range froze, and retried at the target, is
-  // answered from them instead of applied again.
-  bytes sessions = 9;
-}
-
-message ReceiveRangeResponse {}
-
-message RegisterMasterRequest {
-  string address = 1;               // Master HTTP address
-  string shard_id = 2;              // Shard this master belongs to
-}
-
-message RegisterMasterResponse {
-  bool success = 1;
-}
-
-message ShardHeartbeatRequest {
-  string address = 1;               // Master HTTP address
-  map<string, double> rps_per_prefix = 2; // Current load info for balancing
-}
-
-message ShardHeartbeatResponse {
-  bool success = 1;
-}
-
-message InitiateShuffleRequest {
-  string prefix = 1;
-}
-
-message InitiateShuffleResponse {
-  bool success = 1;
-  string error_message = 2;
-  string leader_hint = 3;
-}
-
-// ============================================================================
-// Transaction Inquiry (Presumed Abort Recovery)
-// ============================================================================
-
-message InquireTransactionRequest {
-    string tx_id = 1;
-}
-
-message InquireTransactionResponse {
-    string status = 1;
 }
 
 message ListVersionsRequest {
@@ -940,6 +634,8 @@ message MasterNode {
   uint64 replicas = 5; // ranges with a replica on it
   uint64 leads = 6;    // ranges that it leads
   string rack = 7;     // empty if it does not say
+  string address = 8;  // where ChunkServers and clients reach it
+  bool listed = 9;     // false: it was forgotten
 }
 
 message DrainNodeRequest {
@@ -949,4 +645,25 @@ message DrainNodeRequest {
 
 message DrainNodeResponse {
   bool success = 1; // false: there is no such node
+}
+
+message ForgetNodeRequest {
+  uint64 id = 1;
+}
+
+message ForgetNodeResponse {
+  bool success = 1; // false: there is no such node, or it was heard lately
+}
+
+message ListMastersRequest {}
+
+message MasterList {
+  fixed64 cluster = 1; // the number of the cluster, not 0
+  uint64 number = 2;   // rises with every change of the list
+  repeated ListedMaster masters = 3;
+}
+
+message ListedMaster {
+  uint64 id = 1;
+  string address = 2; // of its gRPC service
 }

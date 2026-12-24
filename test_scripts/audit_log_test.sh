@@ -13,7 +13,7 @@ export AUDIT_LOG_BATCH_SIZE="1"
 export S3_AUTH_ENABLED="true"
 export S3_REGION="us-east-1"
 export PORT="9005"
-export MASTER_ADDR="localhost:50051"
+export MASTERS="localhost:50051"
 # The gateway's identity in the cluster (lib/tls.sh set the CA).
 export DFS_TLS_CERT="$CERTS_DIR/client.crt"
 export DFS_TLS_KEY="$CERTS_DIR/client.key"
