@@ -8,8 +8,8 @@ import os
 
 # Configuration
 ENDPOINT_URL = os.environ.get("S3_ENDPOINT", "http://localhost:9000")
-AWS_ACCESS_KEY_ID = "dummy"
-AWS_SECRET_ACCESS_KEY = "dummy"
+AWS_ACCESS_KEY_ID = os.environ["AWS_ACCESS_KEY_ID"]
+AWS_SECRET_ACCESS_KEY = os.environ["AWS_SECRET_ACCESS_KEY"]
 REGION_NAME = "us-east-1"
 BUCKET_NAME = f"checksum-test-{uuid.uuid4().hex[:8]}"
 

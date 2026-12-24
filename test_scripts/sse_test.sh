@@ -7,9 +7,6 @@ cd "$SCRIPT_DIR/.."
 
 ENDPOINT="http://localhost:9000"
 
-export AWS_ACCESS_KEY_ID=dummy
-export AWS_SECRET_ACCESS_KEY=dummy
-export AWS_DEFAULT_REGION=us-east-1
 
 aws_cmd() {
     aws --endpoint-url "$ENDPOINT" --no-verify-ssl "$@"

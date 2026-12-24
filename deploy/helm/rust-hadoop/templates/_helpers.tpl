@@ -71,3 +71,18 @@ can discover the Raft leader across multi-replica Config Server clusters.
 {{- end -}}
 {{- join "," $addrs -}}
 {{- end }}
+
+{{/*
+The Secret with the access keys of the S3 gateway.
+*/}}
+{{- define "rust-hadoop.s3AuthSecret" -}}
+{{- .Values.s3server.auth.existingSecret | default (printf "%s-s3server-auth" (include "rust-hadoop.fullname" .)) }}
+{{- end }}
+
+{{/*
+Not empty if that Secret has a keys file.
+*/}}
+{{- define "rust-hadoop.s3KeysFile" -}}
+{{- $auth := .Values.s3server.auth }}
+{{- if and $auth.enabled (or $auth.existingSecretHasKeys (and $auth.keys (not $auth.existingSecret))) }}true{{ end }}
+{{- end }}

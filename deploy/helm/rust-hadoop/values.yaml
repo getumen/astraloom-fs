@@ -140,14 +140,29 @@ s3server:
     masterKey: ""
     # Or the name of a Secret you manage, with the key under `master-key`.
     existingSecret: ""
+  # Who may use the S3 API (S3_COMPATIBILITY.md). The chart refuses to render
+  # without an access key. enabled: false serves everybody who can reach it.
   auth:
-    enabled: false
+    enabled: true
+    # The key pair that may do everything:
+    # helm install ... --set s3server.auth.accessKey=admin --set s3server.auth.secretKey=$(openssl rand -hex 20)
+    accessKey: ""
+    secretKey: ""
+    # Keys for single buckets, the JSON of S3_KEYS_FILE:
+    # helm install ... --set-file s3server.auth.keys=keys.json
+    keys: ""
+    # Or the name of a Secret you manage, with `access-key` and `secret-key`,
+    # `sts-signing-key` for OIDC, and `keys.json` if existingSecretHasKeys.
+    existingSecret: ""
+    existingSecretHasKeys: false
     requireTls: false
     oidc:
       issuerUrl: "" # e.g. https://keycloak.example.com/realms/master
       clientId: ""   # e.g. rust-hadoop-s3
     sts:
-      signingKey: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" # 32 bytes hex
+      # Needed with oidc.issuerUrl, and secret: who has it makes sessions of any
+      # role. At least 32 characters, e.g. $(openssl rand -hex 32).
+      signingKey: ""
     iamConfig: |
       {
         "Roles": [

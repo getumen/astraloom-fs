@@ -9,8 +9,10 @@ import base64
 import hashlib
 import http.client
 import os
+import socket
 import subprocess
 import sys
+import urllib.parse
 import uuid
 
 import boto3
@@ -25,11 +27,12 @@ def client():
     return boto3.client(
         "s3",
         endpoint_url=ENDPOINT,
-        aws_access_key_id="dummy",
-        aws_secret_access_key="dummy",
+        aws_access_key_id=os.environ["AWS_ACCESS_KEY_ID"],
+        aws_secret_access_key=os.environ["AWS_SECRET_ACCESS_KEY"],
         region_name="us-east-1",
         config=botocore.config.Config(
-            retries={"max_attempts": 0}, read_timeout=300, connect_timeout=10
+            signature_version="s3v4", retries={"max_attempts": 0}, read_timeout=300,
+            connect_timeout=10,
         ),
     )
 
@@ -126,16 +129,20 @@ def s3_server_memory_peak():
 
 def raw_put(key, pieces, length):
     """PUT the byte strings `pieces` (a generator, never held whole) as the
-    body of /BUCKET/key with Content-Length `length`; (status, body). The
-    connection is closed after the pieces even if they are short."""
-    host = ENDPOINT.split("://", 1)[1]
-    conn = http.client.HTTPConnection(host, timeout=600)
+    body of /BUCKET/key with Content-Length `length`; (status, body). Nothing
+    more is sent after the pieces, even if they are short."""
+    url = urllib.parse.urlsplit(client().generate_presigned_url(
+        "put_object", Params={"Bucket": BUCKET, "Key": key}))
+    conn = http.client.HTTPConnection(url.netloc, timeout=600)
     try:
-        conn.putrequest("PUT", f"/{BUCKET}/{key}")
+        conn.putrequest("PUT", f"{url.path}?{url.query}")
         conn.putheader("Content-Length", str(length))
         conn.endheaders()
         for piece in pieces:
             conn.send(piece)
+            length -= len(piece)
+        if length:
+            conn.sock.shutdown(socket.SHUT_WR)
         resp = conn.getresponse()
         return resp.status, resp.read()
     except (ConnectionError, http.client.HTTPException, OSError) as e:
@@ -188,7 +195,7 @@ def test_failed_bodies_leave_the_object():
 
     # The client stops after 2 of the 3 MiB it announced.
     status, _ = raw_put("kept.bin", (new[i:i + MIB] for i in range(0, 2 * MIB, MIB)), len(new))
-    check(status != 200, f"a body that ends early is not stored (status {status})")
+    check(status not in (200, 403), f"a body that ends early is not stored (status {status})")
     check(s3.get_object(Bucket=BUCKET, Key="kept.bin")["Body"].read() == old,
           "after a body that ended early the object is the old one")
 

@@ -46,6 +46,8 @@ const CATCH_UP_TICKS: u64 = 300;
 const REMOVED_TICKS: u64 = if cfg!(test) { 60 } else { 600 };
 /// A merge that takes longer is given up.
 const MERGE_TICKS: u64 = 100;
+/// How long a leader waits for the next one to have the whole log.
+const HAND_OVER_TICKS: u64 = 30;
 /// Entries in a range's log before it is cut.
 const MAX_LOG: usize = 1_000;
 
@@ -193,6 +195,9 @@ struct Replica {
     /// somebody to help end that.
     frozen_since: Option<u64>,
     merge_asked: u64,
+    /// Whom this leader is to let lead as soon as they have the whole log, and
+    /// until when. Just after a write no other member has.
+    hand_to: Option<(NodeId, u64)>,
     /// Term and time of the last message from a leader.
     leader_contact: Option<(u64, u64)>,
     /// When this leader was elected, and last heard from each member.
@@ -357,6 +362,7 @@ impl MultiRaft {
             merged_into: None,
             frozen_since: None,
             merge_asked: 0,
+            hand_to: None,
             leader_contact: None,
             leader_since: 0,
             heard: HashMap::new(),
@@ -565,10 +571,10 @@ impl MultiRaft {
                     }
                 }
                 Input::Transfer { range, to } => {
-                    if let Some(replica) = self.ranges.get(&range) {
-                        // A frozen one goes where its neighbour's leader is.
-                        if replica.disk.descriptor().frozen.is_none() {
-                            replica.transfer(range, to, &mut out);
+                    if let Some(replica) = self.ranges.get_mut(&range) {
+                        touched.insert(range);
+                        if replica.core.role == Role::Leader {
+                            replica.hand_to = Some((to, self.now + HAND_OVER_TICKS));
                         }
                     }
                 }
@@ -632,6 +638,7 @@ impl MultiRaft {
                 replica.tick(&store, *range, self.now, &mut self.rng, &mut out)?;
             }
             replica.replicate(&store, *range, self.now, &mut out)?;
+            replica.hand_over(*range, self.now, &mut out);
         }
 
         // Nothing has left the node yet.
@@ -1195,6 +1202,7 @@ impl Replica {
     fn leadership_changed(&mut self, now: u64, out: &mut Vec<Output>) {
         let elected = self.core.take_elected();
         if let Some(hint) = self.core.take_stepped_down() {
+            self.hand_to = None;
             for (_, id) in std::mem::take(&mut self.proposals) {
                 // In the log, so a later leader may still commit it.
                 let result = Err(Refusal::Raft(Rejection::Lost(hint.clone())));
@@ -1349,10 +1357,24 @@ impl Replica {
         }
     }
 
-    fn transfer(&self, range: RangeId, to: NodeId, out: &mut Vec<Output>) {
+    /// Lets the one in `hand_to` lead, if the time has come.
+    fn hand_over(&mut self, range: RangeId, now: u64, out: &mut Vec<Output>) {
+        let Some((to, until)) = self.hand_to else {
+            return;
+        };
+        // A frozen one goes where its neighbour's leader is.
+        let frozen = self.disk.descriptor().frozen.is_some();
+        if now > until || frozen || self.transfer(range, to, out) {
+            self.hand_to = None;
+        }
+    }
+
+    /// Has `to` campaign, if it has the whole log.
+    fn transfer(&self, range: RangeId, to: NodeId, out: &mut Vec<Output>) -> bool {
         let peer = self.members().iter().position(|n| *n == to);
         let ready = peer.is_some_and(|i| self.core.match_index[i] == self.core.last_log_index());
-        if self.core.role == Role::Leader && ready {
+        let now = self.core.role == Role::Leader && ready;
+        if now {
             out.push(Output::Send(RangeMessage {
                 range,
                 from: self.core.id,
@@ -1363,6 +1385,7 @@ impl Replica {
                 }),
             }));
         }
+        now
     }
 
     /// A replica that is not a member by the last configuration in its log does

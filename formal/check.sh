@@ -3,9 +3,12 @@ set -euo pipefail
 
 : "${VERUS:?Set VERUS to the Verus executable}"
 : "${TLA2TOOLS_JAR:?Set TLA2TOOLS_JAR to tla2tools.jar}"
+: "${LEAN:?Set LEAN to the Lean executable}"
 root=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+
+LEAN="$LEAN" VERUS="$VERUS" "$root/formal/lean/check.sh"
 
 "$VERUS" --no-external-by-default "$root/formal/verus/read_bounds.rs"
 "$VERUS" --crate-type=lib "$root/dfs/chunkserver/src/epoch.rs"

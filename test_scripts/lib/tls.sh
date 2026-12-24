@@ -11,7 +11,7 @@ CERTS_DIR="$TLS_REPO_ROOT/certs"
 if [ ! -f "$CERTS_DIR/ca.crt" ] || [ ! -f "$CERTS_DIR/admin.key" ]; then
     bash "$TLS_REPO_ROOT/test_scripts/generate_certs.sh" >/dev/null
 fi
-source "$TLS_REPO_ROOT/test_scripts/lib/sse.sh"
+source "$TLS_REPO_ROOT/test_scripts/lib/gateway.sh"
 export CURL_CA_BUNDLE="$CERTS_DIR/ca.crt"
 export DFS_CA_CERT="$CERTS_DIR/ca.crt"
 export DFS_TLS_CERT="$CERTS_DIR/admin.crt"

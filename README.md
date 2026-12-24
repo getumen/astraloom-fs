@@ -41,9 +41,10 @@ Binaries: `master`, `config_server`, `chunkserver`, `dfs_cli` (CLI) and `s3-serv
 | :-- | :-- |
 | TLA+ `ObjectPut`, `ShardSplit`, `BlockLocations`, `RenameConcurrent`, `EcConvert`, `BlockGc`, `BucketDelete` | a conformance test runs the model's actions on the Master's real apply functions and checks the model's invariants |
 | TLA+ `Epoch`, `Rename` (crashes and recovery) | none: kept in step with the code by hand |
+| Lean: what an access key, a role and a policy allow in the S3 gateway, and what a signature is for | the Rust functions give the same for every input: by a test with all of them, or by Verus where they have no bound |
 | Verus: read-bound arithmetic, `epoch.rs`, `fence.rs` | verifies the Rust code itself |
 
-Each TLA+ model comes with broken variants that TLC must reject. To run all checks (Linux x86_64; it downloads pinned Verus and TLA+ tools):
+Each TLA+ model comes with broken variants that TLC must reject. To run all checks (Linux x86_64; it downloads pinned Verus, TLA+ and Lean tools):
 
 ```bash
 ./formal/run_local.sh
@@ -60,18 +61,25 @@ cargo build --release
 
 ## Quick start (Docker Compose)
 
-`docker-compose.yml` starts one Config Server, two shards with one Master each (ranges `["", /m)` and `[/m, end)`), four ChunkServers and the S3 gateway.
+`docker-compose.yml` starts one Config Server, three Masters that hold the metadata together, four ChunkServers and the S3 gateway. It needs three secrets, which have no defaults; `docker compose` reads them from `.env` in this directory:
 
 ```bash
 bash test_scripts/generate_certs.sh   # throwaway cluster CA and certificates in certs/
+cat > .env <<END
+S3_ACCESS_KEY=admin
+S3_SECRET_KEY=$(openssl rand -hex 20)
+SSE_MASTER_KEY=$(openssl rand -hex 32)
+END
 docker compose up -d --build
 ```
+
+`S3_ACCESS_KEY` and `S3_SECRET_KEY` are the key pair for the S3 API. `SSE_MASTER_KEY` encrypts the objects: without it they cannot be read again.
 
 | Host port | Service |
 | :-- | :-- |
 | 9000 | S3 gateway |
 | 8080 | Config Server HTTPS (`/shards`) |
-| 8081, 8091 | Master HTTPS of shard-1 and shard-2 (`/health`, `/metrics`, `/raft/state`, `/shards`) |
+| 8081, 8091, 8101 | HTTPS of the three Masters (`/health`, `/metrics`, `/raft/state`) |
 
 The HTTP ports serve HTTPS with the cluster CA: `curl --cacert certs/ca.crt https://localhost:8081/raft/state`. The Raft endpoints on them need a Master or Config Server certificate.
 
@@ -80,10 +88,10 @@ The HTTP ports serve HTTPS with the cluster CA: `curl --cacert certs/ca.crt http
 The gRPC ports are not published, so run `dfs_cli` inside a container, where `DFS_CA_CERT`, `DFS_TLS_CERT` and `DFS_TLS_KEY` give it the admin certificate:
 
 ```bash
-CLI="docker exec dfs-master1-shard1 /app/dfs_cli --config-servers config-server:50050"
+CLI="docker exec dfs-master1 /app/dfs_cli --config-servers config-server:50050"
 $CLI put /etc/hostname /hello.txt
 $CLI ls
-$CLI rename /hello.txt /world.txt   # /hello.txt is on shard-1, /world.txt on shard-2
+$CLI rename /hello.txt /world.txt
 $CLI inspect /world.txt             # metadata and block locations
 $CLI get /world.txt /tmp/world.txt
 ```
@@ -92,14 +100,17 @@ Other commands: `delete`, `split`, `move-block`, `shuffle`, `cluster` (Raft memb
 
 ### S3 API
 
-The Compose gateway does not check signatures (`S3_AUTH_ENABLED` is unset), but the AWS CLI needs some credentials:
+Every request has to be signed with a key that the gateway knows. Use the one in `.env`:
 
 ```bash
-export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1
+. ./.env
+export AWS_ACCESS_KEY_ID=$S3_ACCESS_KEY AWS_SECRET_ACCESS_KEY=$S3_SECRET_KEY AWS_DEFAULT_REGION=us-east-1
 aws --endpoint-url http://localhost:9000 s3 mb s3://my-bucket
 aws --endpoint-url http://localhost:9000 s3 cp README.md s3://my-bucket/readme.md
 aws --endpoint-url http://localhost:9000 s3 ls s3://my-bucket/
 ```
+
+That key may do everything. Give each application a key of its own, which can only read or write in the buckets that it needs: [S3_COMPATIBILITY.md](S3_COMPATIBILITY.md#access-keys).
 
 Spark and Hadoop (S3A): set `fs.s3a.endpoint=http://<host>:9000` and `fs.s3a.path.style.access=true`. The gateway supports SigV4 (headers and presigned URLs), OIDC `AssumeRoleWithWebIdentity`, IAM roles and policies, bucket policies, server-side encryption and an audit log; [S3_COMPATIBILITY.md](S3_COMPATIBILITY.md) lists its settings.
 
@@ -126,7 +137,7 @@ Linearizability: `dfs_cli workload` records a history of concurrent operations a
 ## Documentation
 
 - [S3_COMPATIBILITY.md](S3_COMPATIBILITY.md) — object semantics, guarantees, comparison with S3 and GCS, known gaps, gateway settings
-- [formal/README.md](formal/README.md) — TLA+ models, conformance tests and Verus proofs
+- [formal/README.md](formal/README.md) — TLA+ models, conformance tests, and Verus and Lean proofs
 - [DYNAMIC_SHARDING.md](DYNAMIC_SHARDING.md) — the ShardMap and range splits
 - [MASTER_HA.md](MASTER_HA.md) — Master high availability
 - [REPLICATION.md](REPLICATION.md) — replication

@@ -125,6 +125,10 @@ services:
       - CONFIG_SERVERS=config-server:50050
       - RUST_LOG=dfs_client=debug,s3_server=debug,tower_http=debug
       - AUDIT_HMAC_SECRET=spark_test_audit_secret_key_16bytes
+      # From test_scripts/lib/gateway.sh.
+      - SSE_MASTER_KEY=${SSE_MASTER_KEY:?}
+      - S3_ACCESS_KEY=${S3_ACCESS_KEY:?}
+      - S3_SECRET_KEY=${S3_SECRET_KEY:?}
     ports:
       - "9000:9000"
     depends_on:
@@ -174,9 +178,6 @@ services:
       - spark-master
       - spark-worker
       - s3-server
-    environment:
-      - AWS_ACCESS_KEY_ID=dummy
-      - AWS_SECRET_ACCESS_KEY=dummy
     networks:
       - spark-s3-net
     entrypoint: [ "sleep", "infinity" ]

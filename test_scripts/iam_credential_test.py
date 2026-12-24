@@ -23,6 +23,10 @@ Test cases:
   [Middleware]
     TC-13: static (administrator) credentials skip authorization
     TC-14: an unknown access key is refused
+  [Keys and requests] s3_keys_test.py
+
+run_iam_credential_test.sh starts the cluster, whose gateway has the files that
+`--write-config DIR` makes, and reaches the mock OIDC provider of this process.
 """
 
 import base64
@@ -31,15 +35,14 @@ import hmac
 import http.server
 import json
 import os
-import signal
-import subprocess
-import tempfile
 import sys
 import threading
 import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+
+import s3_keys_test
 
 # --- Mock OIDC Provider ---
 
@@ -52,14 +55,12 @@ except ImportError:
     sys.exit(1)
 
 MOCK_OIDC_PORT = 18080
-S3_PORT = 19000
-MOCK_ISSUER = f"http://127.0.0.1:{MOCK_OIDC_PORT}"
-CERTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "certs")
+S3_PORT = 9000
+MOCK_ISSUER = os.environ["OIDC_ISSUER_URL"]
 CLIENT_ID = "test-client"
-STS_SIGNING_KEY = "abcdefghijklmnopqrstuvwxyz012345"  # 32 bytes
 S3_REGION = "us-east-1"
-ADMIN_ACCESS_KEY = "TESTADMINKEY"
-ADMIN_SECRET_KEY = "TESTADMINSECRETKEY1234567890ABCDEFGH"
+ADMIN_ACCESS_KEY = os.environ["S3_ACCESS_KEY"]
+ADMIN_SECRET_KEY = os.environ["S3_SECRET_KEY"]
 
 # RSA keypair for the mock OIDC
 _private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -147,9 +148,8 @@ AUTH_ERROR_CODES = (
 def auth_passed(status, body):
     """True if the request got past authentication/authorization.
 
-    The S3 server runs without a DFS backend here, so a request that passed auth may
-    still fail later (e.g. 500/503). Auth failures are 400/401/403 or carry an S3
-    auth error code in the body.
+    It may fail later, e.g. if there is no such bucket. Auth failures are 400/401/403
+    or carry an S3 auth error code in the body.
     """
     if status in (400, 401, 403):
         return False
@@ -364,6 +364,7 @@ IAM_CONFIG = {
         }
     ]
 }
+IAM_CONFIG["Roles"] += s3_keys_test.ROLES
 
 
 # --- Main ---
@@ -371,77 +372,17 @@ IAM_CONFIG = {
 def main():
     results = TestResult()
 
-    # 1. Write IAM config
-    iam_config_path = "/tmp/iam_test_config.json"
-    with open(iam_config_path, "w") as f:
-        json.dump(IAM_CONFIG, f)
-
     # 2. Start Mock OIDC server
     print("[SETUP] Starting Mock OIDC Server...")
-    mock_server = http.server.HTTPServer(("127.0.0.1", MOCK_OIDC_PORT), _MockOidcHandler)
+    mock_server = http.server.ThreadingHTTPServer(("0.0.0.0", MOCK_OIDC_PORT), _MockOidcHandler)
     mock_thread = threading.Thread(target=mock_server.serve_forever, daemon=True)
     mock_thread.start()
     time.sleep(0.5)
 
-    # 3. Start S3 Server
-    print("[SETUP] Building and starting S3 Server...")
-    env = os.environ.copy()
-    env.update({
-        "S3_AUTH_ENABLED": "true",
-        "S3_REGION": S3_REGION,
-        "S3_ACCESS_KEY": ADMIN_ACCESS_KEY,
-        "S3_SECRET_KEY": ADMIN_SECRET_KEY,
-        "S3_ALLOW_UNSIGNED_PAYLOAD": "true",
-        "OIDC_ISSUER_URL": MOCK_ISSUER,
-        "OIDC_CLIENT_ID": CLIENT_ID,
-        "STS_SIGNING_KEY": STS_SIGNING_KEY,
-        "IAM_CONFIG_PATH": iam_config_path,
-        "PORT": str(S3_PORT),
-        # No cluster runs here; the gateway still needs its identity in one
-        # (role client), from test_scripts/lib/tls.sh's certs/.
-        "MASTER_ADDR": "127.0.0.1:50051",
-        "DFS_TLS_CERT": os.path.join(CERTS_DIR, "client.crt"),
-        "DFS_TLS_KEY": os.path.join(CERTS_DIR, "client.key"),
-        "DFS_CA_CERT": os.path.join(CERTS_DIR, "ca.crt"),
-        "RUST_LOG": "warn",
-    })
-
-    project_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-    # Log to a file: undrained PIPEs can fill up and block the server.
-    s3_log = open(os.path.join(tempfile.gettempdir(), "iam_credential_test_s3.log"), "w")
-    s3_proc = subprocess.Popen(
-        ["cargo", "run", "-p", "s3-server"],
-        cwd=project_root,
-        env=env,
-        stdout=s3_log,
-        stderr=subprocess.STDOUT,
-    )
-
-    # Wait for S3 server
-    print("[SETUP] Waiting for S3 Server to start...")
-    s3_ready = False
-    for i in range(30):
-        try:
-            resp = urllib.request.urlopen(f"http://127.0.0.1:{S3_PORT}/health")
-            if resp.status == 200:
-                s3_ready = True
-                break
-        except Exception:
-            pass
-        time.sleep(1)
-
-    if not s3_ready:
-        print("[ERROR] S3 Server failed to start within 30s")
-        s3_proc.terminate()
-        s3_proc.wait(timeout=5)
-        s3_log.close()
-        with open(s3_log.name) as f:
-            print(f.read()[-4000:])
-        sys.exit(1)
-
-    print("[SETUP] S3 Server is ready!\n")
-
     try:
+        # First, while the gateway has not seen the administrator's key.
+        s3_keys_test.signing_keys(results)
+
         # ================================================================
         # OIDC
         # ================================================================
@@ -501,7 +442,7 @@ def main():
                 creds["AccessKeyId"], creds["SecretAccessKey"],
                 session_token=creds["SessionToken"],
             )
-            # Backend errors (no master connected) are fine; auth must have passed.
+            # There is no such bucket; auth must have passed.
             if auth_passed(st, resp_body):
                 results.ok("TC-05: STS creds → SigV4 auth passes")
             else:
@@ -579,7 +520,7 @@ def main():
                 creds_a["AccessKeyId"], creds_a["SecretAccessKey"],
                 session_token=creds_a["SessionToken"],
             )
-            # Backend errors (no master connected) are fine; auth must have passed.
+            # There is no such bucket; auth must have passed.
             if auth_passed(st, body_a):
                 results.ok("TC-09: Allowed bucket access → not denied")
             else:
@@ -624,33 +565,6 @@ def main():
                     results.ok(name)
                 else:
                     results.fail(name, f"status={st}")
-
-            # TC-22: a gateway with the STS key but no role policies refuses
-            # session tokens instead of skipping their authorization.
-            bare_env = {k: v for k, v in env.items() if k != "IAM_CONFIG_PATH"}
-            bare_env["PORT"] = str(S3_PORT + 1)
-            bare_proc = subprocess.Popen(["cargo", "run", "-p", "s3-server"], cwd=project_root,
-                                         env=bare_env, stdout=s3_log, stderr=subprocess.STDOUT)
-            try:
-                for _ in range(60):
-                    try:
-                        urllib.request.urlopen(f"http://127.0.0.1:{S3_PORT + 1}/health")
-                        break
-                    except Exception:
-                        time.sleep(1)
-                st, _, _ = sigv4_request(
-                    "GET", "/tenant-a-bucket",
-                    creds_a["AccessKeyId"], creds_a["SecretAccessKey"],
-                    session_token=creds_a["SessionToken"], port=S3_PORT + 1,
-                )
-                name = "TC-22: without role policies a session token is refused"
-                if st == 403:
-                    results.ok(name)
-                else:
-                    results.fail(name, f"status={st}")
-            finally:
-                bare_proc.terminate()
-                bare_proc.wait(timeout=10)
         else:
             results.fail("TC-09: Allowed bucket access", "No creds")
             results.fail("TC-10: Unauthorized bucket", "No creds")
@@ -677,7 +591,7 @@ def main():
             "GET", "/any-bucket",
             ADMIN_ACCESS_KEY, ADMIN_SECRET_KEY,
         )
-        # Backend errors (no master connected) are fine; auth must have passed.
+        # There is no such bucket; auth must have passed.
         if auth_passed(st, body_admin):
             results.ok("TC-13: Admin static creds → full access")
         else:
@@ -694,10 +608,8 @@ def main():
             results.fail("TC-14: Invalid static creds → denied (403)", f"status={st}")
 
         # The body: SigV4 signs only its hash, or the seed of its chunk signatures.
-        # Without a backend only a request that reads its body before any
-        # backend call shows its checks: CreateBucket (PUT /b). A PutObject
-        # streams its body after looking up the bucket; s3_integration_test.py
-        # covers its body checks against a cluster.
+        # CreateBucket (PUT /b) reads its body at once; s3_integration_test.py
+        # covers the body checks of a PutObject, which streams it.
         data = b"0123456789" * 1000
         payload_cases = [
             ("TC-15: a body that is not the signed one is refused",
@@ -732,7 +644,6 @@ def main():
 
         for name, (st, code), expected in payload_cases:
             if expected is None:
-                # No DFS backend here: past authentication, the request fails later.
                 ok = st not in (400, 401, 403)
             else:
                 ok = (st, code) == expected
@@ -741,17 +652,10 @@ def main():
             else:
                 results.fail(name, f"status={st} code={code}")
 
+        s3_keys_test.keys(results)
+        s3_keys_test.requests(results)
     finally:
-        # Cleanup
-        print("\n[CLEANUP] Stopping S3 Server...")
-        s3_proc.terminate()
-        try:
-            s3_proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            s3_proc.kill()
-
         mock_server.shutdown()
-        os.remove(iam_config_path)
 
     # Summary
     success = results.summary()
@@ -759,4 +663,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["--write-config"]:
+        for name, content in [("iam.json", IAM_CONFIG), ("keys.json", s3_keys_test.KEYS)]:
+            with open(os.path.join(sys.argv[2], name), "w") as f:
+                json.dump(content, f)
+    else:
+        main()

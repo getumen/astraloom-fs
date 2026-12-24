@@ -29,7 +29,10 @@ docker build -t rust-hadoop:latest .
 # or `kind load docker-image rust-hadoop:latest`; Rancher Desktop with dockerd needs nothing
 
 # certificates for mutual TLS inside the cluster (see "Certificates" below)
-helm install rust-hadoop ./deploy/helm/rust-hadoop --set monitoring.enabled=false
+S3_SECRET_KEY=$(openssl rand -hex 20) SSE_MASTER_KEY=$(openssl rand -hex 32)   # keep both
+helm install rust-hadoop ./deploy/helm/rust-hadoop --set monitoring.enabled=false \
+  --set s3server.auth.accessKey=admin --set s3server.auth.secretKey=$S3_SECRET_KEY \
+  --set s3server.sse.masterKey=$SSE_MASTER_KEY
 kubectl get pods -l app.kubernetes.io/instance=rust-hadoop
 ```
 
@@ -68,7 +71,7 @@ Every connection inside the cluster uses mutual TLS with certificates of a clust
 | `<component>.storage.storageClassName` | `""` (cluster default) | e.g. `local-path` on Rancher Desktop |
 | `<component>.resources` | 100m CPU / 256Mi requested (S3 gateway: 128Mi) | limits 500m / 512Mi |
 | `s3server.sse.masterKey` or `s3server.sse.existingSecret` | none: required | the gateway encrypts every object (SSE-S3) and does not start without a key; see below |
-| `s3server.auth.*` | auth disabled | see below |
+| `s3server.auth.accessKey` and `s3server.auth.secretKey`, or `s3server.auth.existingSecret` | none: required | who may use the S3 API; see below |
 | `tls.secrets.<role>` | `<fullname>-tls-<role>` | Secret of the role's certificate |
 | `tls.certManager.enabled` | `false` | have cert-manager issue the Secrets; `false`: create them yourself |
 | `tls.certManager.issuerRef` | `{}` (the chart's own CA) | your own Issuer, dedicated to this cluster |
@@ -92,18 +95,23 @@ Known limitations of the chart:
 
 ```bash
 kubectl port-forward svc/rust-hadoop-s3server 9000:9000
-export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1
+export AWS_ACCESS_KEY_ID=admin AWS_SECRET_ACCESS_KEY=$S3_SECRET_KEY AWS_DEFAULT_REGION=us-east-1
 aws --endpoint-url http://localhost:9000 s3 mb s3://my-bucket
 aws --endpoint-url http://localhost:9000 s3 cp ./README.md s3://my-bucket/
 aws --endpoint-url http://localhost:9000 s3 ls s3://my-bucket/
 ```
 
-With `s3server.auth.enabled=false` (the default) the gateway does not check signatures, but the AWS CLI still needs some credentials. `s3server.auth.enabled=true` makes the gateway verify SigV4 signatures. The chart passes `s3server.auth.requireTls`, `oidc.issuerUrl`, `oidc.clientId` and `sts.signingKey` to the gateway as `S3_REQUIRE_TLS`, `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID` and `STS_SIGNING_KEY`, and mounts `iamConfig` as the IAM config file. The default `sts.signingKey` is a placeholder: set your own. Other gateway settings (the audit log) are not exposed by the chart.
+Every request has to be signed with a key that the gateway knows. The chart keeps the keys in a Secret (`<release>-s3server-auth`). To manage it yourself, create one with the entries `access-key` and `secret-key` and set `s3server.auth.existingSecret` to its name.
+
+- **Keys for single buckets** ([S3_COMPATIBILITY.md](../S3_COMPATIBILITY.md#access-keys)): `--set-file s3server.auth.keys=keys.json`; or the entry `keys.json` in your own Secret, with `s3server.auth.existingSecretHasKeys=true`. After a change, restart the gateway.
+- **OIDC:** `s3server.auth.oidc.issuerUrl`, `oidc.clientId` and `iamConfig` (the roles). It needs `s3server.auth.sts.signingKey` (the entry `sts-signing-key`), which has no default.
+- `s3server.auth.requireTls` is `S3_REQUIRE_TLS`. Other gateway settings (the audit log) are not exposed by the chart.
+- `s3server.auth.enabled=false` serves everybody who can reach the gateway, without any check.
 
 **Server-side encryption.** The gateway encrypts every object (SSE-S3, `x-amz-server-side-encryption: AES256`) with a data key wrapped by a master key, and does not start without one, so `helm install` fails unless you give one. Generate it once and keep it (a lost or changed key makes the stored objects unreadable; it is not rotated by the chart):
 
 ```bash
-helm install rust-hadoop deploy/helm/rust-hadoop --set s3server.sse.masterKey=$(openssl rand -hex 32)
+helm install rust-hadoop deploy/helm/rust-hadoop --set s3server.sse.masterKey=$(openssl rand -hex 32) ...
 ```
 
 The chart stores it in a Secret (`<release>-s3server-sse`, key `master-key`) and passes it as `SSE_MASTER_KEY`. To manage the Secret yourself (a secrets manager, sealed secrets), create one with a `master-key` entry and set `s3server.sse.existingSecret` to its name. Do not put the key in a values file you commit. [S3_COMPATIBILITY.md](../S3_COMPATIBILITY.md) lists all gateway settings.

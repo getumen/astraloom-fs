@@ -11,7 +11,9 @@ mod handlers;
 mod iam_metrics;
 mod listing;
 mod objects;
+mod request;
 mod s3_types;
+mod settings;
 mod state;
 mod sts_handler;
 mod tagging;
@@ -30,7 +32,6 @@ use axum::{
 };
 use dfs_client::Client;
 use dfs_common::auth::cache::SigningKeyCache;
-use dfs_common::auth::credentials::EnvCredentialProvider;
 use prometheus::{Encoder, IntCounterVec, Registry, TextEncoder};
 use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock};
@@ -115,19 +116,23 @@ async fn main() -> anyhow::Result<()> {
         Client::new(vec![master_addr], config_servers, cluster_tls).with_block_size(block_size);
 
     // Initialize Auth state
-    let auth_enabled = std::env::var("S3_AUTH_ENABLED").unwrap_or_default() == "true";
+    let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let settings::Auth {
+        enabled: auth_enabled,
+        access_keys,
+        policies,
+        sts_key,
+    } = settings::auth(env, |path| std::fs::read_to_string(path)).map_err(anyhow::Error::msg)?;
     let server_region = std::env::var("S3_REGION").unwrap_or_else(|_| "us-east-1".to_string());
     let require_tls = std::env::var("S3_REQUIRE_TLS").unwrap_or_default() == "true";
     let allow_unsigned_payload =
         std::env::var("S3_ALLOW_UNSIGNED_PAYLOAD").unwrap_or_else(|_| "true".to_string()) == "true";
 
-    let credential_provider = Arc::new(EnvCredentialProvider::new());
     let signing_key_cache = Arc::new(SigningKeyCache::default());
 
-    let oidc_validator = if let (Ok(issuer), Ok(client_id)) = (
-        std::env::var("OIDC_ISSUER_URL"),
-        std::env::var("OIDC_CLIENT_ID"),
-    ) {
+    let oidc_validator = if let (Some(issuer), Some(client_id)) =
+        (env("OIDC_ISSUER_URL"), env("OIDC_CLIENT_ID"))
+    {
         let validator = Arc::new(OidcValidator::new(issuer, client_id));
         // Fetch JWKS in the background periodically with metrics
         let v_clone = validator.clone();
@@ -163,37 +168,11 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
-    let sts_token_manager = if let Ok(key_str) = std::env::var("STS_SIGNING_KEY") {
-        let mut key = [0u8; 32];
-        let key_bytes = key_str.as_bytes();
-        let len = key_bytes.len().min(32);
-        key[..len].copy_from_slice(&key_bytes[..len]);
-        let mut keys = std::collections::HashMap::new();
-        keys.insert(1, key);
-        Some(Arc::new(StsTokenManager::new(keys, 1)))
-    } else {
-        None
-    };
-
-    let policy_evaluator = if let Ok(path) = std::env::var("IAM_CONFIG_PATH") {
-        match std::fs::read_to_string(&path) {
-            Ok(content) => {
-                match serde_json::from_str::<dfs_common::auth::policy::IamConfig>(&content) {
-                    Ok(config) => Some(Arc::new(PolicyEvaluator::new(config))),
-                    Err(e) => {
-                        tracing::error!("Failed to parse IAM config: {}", e);
-                        None
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::error!("Failed to read IAM config at {}: {}", path, e);
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let sts_token_manager = sts_key.map(|key| {
+        let keys = std::collections::HashMap::from([(1, key)]);
+        Arc::new(StsTokenManager::new(keys, 1))
+    });
+    let policy_evaluator = policies.map(|config| Arc::new(PolicyEvaluator::new(config)));
 
     let audit_logger = if std::env::var("AUDIT_LOG_ENABLED").unwrap_or_else(|_| "true".to_string())
         == "true"
@@ -241,7 +220,7 @@ async fn main() -> anyhow::Result<()> {
     let state = S3AppState {
         client,
         auth_enabled,
-        credential_provider,
+        access_keys,
         signing_key_cache,
         server_region,
         require_tls,

@@ -29,10 +29,10 @@ def client():
     return boto3.client(
         "s3",
         endpoint_url=ENDPOINT,
-        aws_access_key_id=os.environ.get("AWS_ACCESS_KEY_ID", "dummy"),
-        aws_secret_access_key=os.environ.get("AWS_SECRET_ACCESS_KEY", "dummy"),
+        aws_access_key_id=os.environ["AWS_ACCESS_KEY_ID"],
+        aws_secret_access_key=os.environ["AWS_SECRET_ACCESS_KEY"],
         region_name="us-east-1",
-        config=botocore.config.Config(retries={"max_attempts": 0}),
+        config=botocore.config.Config(signature_version="s3v4", retries={"max_attempts": 0}),
     )
 
 
@@ -391,9 +391,13 @@ def test_reserved_keys():
 
 
 def cors_request(method, key, headers):
+    """What a browser sends: a preflight has no signature, a GET has a presigned URL."""
     import urllib.request
     import urllib.error
-    req = urllib.request.Request(f"{ENDPOINT}/{BUCKET}/{key}", method=method, headers=headers)
+    url = f"{ENDPOINT}/{BUCKET}/{key}"
+    if method == "GET":
+        url = client().generate_presigned_url("get_object", Params={"Bucket": BUCKET, "Key": key})
+    req = urllib.request.Request(url, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req) as r:
             return r.status, {k.lower(): v for k, v in r.headers.items()}

@@ -1,0 +1,198 @@
+//! What a request is about: read once, before it is authorized, and what the
+//! handlers go by.
+
+use crate::handlers::S3Query;
+use axum::body::Body;
+use axum::http::{HeaderMap, Request, Uri};
+use dfs_common::auth::decide::{self, Method, Operation, Shape, Target};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct S3Request {
+    pub operation: Operation,
+    /// Empty for the root.
+    pub bucket: String,
+    /// Empty for the root and for a bucket.
+    pub key: String,
+    /// The bucket and the key of `x-amz-copy-source`, if the operation copies.
+    pub source: Option<(String, String)>,
+}
+
+pub fn copy_source(headers: &HeaderMap) -> Option<String> {
+    let source = headers.get("x-amz-copy-source")?;
+    source.to_str().ok().map(str::to_string)
+}
+
+/// The path that `x-amz-copy-source` names, without the slash in front.
+pub fn source_path(source: &str) -> String {
+    let source = percent_encoding::percent_decode_str(source).decode_utf8_lossy();
+    let source = source.split('?').next().unwrap_or_default();
+    source.trim_start_matches('/').to_string()
+}
+
+fn split(path: &str) -> (String, String) {
+    let (bucket, key) = path.split_once('/').unwrap_or((path, ""));
+    (bucket.to_string(), key.to_string())
+}
+
+impl S3Request {
+    /// None if the request is malformed: its path is no UTF-8 or has no bucket,
+    /// or a parameter comes twice or has a value of another type.
+    pub fn of(req: &Request<Body>) -> Option<Self> {
+        Self::from_parts(req.method(), req.uri(), req.headers())
+    }
+
+    fn from_parts(method: &axum::http::Method, uri: &Uri, headers: &HeaderMap) -> Option<Self> {
+        let path = percent_encoding::percent_decode_str(uri.path())
+            .decode_utf8()
+            .ok()?;
+        let path = path.strip_prefix('/')?;
+        let (bucket, key) = split(path);
+        let target = match (path, key.as_str()) {
+            ("", _) => Target::Root,
+            _ if bucket.is_empty() => return None,
+            (_, "") => Target::Bucket,
+            _ => Target::Object,
+        };
+        let query: S3Query = serde_urlencoded::from_str(uri.query().unwrap_or("")).ok()?;
+        let source = copy_source(headers);
+        let operation = decide::operation(&Shape {
+            method: match *method {
+                axum::http::Method::GET => Method::Get,
+                axum::http::Method::PUT => Method::Put,
+                axum::http::Method::POST => Method::Post,
+                axum::http::Method::DELETE => Method::Delete,
+                axum::http::Method::HEAD => Method::Head,
+                _ => Method::Other,
+            },
+            target,
+            policy: query.policy.is_some(),
+            acl: query.acl.is_some(),
+            cors: query.cors.is_some(),
+            delete: query.delete.is_some(),
+            uploads: query.uploads.is_some(),
+            tagging: query.tagging.is_some(),
+            attributes: query.attributes.is_some(),
+            upload_id: query.upload_id.is_some(),
+            part_number: query.part_number.is_some(),
+            copy_source: headers.contains_key("x-amz-copy-source"),
+        });
+        let source = if decide::copies(operation) {
+            Some(split(&source_path(&source?)))
+        } else {
+            None
+        };
+        Some(Self {
+            operation,
+            bucket,
+            key,
+            source,
+        })
+    }
+
+    /// The path of the bucket or object, without the slash in front.
+    pub fn path(&self) -> String {
+        if self.key.is_empty() {
+            self.bucket.clone()
+        } else {
+            format!("{}/{}", self.bucket, self.key)
+        }
+    }
+
+    pub fn resource(&self) -> String {
+        match self.operation {
+            Operation::ListBuckets => resource("*"),
+            _ => resource(&self.path()),
+        }
+    }
+}
+
+pub fn resource(path: &str) -> String {
+    format!("arn:dfs:s3:::{path}")
+}
+
+/// The action that the policies of roles and buckets have for an operation.
+pub fn action(op: Operation) -> &'static str {
+    use Operation::*;
+    match op {
+        NotAllowed => "s3:Unknown",
+        ListBuckets => "s3:ListAllMyBuckets",
+        ListObjects => "s3:ListBucket",
+        ListUploads => "s3:ListBucketMultipartUploads",
+        HeadBucket => "s3:HeadBucket",
+        CreateBucket => "s3:CreateBucket",
+        DeleteBucket => "s3:DeleteBucket",
+        GetBucketPolicy => "s3:GetBucketPolicy",
+        PutBucketPolicy => "s3:PutBucketPolicy",
+        DeleteBucketPolicy => "s3:DeleteBucketPolicy",
+        GetBucketAcl => "s3:GetBucketAcl",
+        PutBucketAcl => "s3:PutBucketAcl",
+        GetBucketCors => "s3:GetBucketCORS",
+        // S3 has no separate permission for deleting it.
+        PutBucketCors | DeleteBucketCors => "s3:PutBucketCORS",
+        GetObject | ListParts => "s3:GetObject",
+        HeadObject => "s3:HeadObject",
+        PutObject | CopyObject | CreateUpload | UploadPart | CopyPart | CompleteUpload => {
+            "s3:PutObject"
+        }
+        DeleteObject | DeleteObjects | AbortUpload => "s3:DeleteObject",
+        GetObjectAcl => "s3:GetObjectAcl",
+        PutObjectAcl => "s3:PutObjectAcl",
+        GetObjectTagging => "s3:GetObjectTagging",
+        PutObjectTagging => "s3:PutObjectTagging",
+        DeleteObjectTagging => "s3:DeleteObjectTagging",
+        GetObjectAttributes => "s3:GetObjectAttributes",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(method: &str, uri: &str, source: Option<&str>) -> Option<S3Request> {
+        let mut req = Request::builder().method(method).uri(uri);
+        if let Some(source) = source {
+            req = req.header("x-amz-copy-source", source);
+        }
+        S3Request::of(&req.body(Body::empty()).unwrap())
+    }
+
+    /// What is authorized is what the handler does, however the request is
+    /// written.
+    #[test]
+    fn a_request_is_read_as_the_handlers_do() {
+        let is = |method, uri: &str| {
+            let r = read(method, uri, None).unwrap();
+            (r.operation, r.bucket, r.key)
+        };
+        let of = |op, bucket: &str, key: &str| (op, bucket.to_string(), key.to_string());
+        // An encoded slash does not make an object look like a bucket.
+        assert_eq!(is("GET", "/b%2Fk"), of(Operation::GetObject, "b", "k"));
+        assert_eq!(
+            is("GET", "/b/a%2F..%2Fk"),
+            of(Operation::GetObject, "b", "a/../k")
+        );
+        assert_eq!(is("GET", "/b//k"), of(Operation::GetObject, "b", "/k"));
+        assert_eq!(is("GET", "/b/"), of(Operation::ListObjects, "b", ""));
+        // Which parameter counts.
+        assert_eq!(
+            is("PUT", "/b?acl&policy"),
+            of(Operation::PutBucketPolicy, "b", "")
+        );
+        assert_eq!(is("PUT", "/b?tagging"), of(Operation::NotAllowed, "b", ""));
+        assert_eq!(
+            is("POST", "/b?delete"),
+            of(Operation::DeleteObjects, "b", "")
+        );
+        for malformed in ["//k", "/b/%ff", "/b?acl&acl", "/b/k?partNumber=x"] {
+            assert_eq!(read("GET", malformed, None), None, "{malformed}");
+        }
+    }
+
+    #[test]
+    fn a_copy_names_its_source() {
+        let r = read("PUT", "/b/k", Some("/other/a%20b?versionId=1")).unwrap();
+        assert_eq!(r.operation, Operation::CopyObject);
+        assert_eq!(r.source, Some(("other".to_string(), "a b".to_string())));
+        assert_eq!(read("GET", "/b/k", Some("/other/x")).unwrap().source, None);
+    }
+}

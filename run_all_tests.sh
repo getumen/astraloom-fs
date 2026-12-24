@@ -24,7 +24,7 @@ if [ ${#missing[@]} -gt 0 ]; then
 fi
 
 # The S3 gateway needs an SSE master key (compose requires it); one per run.
-source "$(dirname "$0")/test_scripts/lib/sse.sh"
+source "$(dirname "$0")/test_scripts/lib/gateway.sh"
 
 # -------------------------------------------------------
 # Wait for Docker to be available (Lima VM can temporarily

@@ -8,13 +8,10 @@ source "$(dirname "$0")/lib/tls.sh"
 cd "$(dirname "$0")/.."
 source test_scripts/lib/common.sh
 
-COMPOSE="docker compose -f docker-compose.yml -f test_scripts/compose/s3-auth.override.yml -f test_scripts/compose/s3-https.override.yml"
+COMPOSE="docker compose -f docker-compose.yml -f test_scripts/compose/s3-https.override.yml"
 S3_ENDPOINT="https://localhost:9000"
 S3_CA_BUNDLE="$CERTS_DIR/s3-https.crt"
 export S3_ENDPOINT S3_CA_BUNDLE
-export AWS_ACCESS_KEY_ID=testaccesskey
-export AWS_SECRET_ACCESS_KEY=testsecretkey0123456789
-export AWS_DEFAULT_REGION=us-east-1
 # No profile of the user's may change the CLI's defaults.
 export AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null
 

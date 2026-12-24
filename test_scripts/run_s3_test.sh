@@ -8,13 +8,10 @@ source "$(dirname "$0")/lib/tls.sh"
 cd "$(dirname "$0")/.."
 source test_scripts/lib/common.sh
 
-COMPOSE="docker compose -f docker-compose.yml -f test_scripts/compose/s3-auth.override.yml"
+COMPOSE="docker compose -f docker-compose.yml"
 S3_ENDPOINT="http://localhost:9000"
 export S3_ENDPOINT
-export AWS_ACCESS_KEY_ID=testaccesskey
-export AWS_SECRET_ACCESS_KEY=testsecretkey0123456789
 export AWS_REGION=us-east-1
-export AWS_DEFAULT_REGION=us-east-1
 
 echo "=== S3 Integration Test Runner ==="
 

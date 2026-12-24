@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 source test_scripts/lib/common.sh
 
 S3_ENDPOINT="http://localhost:9000"
-export S3_ENDPOINT AWS_ACCESS_KEY_ID=dummy AWS_SECRET_ACCESS_KEY=dummy AWS_DEFAULT_REGION=us-east-1
+export S3_ENDPOINT
 
 cleanup() {
     docker compose down -v >/dev/null 2>&1 || true

@@ -1,5 +1,6 @@
 use crate::iam_metrics::*;
-use crate::state::AppState;
+use crate::request::{self, S3Request};
+use crate::state::{AppState, PolicyEvaluator};
 use axum::{
     body::Body,
     extract::State,
@@ -9,21 +10,53 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use dfs_common::auth::audit::AuditRecord;
-use dfs_common::auth::bucket_policy::{BucketPolicyDocument, BucketPolicyEvaluator, PolicyResult};
+use dfs_common::auth::bucket_policy::{BucketPolicyDocument, BucketPolicyEvaluator};
 use dfs_common::auth::chunked::{ChunkVerifier, ChunkedDecoder};
+use dfs_common::auth::credentials::AccessKey;
+use dfs_common::auth::decide::{self, Caller, Level, Operation};
+use dfs_common::auth::pattern::Verdict;
 use dfs_common::auth::policy::EvaluationContext;
 use dfs_common::auth::{parse_credentials, AuthError, SigningInput};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
 
+/// Whom a request is from. An extension of the request, for the handlers that
+/// authorize more than the request as a whole.
+#[derive(Debug, Clone)]
+pub enum Identity {
+    /// Authentication is off: everything is allowed.
+    Anyone,
+    Key(Arc<AccessKey>),
+    Session {
+        role_arn: String,
+        context: EvaluationContext,
+    },
+}
+
+impl Identity {
+    fn role_arn(&self) -> Option<&str> {
+        match self {
+            Identity::Session { role_arn, .. } => Some(role_arn),
+            _ => None,
+        }
+    }
+}
+
 pub async fn auth_middleware(
     State(state): State<AppState>,
-    req: Request<Body>,
+    mut req: Request<Body>,
     next: Next,
 ) -> Response {
+    let Some(about) = S3Request::of(&req) else {
+        return malformed();
+    };
+    req.extensions_mut().insert(about.clone());
+
     // 1. Auth enabled check
     if !state.auth_enabled {
+        req.extensions_mut().insert(Identity::Anyone);
         return match payload(req, None) {
             Ok(req) => next.run(req).await,
             Err(e) => s3_error_response(&e),
@@ -47,11 +80,11 @@ pub async fn auth_middleware(
         request_id,
         remote_ip,
         user_agent,
-        method: method.clone(),
-        path: path.clone(),
         start_time,
         user_id: "anonymous".to_string(),
         role_arn: None,
+        action: request::action(about.operation),
+        resource: about.resource(),
     };
 
     // 1.5 Skip auth for STS requests (they authenticate via OIDC JWT internally)
@@ -80,7 +113,6 @@ pub async fn auth_middleware(
                 &state,
                 res.status().as_u16(),
                 Some("AccessDenied".to_string()),
-                &BTreeMap::new(),
             );
             return res;
         }
@@ -103,83 +135,42 @@ pub async fn auth_middleware(
             c
         }
         Err(e) => {
-            return auth_failure(&e, &auth_timer, &audit_ctx, &state, &query_params);
+            return auth_failure(&e, &auth_timer, &audit_ctx, &state);
         }
     };
 
-    // For presigned requests, a missing/invalid X-Amz-Date is a hard error
-    if is_presigned {
-        let ts_ok = parse_amz_timestamp(&credentials.timestamp).is_some();
-        if !ts_ok {
-            let res = s3_error_response(&AuthError::MissingAuth);
-            audit_ctx.log(
-                &state,
-                res.status().as_u16(),
-                Some("InvalidArgument".to_string()),
-                &query_params,
-            );
-            return res;
-        }
+    // 5. Whether the signature still counts (`decide::in_time`)
+    let refuse = |err: AuthError| auth_failure(&err, &auth_timer, &audit_ctx, &state);
+    let Some(signed_at) = parse_amz_timestamp(&credentials.timestamp) else {
+        return refuse(AuthError::MissingAuth);
+    };
+    // The key is derived from the date, so it has to be that of the time.
+    if credentials.date != signed_at.format("%Y%m%d").to_string() {
+        return refuse(AuthError::MissingAuth);
     }
-
-    // 5. Clock Skew / Expiry Validation
-    if let Some(req_time) = parse_amz_timestamp(&credentials.timestamp) {
-        let now = Utc::now();
-        if is_presigned {
-            let expires_secs: i64 = match query_params
-                .get("X-Amz-Expires")
-                .and_then(|v| v.parse::<i64>().ok())
-            {
-                Some(n) if n > 0 => n,
-                _ => {
-                    let res = s3_error_response(&AuthError::MissingAuth);
-                    audit_ctx.log(
-                        &state,
-                        res.status().as_u16(),
-                        Some("InvalidArgument".to_string()),
-                        &query_params,
-                    );
-                    return res;
-                }
-            };
-            if expires_secs > 604_800 {
-                let res = s3_error_response(&AuthError::MissingAuth);
-                audit_ctx.log(
-                    &state,
-                    res.status().as_u16(),
-                    Some("AuthorizationQueryParametersError".to_string()),
-                    &query_params,
-                );
-                return res;
-            }
-            if presigned_is_expired(&credentials.timestamp, expires_secs, now) {
-                return auth_failure(
-                    &AuthError::ExpiredToken,
-                    &auth_timer,
-                    &audit_ctx,
-                    &state,
-                    &query_params,
-                );
-            }
-        } else {
-            let skew = (now - req_time.with_timezone(&Utc)).num_minutes().abs();
-            if skew > 15 {
-                let err = AuthError::RequestTimeTooSkewed {
-                    server_time: now.to_rfc3339(),
-                    request_time: req_time.to_rfc3339(),
-                };
-                return auth_failure(&err, &auth_timer, &audit_ctx, &state, &query_params);
-            }
+    let expires = if is_presigned {
+        let expires = query_params.get("X-Amz-Expires");
+        match expires.and_then(|v| v.parse::<i64>().ok()) {
+            Some(n) if 0 < n && n <= decide::MAX_EXPIRES_SECS => Some(n),
+            _ => return refuse(AuthError::MissingAuth),
         }
     } else {
-        // Without a request time the skew cannot be checked.
-        return auth_failure(
-            &AuthError::MissingAuth,
-            &auth_timer,
-            &audit_ctx,
-            &state,
-            &query_params,
-        );
+        None
+    };
+    let now = Utc::now();
+    if !decide::in_time(signed_at.timestamp(), now.timestamp(), expires) {
+        return refuse(if is_presigned && signed_at < now {
+            AuthError::ExpiredToken
+        } else {
+            AuthError::RequestTimeTooSkewed {
+                server_time: now.to_rfc3339(),
+                request_time: signed_at.to_rfc3339(),
+            }
+        });
+    }
+    if let Some(header) = uncovered(req.headers(), &credentials.signed_headers) {
+        tracing::warn!("The header {header} is not signed");
+        return refuse(AuthError::HeadersNotSigned(header));
     }
 
     // 6. Validate credential scope
@@ -194,7 +185,7 @@ pub async fn auth_middleware(
                 credentials.date, credentials.region, credentials.service, "aws4_request"
             ),
         };
-        return auth_failure(&err, &auth_timer, &audit_ctx, &state, &query_params);
+        return auth_failure(&err, &auth_timer, &audit_ctx, &state);
     }
 
     // 7. Retrieve secret key (STS token or credential provider)
@@ -205,11 +196,10 @@ pub async fn auth_middleware(
         .map(|s| s.to_string())
         .or_else(|| query_params.get("X-Amz-Security-Token").cloned());
 
-    let (secret_key, role_arn_from_token, evaluation_context) = match resolve_secret_key(
+    let (secret_key, identity) = match resolve_secret_key(
         &state,
         sts_token.as_deref(),
         &credentials,
-        &query_params,
         &auth_timer,
         &mut audit_ctx,
     ) {
@@ -217,10 +207,10 @@ pub async fn auth_middleware(
         Err(response) => return response,
     };
 
+    let role_arn_from_token = identity.role_arn().map(str::to_string);
+
     // Use cache for signing key
-    let signing_key = if let Some(key) = state
-        .signing_key_cache
-        .get(&credentials.access_key, &credentials.date)
+    let signing_key = if let Some(key) = state.signing_key_cache.get(&secret_key, &credentials.date)
     {
         key
     } else {
@@ -232,7 +222,7 @@ pub async fn auth_middleware(
         );
         state
             .signing_key_cache
-            .insert(&credentials.access_key, &credentials.date, key.clone());
+            .insert(&secret_key, &credentials.date, key.clone());
         key
     };
 
@@ -251,13 +241,7 @@ pub async fn auth_middleware(
     );
     if unsigned && !state.allow_unsigned_payload && !is_presigned {
         audit_ctx.role_arn = role_arn_from_token;
-        return auth_failure(
-            &AuthError::MissingAuth,
-            &auth_timer,
-            &audit_ctx,
-            &state,
-            &query_params,
-        );
+        return auth_failure(&AuthError::MissingAuth, &auth_timer, &audit_ctx, &state);
     }
 
     // 9. Verify Signature
@@ -271,35 +255,16 @@ pub async fn auth_middleware(
                 .with_label_values(&["success"])
                 .observe(auth_timer.elapsed().as_secs_f64());
 
-            // 10, 11. Authorization: the request's own action, and reading
-            // the source of a copy, each by the role policy of a session
-            // token and by the bucket policy of its bucket.
-            let mut checks = vec![resolve_s3_action_and_resource(&req)];
-            if let Some(source) = copy_source_resource(req.headers()) {
-                checks.push(("s3:GetObject".to_string(), source));
-            }
-            let is_policy_op = query_params.contains_key("policy");
-            for (s3_action, s3_resource) in &checks {
-                if !authorized(
+            // 10, 11. Authorization
+            if !authorized(&state, &identity, &about).await {
+                let res = s3_error_response(&AuthError::MissingAuth);
+                audit_ctx.role_arn = role_arn_from_token;
+                audit_ctx.log(
                     &state,
-                    role_arn_from_token.as_deref(),
-                    evaluation_context.as_ref(),
-                    s3_action,
-                    s3_resource,
-                    is_policy_op,
-                )
-                .await
-                {
-                    let res = s3_error_response(&AuthError::MissingAuth);
-                    audit_ctx.role_arn = role_arn_from_token;
-                    audit_ctx.log(
-                        &state,
-                        res.status().as_u16(),
-                        Some("AccessDenied".to_string()),
-                        &query_params,
-                    );
-                    return res;
-                }
+                    res.status().as_u16(),
+                    Some("AccessDenied".to_string()),
+                );
+                return res;
             }
 
             // 12. The body: what the signature covers is only its hash, or
@@ -317,16 +282,14 @@ pub async fn auth_middleware(
                 Ok(req) => req,
                 Err(e) => {
                     audit_ctx.role_arn = role_arn_from_token;
-                    return auth_failure(&e, &auth_timer, &audit_ctx, &state, &query_params);
+                    return auth_failure(&e, &auth_timer, &audit_ctx, &state);
                 }
             };
-            if let Some(ctx) = evaluation_context {
-                req.extensions_mut().insert(ctx);
-            }
+            req.extensions_mut().insert(identity);
             let res = next.run(req).await;
 
             audit_ctx.role_arn = role_arn_from_token;
-            audit_ctx.log(&state, res.status().as_u16(), None, &query_params);
+            audit_ctx.log(&state, res.status().as_u16(), None);
             res
         }
         Err(e) => {
@@ -342,83 +305,161 @@ pub async fn auth_middleware(
                 );
             }
             audit_ctx.role_arn = role_arn_from_token;
-            auth_failure(&e, &auth_timer, &audit_ctx, &state, &query_params)
+            auth_failure(&e, &auth_timer, &audit_ctx, &state)
         }
     }
 }
 
-/// The resource `x-amz-copy-source` reads: `arn:dfs:s3:::<bucket>/<key>`.
-fn copy_source_resource(headers: &axum::http::HeaderMap) -> Option<String> {
-    let source = headers.get("x-amz-copy-source")?.to_str().ok()?;
-    let source = percent_encoding::percent_decode_str(source).decode_utf8_lossy();
-    let source = source.split('?').next().unwrap_or_default();
-    Some(format!("arn:dfs:s3:::{}", source.trim_start_matches('/')))
+fn malformed() -> Response {
+    crate::objects::error(
+        StatusCode::BAD_REQUEST,
+        "InvalidRequest",
+        "The path or a parameter of the request is malformed.",
+        "/",
+    )
 }
 
-/// Whether `action` on `resource` is allowed: by the role policy when the
-/// request carries a session token (denied if the gateway has no role
-/// policies), and not explicitly denied by the bucket policy of the
-/// resource's bucket (not consulted for `?policy` requests themselves).
-async fn authorized(
-    state: &AppState,
-    role_arn: Option<&str>,
-    context: Option<&EvaluationContext>,
+/// A header that the signature has to cover and does not (`decide::is_covered`).
+fn uncovered(headers: &axum::http::HeaderMap, signed: &[String]) -> Option<String> {
+    let names = headers.keys().map(|name| name.as_str());
+    let is_signed = |name: &str| signed.iter().any(|s| s.eq_ignore_ascii_case(name));
+    names
+        .into_iter()
+        .find(|name| !decide::is_covered(name, is_signed(name)))
+        .map(str::to_string)
+}
+
+/// Whether the caller may do what the request is about (`decide::permits`).
+pub async fn authorized(state: &AppState, who: &Identity, about: &S3Request) -> bool {
+    let op = about.operation;
+    let action = request::action(op);
+    let resource = about.resource();
+    let source = about.source.as_ref();
+    let source_resource = source.map(|(bucket, key)| request::resource(&format!("{bucket}/{key}")));
+    let read = request::action(Operation::GetObject);
+    let caller = match who {
+        Identity::Anyone => return true,
+        Identity::Key(key) => Caller::Key {
+            bucket: key.level(&about.bucket),
+            source: source.map_or(Level::None, |(bucket, _)| key.level(bucket)),
+        },
+        Identity::Session { role_arn, context } => {
+            let evaluator = state.policy_evaluator.as_deref();
+            let allows = |action: &str, resource: &str| {
+                role_allows(evaluator, role_arn, context, action, resource)
+            };
+            Caller::Role {
+                // Of these every object is authorized by itself.
+                target: op == Operation::DeleteObjects || allows(action, &resource),
+                source: source_resource.as_ref().is_some_and(|r| allows(read, r)),
+            }
+        }
+    };
+    let refused = || {
+        tracing::warn!("{who:?} may not do {action} on {resource}");
+        IAM_POLICY_EVALUATIONS
+            .with_label_values(&["deny", action])
+            .inc();
+        false
+    };
+    // Whatever the policies of the buckets say, which are read from the cluster.
+    if !decide::permits(op, caller, false, false) {
+        return refused();
+    }
+    let role_arn = who.role_arn();
+    let denied = !about.bucket.is_empty()
+        && !decide::on_policy(op)
+        && denied_by_policy(
+            load_policy(state, &about.bucket).await,
+            role_arn,
+            action,
+            &resource,
+        );
+    let source_denied = match (source, source_resource) {
+        (Some((bucket, _)), Some(resource)) => {
+            denied_by_policy(load_policy(state, bucket).await, role_arn, read, &resource)
+        }
+        _ => false,
+    };
+    if !decide::permits(op, caller, denied, source_denied) {
+        return refused();
+    }
+    IAM_POLICY_EVALUATIONS
+        .with_label_values(&["allow", action])
+        .inc();
+    true
+}
+
+/// Whether a list of buckets shows this one.
+pub fn sees_bucket(state: &AppState, who: &Identity, bucket: &str) -> bool {
+    match who {
+        Identity::Anyone => true,
+        Identity::Key(key) => key.level(bucket) >= Level::Read,
+        Identity::Session { role_arn, context } => {
+            let evaluator = state.policy_evaluator.as_deref();
+            let list = request::action(Operation::ListObjects);
+            role_allows(
+                evaluator,
+                role_arn,
+                context,
+                list,
+                &request::resource(bucket),
+            )
+        }
+    }
+}
+
+/// Without policies of roles a session may do nothing.
+fn role_allows(
+    evaluator: Option<&PolicyEvaluator>,
+    role_arn: &str,
+    context: &EvaluationContext,
     action: &str,
     resource: &str,
-    is_policy_op: bool,
 ) -> bool {
-    if let Some(role_arn) = role_arn {
-        let (Some(pe), Some(ctx)) = (&state.policy_evaluator, context) else {
-            tracing::warn!("No role policy to evaluate {} on {}", action, resource);
-            IAM_POLICY_EVALUATIONS
-                .with_label_values(&["deny", action])
-                .inc();
-            return false;
-        };
-        let policy_timer = Instant::now();
-        let allowed = pe.evaluate(action, resource, role_arn, ctx);
-        IAM_POLICY_EVAL_DURATION
-            .with_label_values(&[] as &[&str])
-            .observe(policy_timer.elapsed().as_secs_f64());
-        IAM_POLICY_EVALUATIONS
-            .with_label_values(&[if allowed { "allow" } else { "deny" }, action])
-            .inc();
-        if !allowed {
-            tracing::warn!("Policy evaluation failed for {} on {}", action, resource);
-            return false;
-        }
+    let Some(evaluator) = evaluator else {
+        tracing::warn!("No role policy to evaluate {} on {}", action, resource);
+        return false;
+    };
+    let policy_timer = Instant::now();
+    let allowed = evaluator.evaluate(action, resource, role_arn, context);
+    IAM_POLICY_EVAL_DURATION
+        .with_label_values(&[] as &[&str])
+        .observe(policy_timer.elapsed().as_secs_f64());
+    allowed
+}
+
+/// The policy of a bucket, if it has one.
+async fn load_policy(state: &AppState, bucket: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    let path = crate::handlers::policy_path(bucket);
+    if state.client.get_file_info(&path).await?.is_none() {
+        return Ok(None);
     }
-    if is_policy_op {
-        return true;
-    }
-    let Some(bucket) = resource
-        .strip_prefix("arn:dfs:s3:::")
-        .and_then(|r| r.split('/').next())
-        .filter(|b| !b.is_empty() && *b != "*")
-    else {
-        return true;
+    state.client.get_file_content(&path).await.map(Some)
+}
+
+/// Whether the policy of a bucket denies the action. So does one that cannot be
+/// read: it may.
+fn denied_by_policy(
+    policy: anyhow::Result<Option<Vec<u8>>>,
+    role_arn: Option<&str>,
+    action: &str,
+    resource: &str,
+) -> bool {
+    let document = match policy {
+        Ok(None) => return false,
+        Ok(Some(data)) => serde_json::from_slice::<BucketPolicyDocument>(&data).map_err(Into::into),
+        Err(e) => Err(e),
     };
-    let policy_path = format!("/{bucket}/.s3_bucket_policy");
-    let Ok(data) = state.client.get_file_content(&policy_path).await else {
-        return true;
-    };
-    let Ok(policy_doc) = serde_json::from_slice::<BucketPolicyDocument>(&data) else {
-        return true;
-    };
-    match BucketPolicyEvaluator::new(policy_doc).evaluate(role_arn, action, resource) {
-        PolicyResult::ExplicitDeny => {
-            IAM_POLICY_EVALUATIONS
-                .with_label_values(&["deny", action])
-                .inc();
-            false
+    match document {
+        Ok(document) => {
+            BucketPolicyEvaluator::new(document).evaluate(role_arn, action, resource)
+                == Verdict::Denied
         }
-        PolicyResult::Allow => {
-            IAM_POLICY_EVALUATIONS
-                .with_label_values(&["allow", action])
-                .inc();
+        Err(e) => {
+            tracing::error!("The policy for {resource} cannot be read: {e:#}");
             true
         }
-        PolicyResult::NotApplicable => true,
     }
 }
 
@@ -511,7 +552,7 @@ fn payload(
 pub(crate) fn s3_error_response(err: &AuthError) -> Response {
     let (code, message) = err.to_s3_error();
     let status = match err {
-        AuthError::MissingAuth => StatusCode::FORBIDDEN,
+        AuthError::MissingAuth | AuthError::HeadersNotSigned(_) => StatusCode::FORBIDDEN,
         AuthError::InvalidAccessKey { .. } => StatusCode::FORBIDDEN,
         AuthError::SignatureDoesNotMatch { .. } => StatusCode::FORBIDDEN,
         AuthError::RequestTimeTooSkewed { .. } => StatusCode::FORBIDDEN,
@@ -540,138 +581,20 @@ pub(crate) fn s3_error_response(err: &AuthError) -> Response {
     (status, [("Content-Type", "application/xml")], xml).into_response()
 }
 
-fn resolve_s3_action_and_resource(req: &Request<Body>) -> (String, String) {
-    let query_params: BTreeMap<String, String> =
-        serde_urlencoded::from_str(req.uri().query().unwrap_or("")).unwrap_or_default();
-    resolve_s3_action_and_resource_from_parts(req.method(), req.uri().path(), &query_params)
-}
-
-fn resolve_s3_action_and_resource_from_parts(
-    method: &axum::http::Method,
-    path: &str,
-    query_params: &BTreeMap<String, String>,
-) -> (String, String) {
-    // Path format: /bucket or /bucket/key
-    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-
-    let (action, resource) = match (method, parts.as_slice()) {
-        (&axum::http::Method::GET, []) => ("s3:ListAllMyBuckets", "arn:dfs:s3:::*".to_string()),
-        (&axum::http::Method::GET, [_bucket]) => {
-            let action = if query_params.contains_key("acl") {
-                "s3:GetBucketAcl"
-            } else if query_params.contains_key("tagging") {
-                "s3:GetBucketTagging"
-            } else if query_params.contains_key("policy") {
-                "s3:GetBucketPolicy"
-            } else if query_params.contains_key("cors") {
-                "s3:GetBucketCORS"
-            } else if query_params.contains_key("location") {
-                "s3:GetBucketLocation"
-            } else {
-                "s3:ListBucket"
-            };
-            (action, format!("arn:dfs:s3:::{}", _bucket))
-        }
-        (&axum::http::Method::GET, [_bucket, ..]) => {
-            let action = if query_params.contains_key("acl") {
-                "s3:GetObjectAcl"
-            } else if query_params.contains_key("tagging") {
-                "s3:GetObjectTagging"
-            } else if query_params.contains_key("attributes") {
-                "s3:GetObjectAttributes"
-            } else {
-                "s3:GetObject"
-            };
-            (action, format!("arn:dfs:s3:::{}", parts.join("/")))
-        }
-        (&axum::http::Method::PUT, [_bucket]) => {
-            let action = if query_params.contains_key("acl") {
-                "s3:PutBucketAcl"
-            } else if query_params.contains_key("tagging") {
-                "s3:PutBucketTagging"
-            } else if query_params.contains_key("policy") {
-                "s3:PutBucketPolicy"
-            } else if query_params.contains_key("cors") {
-                "s3:PutBucketCORS"
-            } else {
-                "s3:CreateBucket"
-            };
-            (action, format!("arn:dfs:s3:::{}", _bucket))
-        }
-        (&axum::http::Method::PUT, [_bucket, ..]) => {
-            let action = if query_params.contains_key("acl") {
-                "s3:PutObjectAcl"
-            } else if query_params.contains_key("tagging") {
-                "s3:PutObjectTagging"
-            } else {
-                "s3:PutObject"
-            };
-            (action, format!("arn:dfs:s3:::{}", parts.join("/")))
-        }
-        (&axum::http::Method::DELETE, [_bucket]) => {
-            let action = if query_params.contains_key("tagging") {
-                "s3:DeleteBucketTagging"
-            } else if query_params.contains_key("policy") {
-                "s3:DeleteBucketPolicy"
-            } else if query_params.contains_key("cors") {
-                // S3 has no separate permission for deleting it.
-                "s3:PutBucketCORS"
-            } else {
-                "s3:DeleteBucket"
-            };
-            (action, format!("arn:dfs:s3:::{}", _bucket))
-        }
-        (&axum::http::Method::DELETE, [_bucket, ..]) => {
-            let action = if query_params.contains_key("tagging") {
-                "s3:DeleteObjectTagging"
-            } else {
-                "s3:DeleteObject"
-            };
-            (action, format!("arn:dfs:s3:::{}", parts.join("/")))
-        }
-        (&axum::http::Method::HEAD, [_bucket]) => {
-            ("s3:HeadBucket", format!("arn:dfs:s3:::{}", _bucket))
-        }
-        (&axum::http::Method::HEAD, [_bucket, ..]) => {
-            ("s3:HeadObject", format!("arn:dfs:s3:::{}", parts.join("/")))
-        }
-        (&axum::http::Method::POST, [_bucket, ..]) => {
-            let action =
-                if query_params.contains_key("uploads") || query_params.contains_key("uploadId") {
-                    "s3:PutObject" // Multipart upload actions
-                } else {
-                    "s3:Unknown"
-                };
-            (action, format!("arn:dfs:s3:::{}", parts.join("/")))
-        }
-        _ => ("s3:Unknown", "arn:dfs:s3:::*".to_string()),
-    };
-
-    (action.to_string(), resource.to_string())
-}
-
 struct AuditContext {
     request_id: String,
     remote_ip: String,
     user_agent: Option<String>,
-    method: axum::http::Method,
-    path: String,
     start_time: DateTime<Utc>,
     user_id: String,
     role_arn: Option<String>,
+    action: &'static str,
+    resource: String,
 }
 
 impl AuditContext {
-    fn log(
-        &self,
-        state: &AppState,
-        status_code: u16,
-        error_code: Option<String>,
-        query_params: &BTreeMap<String, String>,
-    ) {
+    fn log(&self, state: &AppState, status_code: u16, error_code: Option<String>) {
         if let Some(logger) = &state.audit_logger {
-            let (action, resource) =
-                resolve_s3_action_and_resource_from_parts(&self.method, &self.path, query_params);
             let now = Utc::now();
             let duration = now
                 .signed_duration_since(self.start_time)
@@ -683,8 +606,8 @@ impl AuditContext {
                 remote_ip: self.remote_ip.clone(),
                 user_id: self.user_id.clone(),
                 role_arn: self.role_arn.clone(),
-                action,
-                resource,
+                action: self.action.to_string(),
+                resource: self.resource.clone(),
                 status_code,
                 error_code,
                 user_agent: self.user_agent.clone(),
@@ -747,7 +670,6 @@ fn auth_failure(
     auth_timer: &Instant,
     audit_ctx: &AuditContext,
     state: &AppState,
-    query_params: &BTreeMap<String, String>,
 ) -> Response {
     let error_type = classify_auth_error(err);
     IAM_AUTH_REQUESTS
@@ -758,22 +680,20 @@ fn auth_failure(
         .observe(auth_timer.elapsed().as_secs_f64());
     let res = s3_error_response(err);
     let (err_code, _) = err.to_s3_error();
-    audit_ctx.log(state, res.status().as_u16(), Some(err_code), query_params);
+    audit_ctx.log(state, res.status().as_u16(), Some(err_code));
     res
 }
 
 /// Resolve the secret key for signature verification.
-/// Returns (secret_key, optional_role_arn, optional_evaluation_context) on success,
-/// or an auth error response on failure.
+/// Returns the secret and whom it is of, or an error response.
 #[allow(clippy::result_large_err)]
 fn resolve_secret_key(
     state: &AppState,
     sts_token: Option<&str>,
     credentials: &dfs_common::auth::ParsedCredentials,
-    query_params: &BTreeMap<String, String>,
     auth_timer: &Instant,
     audit_ctx: &mut AuditContext,
-) -> Result<(String, Option<String>, Option<EvaluationContext>), Response> {
+) -> Result<(String, Identity), Response> {
     if let Some(token) = sts_token {
         let sts_mgr = match state.sts_token_manager.as_ref() {
             Some(m) => m,
@@ -787,9 +707,16 @@ fn resolve_secret_key(
         let session_data = match sts_mgr.decrypt_token(token) {
             Ok(data) => data,
             Err(e) => {
-                return Err(auth_failure(&e, auth_timer, audit_ctx, state, query_params));
+                return Err(auth_failure(&e, auth_timer, audit_ctx, state));
             }
         };
+
+        // The id is that of the session, or the log would have whatever the
+        // caller says.
+        if session_data.access_key != credentials.access_key {
+            let err = AuthError::InvalidToken("it is of another access key".to_string());
+            return Err(auth_failure(&err, auth_timer, audit_ctx, state));
+        }
 
         let now = Utc::now().timestamp() as u64;
         if session_data.expiration < now {
@@ -799,32 +726,24 @@ fn resolve_secret_key(
                 auth_timer,
                 audit_ctx,
                 state,
-                query_params,
             ));
         }
 
         Ok((
             session_data.temp_secret_key,
-            Some(session_data.role_arn),
-            Some(session_data.claims.to_policy_context()),
+            Identity::Session {
+                role_arn: session_data.role_arn,
+                context: session_data.claims.to_policy_context(),
+            },
         ))
     } else {
-        match state
-            .credential_provider
-            .get_secret_key(&credentials.access_key)
-        {
-            Some(k) => Ok((k, None, None)),
+        match state.access_keys.get(&credentials.access_key) {
+            Some(key) => Ok((key.secret().to_string(), Identity::Key(key))),
             None => {
                 let err = AuthError::InvalidAccessKey {
                     access_key: credentials.access_key.clone(),
                 };
-                Err(auth_failure(
-                    &err,
-                    auth_timer,
-                    audit_ctx,
-                    state,
-                    query_params,
-                ))
+                Err(auth_failure(&err, auth_timer, audit_ctx, state))
             }
         }
     }
@@ -873,20 +792,6 @@ fn build_signing_input(
     }
 }
 
-fn presigned_is_expired(
-    request_timestamp: &str,
-    expires_secs: i64,
-    now: chrono::DateTime<Utc>,
-) -> bool {
-    match parse_amz_timestamp(request_timestamp) {
-        Some(req_time) => {
-            let expiry = req_time + chrono::Duration::seconds(expires_secs);
-            now > expiry
-        }
-        None => true, // treat unparseable timestamp as expired
-    }
-}
-
 /// Parses an X-Amz-Date (`20130524T000000Z`, always UTC) or RFC 3339 timestamp.
 /// The basic format has no offset, so it must be parsed as a naive UTC time:
 /// `DateTime::parse_from_str` rejects it, which refused every presigned URL.
@@ -918,6 +823,7 @@ pub(crate) fn classify_auth_error(err: &AuthError) -> String {
         AuthError::MalformedChunkedBody => "malformed_chunked_body",
         AuthError::MalformedTrailer => "malformed_trailer",
         AuthError::UnsupportedPayload(_) => "unsupported_payload",
+        AuthError::HeadersNotSigned(_) => "headers_not_signed",
     }
     .to_string()
 }
@@ -1013,30 +919,6 @@ mod tests {
         let normalized = normalize_query_string(raw);
         assert!(normalized.contains("list-type=2"), "Got: {}", normalized);
         assert!(normalized.contains("prefix=foo"), "Got: {}", normalized);
-    }
-
-    #[test]
-    fn test_presigned_not_expired() {
-        let now = Utc::now();
-        let ts = (now - chrono::Duration::seconds(30))
-            .format("%Y%m%dT%H%M%SZ")
-            .to_string();
-        assert!(
-            !presigned_is_expired(&ts, 3600, now),
-            "30-second-old URL with 1hr expiry should be valid"
-        );
-    }
-
-    #[test]
-    fn test_presigned_expired() {
-        let now = Utc::now();
-        let ts = (now - chrono::Duration::seconds(7200))
-            .format("%Y%m%dT%H%M%SZ")
-            .to_string();
-        assert!(
-            presigned_is_expired(&ts, 3600, now),
-            "2-hour-old URL with 1hr expiry should be expired"
-        );
     }
 
     fn put(sha: &str, body: &'static [u8]) -> Request<Body> {
@@ -1138,12 +1020,44 @@ mod tests {
     }
 
     #[test]
-    fn test_cors_requests_map_to_cors_actions() {
-        let q: BTreeMap<String, String> = [("cors".to_string(), String::new())].into();
-        let action =
-            |m: axum::http::Method| resolve_s3_action_and_resource_from_parts(&m, "/b", &q).0;
-        assert_eq!(action(axum::http::Method::GET), "s3:GetBucketCORS");
-        assert_eq!(action(axum::http::Method::PUT), "s3:PutBucketCORS");
-        assert_eq!(action(axum::http::Method::DELETE), "s3:PutBucketCORS");
+    fn without_role_policies_a_session_may_do_nothing() {
+        let context = EvaluationContext::default();
+        assert!(!role_allows(
+            None,
+            "r",
+            &context,
+            "s3:GetObject",
+            "arn:dfs:s3:::b/k"
+        ));
+    }
+
+    #[test]
+    fn a_policy_that_cannot_be_read_denies() {
+        let denied = |policy| denied_by_policy(policy, None, "s3:GetObject", "arn:dfs:s3:::b/k");
+        let policy = |effect: &str| {
+            format!(
+                r#"{{"Version": "2012-10-17", "Statement": [{{"Effect": "{effect}", "Principal": "*",
+                    "Action": "s3:GetObject", "Resource": "arn:dfs:s3:::b/*"}}]}}"#
+            )
+        };
+        assert!(!denied(Ok(None)));
+        assert!(!denied(Ok(Some(policy("Allow").into_bytes()))));
+        assert!(denied(Ok(Some(policy("Deny").into_bytes()))));
+        assert!(denied(Ok(Some(b"{".to_vec()))));
+        assert!(denied(Err(anyhow::anyhow!("no Master"))));
+    }
+
+    #[test]
+    fn a_header_that_matters_has_to_be_signed() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("host", "h".parse().unwrap());
+        headers.insert("accept", "*/*".parse().unwrap());
+        headers.insert("x-amz-date", "d".parse().unwrap());
+        let host = ["host".to_string()];
+        assert_eq!(uncovered(&headers, &host), None);
+        assert_eq!(uncovered(&headers, &[]), Some("host".to_string()));
+        headers.insert("x-amz-copy-source", "/b/k".parse().unwrap());
+        let name = Some("x-amz-copy-source".to_string());
+        assert_eq!(uncovered(&headers, &host), name);
     }
 }

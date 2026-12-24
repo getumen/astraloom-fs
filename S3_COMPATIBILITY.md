@@ -72,7 +72,8 @@ These are the gaps against S3 and GCS, in the order they are planned:
 docker compose up -d s3-server
 # or
 DFS_CA_CERT=certs/ca.crt DFS_TLS_CERT=certs/client.crt DFS_TLS_KEY=certs/client.key \
-  S3_AUTH_ENABLED=true S3_ACCESS_KEY=ak S3_SECRET_KEY=sk MASTER_ADDR=localhost:50051 ./target/release/s3-server
+  S3_ACCESS_KEY=admin S3_SECRET_KEY=$(openssl rand -hex 20) SSE_MASTER_KEY=$(openssl rand -hex 32) \
+  MASTER_ADDR=localhost:50051 ./target/release/s3-server
 ```
 
 ### Authentication and settings
@@ -81,13 +82,14 @@ SigV4 is described in [docs/auth_v4_spec.md](docs/auth_v4_spec.md).
 
 | Variable | Default | Meaning |
 | :-- | :-- | :-- |
-| `S3_AUTH_ENABLED` | `false` | Require SigV4. When `false`, any credentials are accepted. |
+| `S3_AUTH_ENABLED` | `true` | `false` turns authentication and authorization off: everybody who can reach the gateway may do everything. Any other value is refused. |
 | `S3_REQUIRE_TLS` | `false` | Require TLS for authenticated requests. |
 | `S3_ALLOW_UNSIGNED_PAYLOAD` | `true` | Accept `UNSIGNED-PAYLOAD`. |
 | `S3_REGION` | `us-east-1` | Region expected in the credential scope. |
-| `S3_ACCESS_KEY`, `S3_SECRET_KEY` | (empty) | Static credentials. |
+| `S3_ACCESS_KEY`, `S3_SECRET_KEY` | (required, or one of the next two) | The key pair that may do everything. |
+| `S3_KEYS_FILE` | (empty) | JSON file with more keys, for single buckets; see [Access keys](#access-keys). |
 | `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID` | (empty) | OIDC provider for `AssumeRoleWithWebIdentity`. |
-| `STS_SIGNING_KEY` | (empty) | Key that encrypts STS session tokens (32 bytes). |
+| `STS_SIGNING_KEY` | (empty) | Secret that encrypts STS session tokens: at least 32 characters, e.g. `openssl rand -hex 32`. |
 | `IAM_CONFIG_PATH` | (empty) | `iam_config.json` with roles and policies. |
 | `DFS_CA_CERT`, `DFS_TLS_CERT`, `DFS_TLS_KEY` | (required) | Cluster CA and the gateway's client certificate (role `client`) for its calls to the cluster; see [docs/internal_tls.md](docs/internal_tls.md). |
 | `TLS_CERT`, `TLS_KEY` | (empty) | Server certificate of the S3 port; without them it serves plain HTTP. |
@@ -97,6 +99,55 @@ SigV4 is described in [docs/auth_v4_spec.md](docs/auth_v4_spec.md).
 | `AUDIT_LOG_DIR` | `/tmp/s3_audit_log` | RocksDB directory of the audit log. |
 | `AUDIT_LOG_RETENTION_DAYS` | `30` | Days the audit log is kept. |
 | `AUDIT_LOG_BATCH_SIZE` | `100` | Audit log write batch size. |
+
+The gateway does not start if nobody could use it (no key, and no OIDC with `STS_SIGNING_KEY`), nor if one of these settings or files is wrong.
+
+### Access keys
+
+`S3_KEYS_FILE` names a file with a key for each application, and what the key may do in which bucket:
+
+```json
+{
+  "keys": [
+    {
+      "name": "photo-app",
+      "access_key": "photo-app",
+      "secret_key": "<openssl rand -hex 20>",
+      "buckets": { "photos": "write", "music": "read" }
+    },
+    {
+      "name": "backup",
+      "access_key": "backup",
+      "secret_key": "<openssl rand -hex 20>",
+      "buckets": { "*": "read" }
+    }
+  ]
+}
+```
+
+| Level | In the bucket |
+| :-- | :-- |
+| `read` | list it; read objects, their tags and attributes |
+| `write` | also write, copy and delete objects, and upload in parts |
+| `admin` | also create and delete the bucket, and set its policy, ACL and CORS rules |
+
+- `*` stands for all buckets. If a bucket has a level by its name, too, the higher one counts.
+- What a key has no level for is refused with `AccessDenied`. A copy needs `read` for its source. The list of buckets has only those that the key may read.
+- A bucket policy can take away from this (an explicit `Deny` with the principal `*`), and not add to it. Requests about the policy itself are not subject to it.
+- A secret has at least 16 characters. The file is read at the start: after a change, restart the gateway. Keep it readable for the gateway only.
+
+In Compose, mount the file into `s3-server` and set the variable, in a `docker-compose.override.yml`:
+
+```yaml
+services:
+  s3-server:
+    environment:
+      - S3_KEYS_FILE=/keys.json
+    volumes:
+      - ./keys.json:/keys.json:ro
+```
+
+What the keys, roles and policies allow is proved in Lean ([formal/README.md](formal/README.md#lean-who-may-do-what-in-the-s3-gateway), which also says what is not proved).
 
 `audit_reader` prints the audit log:
 

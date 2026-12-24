@@ -79,18 +79,20 @@ The comparison with the received signature is constant-time.
 In order:
 - **TLS**: if `S3_REQUIRE_TLS=true`, the request must have an `https` URI scheme or the header `X-Forwarded-Proto: https`; otherwise `AccessDenied`.
 - **Credentials**: parsed from the `Authorization` header, or from `X-Amz-Algorithm`, `X-Amz-Credential`, `X-Amz-SignedHeaders`, `X-Amz-Signature` and `X-Amz-Date` query parameters.
-- **Presigned expiry**: `X-Amz-Date` must parse and `X-Amz-Expires` must be between 1 and 604800 seconds; a URL used after `X-Amz-Date + X-Amz-Expires` is rejected with `ExpiredToken`.
+- **Presigned expiry**: `X-Amz-Date` must parse and `X-Amz-Expires` must be between 1 and 604800 seconds; a URL used after `X-Amz-Date + X-Amz-Expires` is rejected with `ExpiredToken`, and one dated more than 15 minutes ahead with `RequestTimeTooSkewed`.
+- **Date of the key**: the date in the credential must be the day of the timestamp; otherwise `AccessDenied`.
+- **Signed headers**: `host` and every `x-amz-*` header of the request must be in `SignedHeaders`; otherwise `AccessDenied`. Excepted are `x-amz-content-sha256` and `x-amz-date`, which are in the canonical request or the string to sign by themselves, and `x-amz-security-token`, whose secret the signature needs.
 - **Clock skew**: a header-signed request is rejected with `RequestTimeTooSkewed` if its timestamp (`YYYYMMDDTHHMMSSZ` or RFC 3339) is more than 15 minutes from server time, and with `AccessDenied` if the timestamp does not parse.
 - **Credential scope**: the region and service in the credential must equal `S3_REGION` and `s3`.
-- **Secret key**: if the request carries a session token (`x-amz-security-token` header or `X-Amz-Security-Token` query parameter), the secret comes from the decrypted token and the token must not be expired; otherwise the access key must equal `S3_ACCESS_KEY` and the secret is `S3_SECRET_KEY`.
+- **Secret key**: if the request carries a session token (`x-amz-security-token` header or `X-Amz-Security-Token` query parameter), the secret comes from the decrypted token and the token must not be expired; and the access key must be the one it was issued with; otherwise the access key must be `S3_ACCESS_KEY` or one of `S3_KEYS_FILE`.
 - **Unsigned payload**: if `S3_ALLOW_UNSIGNED_PAYLOAD=false`, a header-signed request with `UNSIGNED-PAYLOAD` is rejected. Presigned URLs are exempt.
 - **Signature**: verified as in section 3.
 
 `/?Action=AssumeRoleWithWebIdentity` (STS) is not SigV4-authenticated; it carries an OIDC token instead.
 
 ### 4.2 Configuration
-- `S3_AUTH_ENABLED` (default off): only `true` enables authentication; otherwise every request is served without it.
-- `S3_ACCESS_KEY`, `S3_SECRET_KEY`: the static key pair.
+- `S3_AUTH_ENABLED` (default `true`): only `false` turns authentication off. The gateway does not start if it is on and there is no key.
+- `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_KEYS_FILE`: see [S3_COMPATIBILITY.md](../S3_COMPATIBILITY.md#access-keys).
 - `S3_REGION` (default `us-east-1`): the region expected in the credential scope.
 - `S3_REQUIRE_TLS` (default off): see 4.1.
 - `S3_ALLOW_UNSIGNED_PAYLOAD` (default `true`): see 4.1.
@@ -110,7 +112,7 @@ Authentication errors are returned as S3 XML error responses:
 
 | Code | Status | Cause |
 | --- | --- | --- |
-| `AccessDenied` | 403 | Missing or malformed credentials, invalid presigned parameters, refused unsigned payload, unparseable timestamp, TLS required, or a policy denial |
+| `AccessDenied` | 403 | A header that has to be signed and is not, missing or malformed credentials, invalid presigned parameters, refused unsigned payload, unparseable timestamp, TLS required, or a policy denial |
 | `InvalidAccessKeyId` | 403 | Unknown access key |
 | `SignatureDoesNotMatch` | 403 | Signature or chunk signature mismatch (the canonical request and string to sign are logged by the server, not returned) |
 | `RequestTimeTooSkewed` | 403 | Clock skew over 15 minutes |
@@ -126,4 +128,4 @@ Authentication errors are returned as S3 XML error responses:
 ---
 
 ## 6. Performance Optimization
-Derived signing keys (`kSigning`) are cached in a thread-safe LRU cache (`SigningKeyCache`, 100 entries) keyed by access key and date, with a 24-hour TTL, so repeated requests from one client skip the four-step derivation.
+Derived signing keys (`kSigning`) are cached in a thread-safe LRU cache (`SigningKeyCache`, 100 entries) keyed by the secret and the date (not by the access key, which any session can name), with a 24-hour TTL, so repeated requests from one client skip the four-step derivation.

@@ -158,3 +158,33 @@ fn ranges_spread_over_racks() {
         cluster.settle(&mut rng);
     }
 }
+
+/// A node that leads too many ranges first gives those the members that they
+/// need, whichever comes first.
+#[test]
+fn moving_a_range_does_not_wait_for_a_leader() {
+    let node = |id: NodeId, rack: &str, leads| Node {
+        id,
+        url: String::new(),
+        rack: rack.to_string(),
+        disk: 0,
+        at_ms: 0,
+        draining: false,
+        replicas: 2,
+        leads,
+    };
+    let usable = [
+        node(1, "a", 2),
+        node(2, "a", 0),
+        node(3, "b", 0),
+        node(4, "c", 0),
+    ];
+    let done: &[NodeId] = &[1, 3, 4];
+    let not_yet: &[NodeId] = &[1, 2, 3];
+    assert_eq!(decide(done, 1, &usable), Some(Action::HandOver(3)));
+    let members = Some((8, Action::Members(vec![1, 2, 3, 4])));
+    let step = first_step([(7, done), (8, not_yet)].into_iter(), 1, &usable);
+    assert_eq!(step, members);
+    let step = first_step([(7, done)].into_iter(), 1, &usable);
+    assert_eq!(step, Some((7, Action::HandOver(3))));
+}

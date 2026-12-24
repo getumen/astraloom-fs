@@ -68,8 +68,30 @@ spec:
               value: {{ .Values.s3server.auth.oidc.issuerUrl | quote }}
             - name: OIDC_CLIENT_ID
               value: {{ .Values.s3server.auth.oidc.clientId | quote }}
+            {{- if .Values.s3server.auth.enabled }}
+            {{- $secret := include "rust-hadoop.s3AuthSecret" . }}
+            - name: S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret }}
+                  key: access-key
+            - name: S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret }}
+                  key: secret-key
+            {{- if .Values.s3server.auth.oidc.issuerUrl }}
             - name: STS_SIGNING_KEY
-              value: {{ .Values.s3server.auth.sts.signingKey | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret }}
+                  key: sts-signing-key
+            {{- end }}
+            {{- if include "rust-hadoop.s3KeysFile" . }}
+            - name: S3_KEYS_FILE
+              value: /etc/s3server-keys/keys.json
+            {{- end }}
+            {{- end }}
             - name: SSE_MASTER_KEY
               valueFrom:
                 secretKeyRef:
@@ -84,6 +106,11 @@ spec:
             - name: tls
               mountPath: /certs
               readOnly: true
+            {{- if include "rust-hadoop.s3KeysFile" . }}
+            - name: s3-keys
+              mountPath: /etc/s3server-keys
+              readOnly: true
+            {{- end }}
             - name: iam-config
               mountPath: /etc/s3server/iam_config.json
               subPath: iam_config.json
@@ -109,6 +136,15 @@ spec:
             secretName: {{ include "rust-hadoop.tlsSecret" (list . "client") }}
             # Readable by the owner only; the containers run as root.
             defaultMode: 0400
+        {{- if include "rust-hadoop.s3KeysFile" . }}
+        - name: s3-keys
+          secret:
+            secretName: {{ include "rust-hadoop.s3AuthSecret" . }}
+            defaultMode: 0400
+            items:
+              - key: keys.json
+                path: keys.json
+        {{- end }}
         - name: iam-config
           configMap:
             name: {{ include "rust-hadoop.fullname" . }}-config

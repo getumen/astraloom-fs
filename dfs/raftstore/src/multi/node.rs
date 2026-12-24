@@ -164,7 +164,8 @@ impl MultiNode {
         let _ = self.requests.try_send(Request::Tell(input));
     }
 
-    /// Lets `to` lead the range, if this node does and `to` is up to date.
+    /// Lets `to` lead the range, if this node does, as soon as `to` is up to date.
+    /// Given up if that takes seconds.
     pub fn hand_over(&self, range: RangeId, to: NodeId) {
         let input = Input::Transfer { range, to };
         let _ = self.requests.try_send(Request::Tell(input));

@@ -6,13 +6,16 @@ pub mod bucket_policy;
 pub mod cache;
 pub mod chunked;
 pub mod credentials;
+pub mod decide;
 pub mod encoding;
 pub mod oidc;
+pub mod pattern;
 pub mod policy;
 pub mod presign;
 pub mod signing;
 pub mod sse;
 pub mod sts;
+pub mod unbounded;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParsedCredentials {
@@ -73,12 +76,18 @@ pub enum AuthError {
     MalformedTrailer,
     #[error("Unsupported x-amz-content-sha256: {0}")]
     UnsupportedPayload(String),
+    #[error("The header {0} is not signed")]
+    HeadersNotSigned(String),
 }
 
 impl AuthError {
     pub fn to_s3_error(&self) -> (String, String) {
         match self {
             AuthError::MissingAuth => ("AccessDenied".to_string(), "Access Denied".to_string()),
+            AuthError::HeadersNotSigned(_) => (
+                "AccessDenied".to_string(),
+                "There were headers present in the request which were not signed".to_string(),
+            ),
             AuthError::InvalidAccessKey { .. } => (
                 "InvalidAccessKeyId".to_string(),
                 "The AWS Access Key Id you provided does not exist in our records.".to_string(),

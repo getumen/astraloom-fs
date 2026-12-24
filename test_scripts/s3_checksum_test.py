@@ -31,8 +31,8 @@ from botocore.exceptions import ClientError
 
 ENDPOINT = os.environ.get("S3_ENDPOINT", "https://localhost:9000")
 CA_BUNDLE = os.environ.get("S3_CA_BUNDLE")
-ACCESS_KEY = os.environ.get("AWS_ACCESS_KEY_ID", "testaccesskey")
-SECRET_KEY = os.environ.get("AWS_SECRET_ACCESS_KEY", "testsecretkey0123456789")
+ACCESS_KEY = os.environ["AWS_ACCESS_KEY_ID"]
+SECRET_KEY = os.environ["AWS_SECRET_ACCESS_KEY"]
 REGION = "us-east-1"
 BUCKET = f"checksums-{uuid.uuid4().hex[:8]}"
 

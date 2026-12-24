@@ -235,19 +235,15 @@ pub async fn put_bucket_cors(state: AppState, bucket: &str, body: Bytes) -> Resp
         Ok(x) => x,
         Err(_) => return crate::objects::empty(StatusCode::INTERNAL_SERVER_ERROR),
     };
-    match state
-        .client
-        .create_file_from_buffer(xml.into_bytes(), &config_path(bucket))
-        .await
-    {
-        Ok(_) => crate::objects::empty(StatusCode::OK),
-        Err(e) => crate::objects::failure(&e, &resource),
+    let path = config_path(bucket);
+    match crate::objects::put_setting(&state, bucket, &path, xml.into_bytes()).await {
+        done if done.status().is_success() => crate::objects::empty(StatusCode::OK),
+        failed => failed,
     }
 }
 
 pub async fn delete_bucket_cors(state: AppState, bucket: &str) -> Response {
-    let _ = state.client.delete_file(&config_path(bucket)).await;
-    crate::objects::empty(StatusCode::NO_CONTENT)
+    crate::objects::delete_setting(&state, bucket, &config_path(bucket)).await
 }
 
 #[cfg(test)]

@@ -15,6 +15,7 @@ use super::step::{Done, Step, Steps};
 use super::*;
 use raftstore::multi::node::MultiNode;
 use raftstore::multi::NodeId;
+use raftstore::range_store::RangeId;
 use std::time::Duration;
 
 /// Where the records of the nodes are. No file has this path.
@@ -166,6 +167,18 @@ pub fn decide(members: &[NodeId], me: NodeId, usable: &[Node]) -> Option<Action>
     (least.leads + 2 <= mine).then_some(Action::HandOver(least.id))
 }
 
+/// The next step of the node `me`, for one of the ranges that it leads. To even
+/// out the leaders comes last: it is the least important, and it must not keep
+/// the others waiting if it does not succeed.
+fn first_step<'a>(
+    led: impl Iterator<Item = (RangeId, &'a [NodeId])>,
+    me: NodeId,
+    usable: &[Node],
+) -> Option<(RangeId, Action)> {
+    let steps = led.filter_map(|(range, members)| Some((range, decide(members, me, usable)?)));
+    steps.min_by_key(|(_, action)| matches!(action, Action::HandOver(_)))
+}
+
 pub struct Placement {
     pub id: NodeId,
     pub url: String,
@@ -223,12 +236,9 @@ impl Placement {
             .filter(|n| !n.draining && !dead(n))
             .collect();
         // The numbers in `usable` are only right for the first step.
-        let mut led = status.into_iter().filter(|r| r.leads && r.settled);
-        let next = led.find_map(|r| {
-            let action = decide(&r.members, self.id, &usable)?;
-            Some((r.descriptor.range, action))
-        });
-        match next {
+        let led = status.iter().filter(|r| r.leads && r.settled);
+        let led = led.map(|r| (r.descriptor.range, r.members.as_slice()));
+        match first_step(led, self.id, &usable) {
             Some((range, Action::Members(members))) => {
                 tracing::info!("Range {range} gets the members {members:?}");
                 node.want_members(range, members);

@@ -1,8 +1,0 @@
-# Overlay for docker-compose.yml: enable SigV4 authentication on the S3 gateway so
-# authorization (bucket policies, presigned URLs) is actually enforced in tests.
-services:
-  s3-server:
-    environment:
-      - S3_AUTH_ENABLED=true
-      - S3_ACCESS_KEY=testaccesskey
-      - S3_SECRET_KEY=testsecretkey0123456789

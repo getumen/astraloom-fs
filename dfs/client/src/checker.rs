@@ -263,9 +263,6 @@ fn op_key(op: &Operation) -> Option<&str> {
 // 4. Multi-register rename checker
 // ---------------------------------------------------------------------------
 
-/// State of all registers being tracked.
-type RegisterState = HashMap<String, Option<String>>;
-
 /// Checks operations whose paths depend on each other, or on no others.
 fn check_group(ops: &[&Operation]) -> Result<(), Vec<String>> {
     let mut sorted: Vec<&Operation> = ops.to_vec();
@@ -320,100 +317,201 @@ fn paths_of(op: &Operation) -> Vec<&str> {
     }
 }
 
+/// What a path has: nothing, a value that no read returned, or one of those that
+/// a read returned.
+type Value = u32;
+const ABSENT: Value = 0;
+const UNREAD: Value = 1;
+
+/// The value of each path.
+type State = Vec<Value>;
+
+/// What an op does, with paths and values by number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Effect {
+    Get(usize),
+    Put(usize, Value),
+    Delete(usize),
+    Rename(usize, usize),
+}
+
+impl Effect {
+    /// The state after it, or None if it is refused.
+    fn on(self, state: &State) -> Option<State> {
+        let mut state = state.clone();
+        match self {
+            Effect::Get(_) => {}
+            // Puts and renames do not replace anything.
+            Effect::Put(path, _) if state[path] != ABSENT => return None,
+            Effect::Put(path, value) => state[path] = value,
+            Effect::Delete(path) if state[path] == ABSENT => return None,
+            Effect::Delete(path) => state[path] = ABSENT,
+            Effect::Rename(src, dst) if state[src] == ABSENT || state[dst] != ABSENT => {
+                return None
+            }
+            Effect::Rename(src, dst) => {
+                state[dst] = state[src];
+                state[src] = ABSENT;
+            }
+        }
+        Some(state)
+    }
+}
+
+/// A set of ops, by number.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Ops(Vec<u64>);
+
+impl Ops {
+    fn new(n: usize, has: impl Fn(usize) -> bool) -> Self {
+        let mut bits = vec![0; n.div_ceil(64)];
+        for i in (0..n).filter(|&i| has(i)) {
+            bits[i / 64] |= 1 << (i % 64);
+        }
+        Ops(bits)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        let words = self.0.iter().enumerate();
+        words.flat_map(|(w, &bits)| {
+            (0..64)
+                .filter(move |b| bits >> b & 1 == 1)
+                .map(move |b| w * 64 + b)
+        })
+    }
+
+    fn flip(&mut self, i: usize) {
+        self.0[i / 64] ^= 1 << (i % 64);
+    }
+
+    fn is_subset(&self, other: &Self) -> bool {
+        self.0.iter().zip(&other.0).all(|(a, b)| a & !b == 0)
+    }
+}
+
+/// The search for an order of the ops that explains their results.
+struct Search<'a> {
+    ops: &'a [&'a Operation],
+    effects: Vec<Effect>,
+    /// What a `GetOk` returned.
+    read: Vec<Value>,
+    /// From where there is no way: the ops that have to come and the state, and
+    /// with which of the ops that may come. With fewer of these there is none
+    /// either.
+    dead: HashMap<(Ops, State), Vec<Ops>>,
+}
+
 /// Whether some order explains all results. The paths are empty at first.
 /// `ops` is in the order in which they began.
 fn is_linearizable(ops: &[&Operation]) -> bool {
-    let paths = ops.iter().flat_map(|op| paths_of(op));
-    let empty: RegisterState = paths.map(|p| (p.to_string(), None)).collect();
-    let mut remaining: Vec<usize> = (0..ops.len()).collect();
-    try_linearize(
-        ops,
-        &empty,
-        &mut Vec::new(),
-        &mut remaining,
-        &mut HashSet::new(),
-    )
-}
-
-/// Recursive backtracking linearizability search.
-///
-/// Tries to schedule one of the `remaining` ops next, checking that the
-/// observed result is consistent with the current state.
-/// Memo key for the search: the set of not-yet-linearized ops plus the register state.
-/// Two search nodes with the same key have the same future, so a failed key never
-/// needs to be explored again (the standard WGL optimization).
-type MemoKey = (Vec<usize>, Vec<(String, Option<String>)>);
-
-fn memo_key(remaining: &[usize], state: &RegisterState) -> MemoKey {
-    // `remaining` stays sorted: ops are removed and re-inserted at the same position.
-    let mut st: Vec<(String, Option<String>)> =
-        state.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    st.sort();
-    (remaining.to_vec(), st)
-}
-
-fn try_linearize(
-    ops: &[&Operation],
-    state: &RegisterState,
-    linearized: &mut Vec<usize>,
-    remaining: &mut Vec<usize>,
-    visited: &mut HashSet<MemoKey>,
-) -> bool {
-    if remaining.is_empty() {
-        return true;
+    let mut paths: HashMap<&str, usize> = HashMap::new();
+    for path in ops.iter().flat_map(|op| paths_of(op)) {
+        let next = paths.len();
+        paths.entry(path).or_insert(next);
     }
-    let key = memo_key(remaining, state);
-    if visited.contains(&key) {
-        return false;
-    }
-    if try_linearize_step(ops, state, linearized, remaining, visited) {
-        return true;
-    }
-    visited.insert(key);
-    false
-}
-
-fn try_linearize_step(
-    ops: &[&Operation],
-    state: &RegisterState,
-    linearized: &mut Vec<usize>,
-    remaining: &mut Vec<usize>,
-    visited: &mut HashSet<MemoKey>,
-) -> bool {
-    // An op comes before every op that began after it had returned.
-    let min_return = remaining
-        .iter()
-        .filter(|&&i| !may_not_apply(ops[i]))
-        .map(|&i| ops[i].return_ts)
-        .min();
-    let Some(min_return) = min_return else {
-        return true; // none of the others has to have happened
-    };
-    let candidates = remaining
-        .iter()
-        .filter(|&&i| ops[i].invoke_ts <= min_return);
-    let candidates: Vec<usize> = candidates.copied().collect();
-    for idx in candidates {
-        let op = ops[idx];
-        let after = if may_not_apply(op) {
-            // Left for later, or for ever, if it changes nothing now.
-            apply_op(op, state, true).filter(|new| new != state)
-        } else {
-            check_and_apply(op, state)
-        };
-        let Some(after) = after else {
-            continue;
-        };
-        let pos = remaining.iter().position(|&x| x == idx).unwrap();
-        remaining.remove(pos);
-        linearized.push(idx);
-        if try_linearize(ops, &after, linearized, remaining, visited) {
-            return true;
+    let mut values: HashMap<&str, Value> = HashMap::new();
+    let read = ops.iter().map(|op| match &op.result {
+        OpResult::GetOk { data_hash } => {
+            let next = UNREAD + 1 + values.len() as Value;
+            *values.entry(data_hash).or_insert(next)
         }
-        linearized.pop();
-        remaining.insert(pos, idx);
+        _ => ABSENT,
+    });
+    let read = read.collect();
+    let effects = ops.iter().map(|op| match &op.op_type {
+        OpType::Get { path } => Effect::Get(paths[path.as_str()]),
+        OpType::Put { path, data_hash } => {
+            let value = values.get(data_hash.as_str()).copied().unwrap_or(UNREAD);
+            Effect::Put(paths[path.as_str()], value)
+        }
+        OpType::Delete { path } => Effect::Delete(paths[path.as_str()]),
+        OpType::Rename { src, dst } => Effect::Rename(paths[src.as_str()], paths[dst.as_str()]),
+    });
+    let effects: Vec<Effect> = effects.collect();
+    let mut have_to = Ops::new(ops.len(), |i| !may_not_apply(ops[i]));
+    let mut may = Ops::new(ops.len(), |i| {
+        may_not_apply(ops[i]) && !matches!(effects[i], Effect::Get(_))
+    });
+    let mut search = Search {
+        ops,
+        effects,
+        read,
+        dead: HashMap::new(),
+    };
+    search.finds(&mut have_to, &mut may, &vec![ABSENT; paths.len()])
+}
+
+impl Search<'_> {
+    /// Whether the ops of `have_to`, with some of `may` between them, explain
+    /// their results from `state` on.
+    fn finds(&mut self, have_to: &mut Ops, may: &mut Ops, state: &State) -> bool {
+        // An op comes before every op that began after it had returned.
+        let Some(by) = have_to.iter().map(|i| self.ops[i].return_ts).min() else {
+            return true;
+        };
+        let key = (have_to.clone(), state.clone());
+        if let Some(dead) = self.dead.get(&key) {
+            if dead.iter().any(|with| may.is_subset(with)) {
+                return false;
+            }
+        }
+        let now = |i: &usize| self.ops[*i].invoke_ts <= by;
+        let next: Vec<usize> = have_to.iter().filter(now).collect();
+        let between: Vec<usize> = may.iter().filter(now).collect();
+        for i in next {
+            if let Some(after) = self.explained(i, state) {
+                have_to.flip(i);
+                let found = self.finds(have_to, may, &after);
+                have_to.flip(i);
+                if found {
+                    return true;
+                }
+            }
+        }
+        let mut tried: Vec<Effect> = Vec::new();
+        for i in between {
+            // Of two that do the same it does not matter which comes.
+            let effect = self.effects[i];
+            if tried.contains(&effect) {
+                continue;
+            }
+            tried.push(effect);
+            // Without an effect now it is left for later, or for ever.
+            if let Some(after) = effect.on(state) {
+                may.flip(i);
+                let found = self.finds(have_to, may, &after);
+                may.flip(i);
+                if found {
+                    return true;
+                }
+            }
+        }
+        let dead = self.dead.entry(key).or_default();
+        dead.retain(|with| !with.is_subset(may));
+        dead.push(may.clone());
+        false
     }
-    false
+
+    /// The state after an op with a known result, if it has this result there.
+    fn explained(&self, i: usize, state: &State) -> Option<State> {
+        let same = |yes: bool| yes.then(|| state.clone());
+        let effect = self.effects[i];
+        match (effect, &self.ops[i].result) {
+            (Effect::Get(path), OpResult::GetOk { .. }) => same(state[path] == self.read[i]),
+            (Effect::Get(path), OpResult::NotFound) => same(state[path] == ABSENT),
+            (Effect::Get(_), _) => None,
+            (_, OpResult::Ok | OpResult::PutOk { .. }) => effect.on(state),
+            (Effect::Put(path, _), OpResult::Exists) => same(state[path] != ABSENT),
+            (Effect::Delete(path), OpResult::NotFound) => same(state[path] == ABSENT),
+            (Effect::Rename(src, _), OpResult::NotFound) => same(state[src] == ABSENT),
+            // Without a source it is not found, whatever the destination has.
+            (Effect::Rename(src, dst), OpResult::Exists) => {
+                same(state[src] != ABSENT && state[dst] != ABSENT)
+            }
+            // It has no such result.
+            _ => None,
+        }
+    }
 }
 
 /// An op that did not return, or with an error. It can have taken effect at any
@@ -421,151 +519,6 @@ fn try_linearize_step(
 /// at a server. Or never.
 fn may_not_apply(op: &Operation) -> bool {
     op.return_ts == 0 || matches!(op.result, OpResult::Error | OpResult::Unknown)
-}
-
-/// Check whether `op`'s observed result is consistent with `state`, and if so,
-/// return the new state after applying the op.
-fn check_and_apply(op: &Operation, state: &RegisterState) -> Option<RegisterState> {
-    let mut new_state = state.clone();
-
-    match &op.op_type {
-        OpType::Put { path, data_hash } => {
-            // Puts are create-if-absent: they succeed only on an absent path.
-            let exists = new_state.get(path).cloned().unwrap_or(None).is_some();
-            match &op.result {
-                OpResult::Ok | OpResult::PutOk { .. } => {
-                    if exists {
-                        return None;
-                    }
-                    new_state.insert(path.clone(), Some(data_hash.clone()));
-                    Some(new_state)
-                }
-                OpResult::Exists => {
-                    if exists {
-                        Some(new_state)
-                    } else {
-                        None
-                    }
-                }
-                OpResult::Error => {
-                    // Could have applied or not
-                    None // handled by caller as ambiguous
-                }
-                _ => Some(new_state), // treat unexpected results leniently
-            }
-        }
-        OpType::Get { path } => {
-            let current = new_state.get(path).cloned().unwrap_or(None);
-            match &op.result {
-                OpResult::GetOk { data_hash } => {
-                    if current.as_deref() == Some(data_hash.as_str()) {
-                        Some(new_state)
-                    } else {
-                        None // stale or wrong read
-                    }
-                }
-                OpResult::NotFound => {
-                    if current.is_none() {
-                        Some(new_state)
-                    } else {
-                        None // should have found data
-                    }
-                }
-                OpResult::Ok => {
-                    // Ambiguous — treat as not-found
-                    if current.is_none() {
-                        Some(new_state)
-                    } else {
-                        None
-                    }
-                }
-                _ => Some(new_state),
-            }
-        }
-        OpType::Delete { path } => match &op.result {
-            OpResult::Ok => {
-                let deleted = new_state.insert(path.clone(), None);
-                deleted.flatten().map(|_| new_state)
-            }
-            OpResult::NotFound => {
-                if new_state.get(path).cloned().unwrap_or(None).is_none() {
-                    Some(new_state)
-                } else {
-                    None
-                }
-            }
-            _ => {
-                new_state.insert(path.clone(), None);
-                Some(new_state)
-            }
-        },
-        OpType::Rename { src, dst } => {
-            let src_val = new_state.get(src).cloned().unwrap_or(None);
-            let dst_exists = new_state.get(dst).cloned().unwrap_or(None).is_some();
-            match &op.result {
-                OpResult::Ok => {
-                    // Atomic rename: dst gets src's value, src becomes empty.
-                    // It replaces nothing.
-                    if src_val.is_some() && !dst_exists {
-                        new_state.insert(dst.clone(), src_val);
-                        new_state.insert(src.clone(), None);
-                        Some(new_state)
-                    } else {
-                        None // can't rename if src doesn't exist
-                    }
-                }
-                // Without a source it is not found, whatever the destination has.
-                OpResult::Exists => (src_val.is_some() && dst_exists).then_some(new_state),
-                OpResult::NotFound => {
-                    // Source didn't exist
-                    if src_val.is_none() {
-                        Some(new_state)
-                    } else {
-                        None
-                    }
-                }
-                OpResult::Error => None, // ambiguous
-                _ => Some(new_state),
-            }
-        }
-    }
-}
-
-/// Apply an op's effect to state unconditionally (for crashed/error ops).
-fn apply_op(op: &Operation, state: &RegisterState, applied: bool) -> Option<RegisterState> {
-    if !applied {
-        return Some(state.clone());
-    }
-    let mut new_state = state.clone();
-    match &op.op_type {
-        OpType::Put { path, data_hash } => {
-            // Create-if-absent: a put on an existing path cannot have applied.
-            if new_state.get(path).cloned().unwrap_or(None).is_some() {
-                return None;
-            }
-            new_state.insert(path.clone(), Some(data_hash.clone()));
-            Some(new_state)
-        }
-        OpType::Get { .. } => Some(new_state), // reads don't change state
-        OpType::Delete { path } => {
-            new_state.insert(path.clone(), None);
-            Some(new_state)
-        }
-        OpType::Rename { src, dst } => {
-            let src_val = new_state.get(src).cloned().unwrap_or(None);
-            if src_val.is_some() {
-                if new_state.get(dst).cloned().unwrap_or(None).is_some() {
-                    return None; // it would have been refused
-                }
-                new_state.insert(dst.clone(), src_val);
-                new_state.insert(src.clone(), None);
-                Some(new_state)
-            } else {
-                // Can't rename non-existent source
-                Some(new_state)
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -968,5 +921,115 @@ mod tests {
     #[test]
     fn test_self_tests_pass() {
         run_self_tests().expect("self-tests should pass");
+    }
+
+    /// The definition, tried out: every order of every choice of the ops that may
+    /// have happened.
+    fn some_order_explains(ops: &[Operation]) -> bool {
+        fn go(ops: &[Operation], left: u32, state: &HashMap<&str, &str>) -> bool {
+            let has_to = |i: usize| left >> i & 1 == 1 && !may_not_apply(&ops[i]);
+            if !(0..ops.len()).any(has_to) {
+                return true;
+            }
+            (0..ops.len()).filter(|i| left >> i & 1 == 1).any(|i| {
+                let before = |j: usize| has_to(j) && ops[j].return_ts < ops[i].invoke_ts;
+                if (0..ops.len()).any(before) {
+                    return false;
+                }
+                let mut after: HashMap<&str, &str> = state.clone();
+                let result = match &ops[i].op_type {
+                    OpType::Put { path, data_hash } if !state.contains_key(path.as_str()) => {
+                        after.insert(path, data_hash);
+                        OpResult::Ok
+                    }
+                    OpType::Put { .. } => OpResult::Exists,
+                    OpType::Get { path } => match state.get(path.as_str()) {
+                        Some(v) => OpResult::GetOk {
+                            data_hash: v.to_string(),
+                        },
+                        None => OpResult::NotFound,
+                    },
+                    OpType::Delete { path } => match after.remove(path.as_str()) {
+                        Some(_) => OpResult::Ok,
+                        None => OpResult::NotFound,
+                    },
+                    OpType::Rename { src, dst } => match state.get(src.as_str()) {
+                        None => OpResult::NotFound,
+                        Some(_) if state.contains_key(dst.as_str()) => OpResult::Exists,
+                        Some(v) => {
+                            after.remove(src.as_str());
+                            after.insert(dst, v);
+                            OpResult::Ok
+                        }
+                    },
+                };
+                (may_not_apply(&ops[i]) || result == ops[i].result)
+                    && go(ops, left & !(1 << i), &after)
+            })
+        }
+        go(ops, (1 << ops.len()) - 1, &HashMap::new())
+    }
+
+    #[test]
+    fn the_search_agrees_with_the_definition() {
+        let mut seed = 1u64;
+        let mut random = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut explained = [0, 0];
+        for _ in 0..20_000 {
+            let path = |r: &mut dyn FnMut(u64) -> u64| ["/a", "/b"][r(2) as usize].to_string();
+            let ops: Vec<Operation> = (0..6)
+                .map(|id| {
+                    let value = |n: u64| format!("v{n}");
+                    let first = path(&mut random);
+                    let (op_type, results) = match random(5) {
+                        0 | 1 => {
+                            let data_hash = value(id);
+                            let put = OpType::Put {
+                                path: first,
+                                data_hash,
+                            };
+                            (put, [OpResult::Ok, OpResult::Ok, OpResult::Exists])
+                        }
+                        2 => {
+                            let data_hash = value(random(6));
+                            let found = OpResult::GetOk { data_hash };
+                            let get = OpType::Get { path: first };
+                            (get, [found.clone(), found, OpResult::NotFound])
+                        }
+                        3 => {
+                            let delete = OpType::Delete { path: first };
+                            (delete, [OpResult::Ok, OpResult::Ok, OpResult::NotFound])
+                        }
+                        _ => {
+                            let dst = if first == "/a" { "/b" } else { "/a" }.to_string();
+                            let rename = OpType::Rename { src: first, dst };
+                            (rename, [OpResult::Ok, OpResult::Exists, OpResult::NotFound])
+                        }
+                    };
+                    let result = match random(10) {
+                        0..=2 => OpResult::Error,
+                        n => results[n as usize % 3].clone(),
+                    };
+                    let invoke_ts = 1 + id * 10 + random(5);
+                    Operation {
+                        id,
+                        client: String::new(),
+                        op_type,
+                        invoke_ts,
+                        return_ts: invoke_ts + 1 + random(35),
+                        result,
+                    }
+                })
+                .collect();
+            let want = some_order_explains(&ops);
+            explained[want as usize] += 1;
+            assert_eq!(check_linearizability(&ops).is_ok(), want, "{ops:#?}");
+        }
+        assert!(explained.iter().all(|&n| n > 1_500), "{explained:?}");
     }
 }

@@ -1,3 +1,4 @@
+use super::pattern::{glob, verdict, Effect, Verdict};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -34,22 +35,72 @@ pub struct ManagedPolicy {
     pub policy_document: PolicyDocument,
 }
 
+// What a policy says and this gateway does not know has to be refused, not
+// ignored: without it the statement would mean something else.
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyDocument {
+    #[serde(rename = "Version", skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     #[serde(rename = "Statement")]
     pub statements: Vec<Statement>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Statement {
+    #[serde(rename = "Sid", skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
     #[serde(rename = "Effect")]
-    pub effect: String, // "Allow" or "Deny"
+    pub effect: Effect,
+    /// Of a trust policy. There is only one provider, so it is not looked at.
+    #[serde(rename = "Principal", skip_serializing_if = "Option::is_none")]
+    pub principal: Option<serde_json::Value>,
     #[serde(rename = "Action")]
     pub actions: ActionValue,
     #[serde(rename = "Resource", skip_serializing_if = "Option::is_none")]
     pub resources: Option<ResourceValue>,
     #[serde(rename = "Condition", skip_serializing_if = "Option::is_none")]
-    pub condition: Option<BTreeMap<String, BTreeMap<String, Vec<String>>>>,
+    pub condition: Option<BTreeMap<Operator, BTreeMap<Claim, Vec<String>>>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Operator {
+    #[serde(rename = "StringEquals")]
+    StringEquals,
+    #[serde(rename = "ForAnyValue:StringEquals")]
+    AnyStringEquals,
+}
+
+/// What of the token of the OIDC provider a condition is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Claim {
+    #[serde(rename = "OIDC_ISSUER:groups")]
+    Groups,
+    #[serde(rename = "OIDC_ISSUER:sub")]
+    Sub,
+    #[serde(rename = "OIDC_ISSUER:iss")]
+    Iss,
+}
+
+impl IamConfig {
+    pub fn parse(json: &str) -> Result<Self, String> {
+        let config: Self = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        for role in &config.roles {
+            let documents = role.policies.iter().map(|p| &p.policy_document);
+            if documents
+                .flat_map(|d| &d.statements)
+                .any(|s| s.resources.is_none())
+            {
+                // It would be about everything.
+                return Err(format!(
+                    "a statement of the policies of the role {:?} has no Resource",
+                    role.role_name
+                ));
+            }
+        }
+        Ok(config)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -62,25 +113,9 @@ pub enum ActionValue {
 impl ActionValue {
     pub fn contains(&self, action: &str) -> bool {
         match self {
-            ActionValue::Single(s) => matches_wildcard(s, action),
-            ActionValue::Multiple(v) => v.iter().any(|s| matches_wildcard(s, action)),
+            ActionValue::Single(s) => glob(s, action),
+            ActionValue::Multiple(v) => v.iter().any(|s| glob(s, action)),
         }
-    }
-}
-
-pub fn matches_wildcard(pattern: &str, target: &str) -> bool {
-    if pattern == "*" {
-        return true;
-    }
-    let regex_pattern = pattern
-        .replace(".", "\\.")
-        .replace("*", ".*")
-        .replace("?", ".");
-    let regex = format!("^{}$", regex_pattern);
-    if let Ok(re) = regex::Regex::new(&regex) {
-        re.is_match(target)
-    } else {
-        pattern == target
     }
 }
 
@@ -94,8 +129,8 @@ pub enum ResourceValue {
 impl ResourceValue {
     pub fn contains(&self, resource: &str) -> bool {
         match self {
-            ResourceValue::Single(s) => matches_wildcard(s, resource),
-            ResourceValue::Multiple(v) => v.iter().any(|s| matches_wildcard(s, resource)),
+            ResourceValue::Single(s) => glob(s, resource),
+            ResourceValue::Multiple(v) => v.iter().any(|s| glob(s, resource)),
         }
     }
 }
@@ -154,86 +189,38 @@ impl PolicyEvaluator {
         resource: &str,
         context: &EvaluationContext,
     ) -> bool {
-        let mut allow = false;
-
-        for stmt_ref in statements {
-            let stmt = stmt_ref.borrow();
-
-            // 1. Check Action
-            if !stmt.actions.contains(action) {
-                continue;
-            }
-
-            // 2. Check Resource (if applicable)
-            if let Some(resources) = &stmt.resources {
-                if !resources.contains(resource) {
-                    continue;
-                }
-            }
-
-            // 3. Check Condition
-            if let Some(condition) = &stmt.condition {
-                if !self.evaluate_condition(condition, context) {
-                    continue;
-                }
-            }
-
-            // 4. Handle Effect
-            if stmt.effect == "Deny" {
-                return false; // Explicit Deny always wins
-            } else if stmt.effect == "Allow" {
-                allow = true;
-            }
-        }
-
-        allow
+        let applying = statements.iter().map(|s| s.borrow()).filter(|s| {
+            let resources = s.resources.as_ref();
+            let condition = s.condition.as_ref();
+            s.actions.contains(action)
+                && resources.is_none_or(|r| r.contains(resource))
+                && condition.is_none_or(|c| holds(c, context))
+        });
+        verdict(applying.map(|s| s.effect)) == Verdict::Allowed
     }
+}
 
-    fn evaluate_condition(
-        &self,
-        condition: &BTreeMap<String, BTreeMap<String, Vec<String>>>,
-        context: &EvaluationContext,
-    ) -> bool {
-        for (operator, keys) in condition {
-            for (key, expected_values) in keys {
-                // Key format: "OIDC_ISSUER:groups", "OIDC_ISSUER:sub", etc.
-                // We simplify to check against context.claims or context.groups
-                let actual_values = if key == "OIDC_ISSUER:groups" {
-                    context.groups.clone()
-                } else if let Some(claim_name) = key.strip_prefix("OIDC_ISSUER:") {
-                    context
-                        .claims
-                        .get(claim_name)
-                        .map(|v| vec![v.clone()])
-                        .unwrap_or_default()
-                } else {
-                    vec![]
-                };
-
-                match operator.as_str() {
-                    "StringEquals" => {
-                        if actual_values.is_empty() || !expected_values.contains(&actual_values[0])
-                        {
-                            return false;
-                        }
-                    }
-                    "ForAnyValue:StringEquals" => {
-                        if !actual_values
-                            .iter()
-                            .any(|val| expected_values.contains(val))
-                        {
-                            return false;
-                        }
-                    }
-                    _ => {
-                        // Unsupported operator, fail safe
-                        return false;
-                    }
-                }
-            }
+fn holds(
+    condition: &BTreeMap<Operator, BTreeMap<Claim, Vec<String>>>,
+    context: &EvaluationContext,
+) -> bool {
+    let mut each = condition.iter().flat_map(|(op, claims)| {
+        claims
+            .iter()
+            .map(move |(claim, wanted)| (op, claim, wanted))
+    });
+    each.all(|(op, claim, wanted)| {
+        let one = |name: &str| context.claims.get(name).map(std::slice::from_ref);
+        let actual = match claim {
+            Claim::Groups => context.groups.as_slice(),
+            Claim::Sub => one("sub").unwrap_or_default(),
+            Claim::Iss => one("iss").unwrap_or_default(),
+        };
+        match op {
+            Operator::StringEquals => actual.first().is_some_and(|v| wanted.contains(v)),
+            Operator::AnyStringEquals => actual.iter().any(|v| wanted.contains(v)),
         }
-        true
-    }
+    })
 }
 
 #[cfg(test)]
@@ -332,5 +319,43 @@ mod tests {
 
         assert!(eval.can_assume_role("arn:dfs:iam:::role/role1", &ctx_admin));
         assert!(!eval.can_assume_role("arn:dfs:iam:::role/role1", &ctx_user));
+    }
+
+    /// Where it was ignored, such a statement allowed more, or denied less, than
+    /// it says.
+    #[test]
+    fn a_policy_that_is_not_understood_is_refused() {
+        let parse = |statement: serde_json::Value| {
+            let role = serde_json::json!({"Roles": [{
+                "RoleName": "r", "Arn": "r", "AssumeRolePolicyDocument": {"Statement": []},
+                "Policies": [{"PolicyName": "p", "PolicyDocument": {"Statement": [statement]}}],
+            }]});
+            IamConfig::parse(&role.to_string())
+        };
+        let with = |name: &str, value: serde_json::Value| {
+            let mut s = serde_json::json!({"Effect": "Deny", "Action": "s3:*", "Resource": "*"});
+            s[name] = value;
+            parse(s)
+        };
+        assert!(with("Sid", "x".into()).is_ok());
+        assert!(with("Effect", "deny".into()).is_err());
+        assert!(with("NotResource", "arn:dfs:s3:::b/*".into()).is_err());
+        assert!(with("NotAction", "s3:GetObject".into()).is_err());
+        let condition =
+            |op: &str, claim: &str| with("Condition", serde_json::json!({op: {claim: ["x"]}}));
+        assert!(condition("StringEquals", "OIDC_ISSUER:sub").is_ok());
+        assert!(condition("StringNotEquals", "OIDC_ISSUER:sub").is_err());
+        assert!(condition("StringEquals", "aws:SourceIp").is_err());
+        let all = serde_json::json!({"Effect": "Allow", "Action": "s3:*"});
+        assert!(parse(all).unwrap_err().contains("no Resource"));
+    }
+
+    #[test]
+    fn a_pattern_has_no_special_characters_but_two() {
+        let pattern = ResourceValue::Single("arn:dfs:s3:::a|b/c+".to_string());
+        assert!(pattern.contains("arn:dfs:s3:::a|b/c+"));
+        assert!(!pattern.contains("arn:dfs:s3:::a") && !pattern.contains("arn:dfs:s3:::a/x"));
+        let all = ResourceValue::Single("arn:dfs:s3:::b/*".to_string());
+        assert!(all.contains("arn:dfs:s3:::b/a\nb"));
     }
 }

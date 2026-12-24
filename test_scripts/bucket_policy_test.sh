@@ -7,11 +7,7 @@ cd "$SCRIPT_DIR/.."
 
 ENDPOINT="http://localhost:9000"
 
-# Authentication is enabled via the s3-auth overlay so policies are enforced.
-COMPOSE="docker compose -f docker-compose.yml -f test_scripts/compose/s3-auth.override.yml"
-export AWS_ACCESS_KEY_ID=testaccesskey
-export AWS_SECRET_ACCESS_KEY=testsecretkey0123456789
-export AWS_DEFAULT_REGION=us-east-1
+COMPOSE="docker compose -f docker-compose.yml"
 
 aws_cmd() {
     aws --endpoint-url "$ENDPOINT" --no-verify-ssl "$@"

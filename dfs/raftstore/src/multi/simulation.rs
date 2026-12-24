@@ -935,6 +935,63 @@ fn a_node_knows_the_disks_of_others_after_a_power_failure() {
     assert!(MultiRaft::is_empty(&db).unwrap(), "it is no replica");
 }
 
+/// A leader that has just written hands over to any member that is there, also
+/// to the one that got the entry last. Before, it did not, and said nothing: the
+/// leader of the range with the records of the nodes writes to it each time
+/// before it hands over, and so could not for ever.
+#[test]
+fn a_leader_hands_over_right_after_a_write() {
+    for seed in 0..20 {
+        let mut sim = Sim::new(seed, 1);
+        sim.loss = 0.0;
+        let leader = |sim: &Sim| {
+            let leads = |n: &&MultiRaft| {
+                let range = n.ranges.get(&1);
+                range.is_some_and(|r| r.core.role == Role::Leader)
+            };
+            sim.nodes.iter().flatten().find(leads).map(|n| n.id)
+        };
+        let wait = |sim: &mut Sim, ticks: usize| {
+            for _ in 0..ticks {
+                (1..=NODES).for_each(|n| sim.step(n, 1, vec![]));
+                sim.deliver_all();
+            }
+        };
+        wait(&mut sim, 100);
+        for to in [1, 2, 3, 1, 3, 2] {
+            let from = leader(&sim).expect("nothing is lost");
+            if from == to {
+                continue;
+            }
+            let replica = &sim.nodes[from - 1].as_ref().unwrap().ranges[&1];
+            let term = replica.core.current_term;
+            let version = replica.disk.descriptor().version;
+            sim.next_id += 1;
+            let (id, floor) = (sim.next_id, sim.next_id);
+            let update = Update {
+                node: from,
+                key: 0,
+                range: 1,
+                split: None,
+                floor: Some(floor),
+                value: None,
+                seen: 0,
+            };
+            sim.updates.insert(id, update);
+            let write = Input::Propose {
+                id,
+                range: 1,
+                term,
+                command: RangeCommand::RaiseFloor { version, floor },
+            };
+            sim.step(from, 0, vec![write, Input::Transfer { range: 1, to }]);
+            sim.deliver_all();
+            wait(&mut sim, 2);
+            assert_eq!(leader(&sim), Some(to), "seed {seed}, from {from}");
+        }
+    }
+}
+
 /// Members change while no log was ever cut, as in a cluster that has just been
 /// set up: a new member has to get a snapshot although the leader still has
 /// every entry.

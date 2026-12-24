@@ -1,0 +1,15 @@
+# Overlay for docker-compose.yml: the gateway has access keys and roles from
+# $S3_TEST_DIR, and a mock OIDC provider that runs on the host
+# (test_scripts/run_iam_credential_test.sh).
+services:
+  s3-server:
+    environment:
+      - S3_KEYS_FILE=/test/keys.json
+      - IAM_CONFIG_PATH=/test/iam.json
+      - OIDC_ISSUER_URL=${OIDC_ISSUER_URL:?}
+      - OIDC_CLIENT_ID=test-client
+      - STS_SIGNING_KEY=${STS_SIGNING_KEY:?}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ${S3_TEST_DIR:?}:/test:ro

@@ -9,8 +9,10 @@ struct CacheEntry {
     expiry: Instant,
 }
 
-/// Thread-safe LRU cache for derived signing keys.
-/// Keys are valid for 24 hours.
+/// Thread-safe LRU cache for derived signing keys, by the secret and the date
+/// that they are derived from. Not by the id of the access key: a session has a
+/// secret of its own under any id (`a_cache_by_id_is_not_authentic` in
+/// formal/lean/Auth.lean). Keys are valid for 24 hours.
 pub struct SigningKeyCache {
     cache: Arc<Mutex<LruCache<(String, String), CacheEntry>>>,
 }
@@ -24,7 +26,7 @@ impl SigningKeyCache {
         }
     }
 
-    pub fn get(&self, access_key: &str, date: &str) -> Option<Vec<u8>> {
+    pub fn get(&self, secret: &str, date: &str) -> Option<Vec<u8>> {
         let mut cache = match self.cache.lock() {
             Ok(guard) => guard,
             Err(poisoned) => {
@@ -34,7 +36,7 @@ impl SigningKeyCache {
             }
         };
 
-        let key = (access_key.to_string(), date.to_string());
+        let key = (secret.to_string(), date.to_string());
         if let Some(entry) = cache.get(&key) {
             if entry.expiry > Instant::now() {
                 return Some(entry.key.clone());
@@ -44,13 +46,13 @@ impl SigningKeyCache {
         None
     }
 
-    pub fn insert(&self, access_key: &str, date: &str, signing_key: Vec<u8>) {
+    pub fn insert(&self, secret: &str, date: &str, signing_key: Vec<u8>) {
         let mut cache = match self.cache.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
 
-        let key = (access_key.to_string(), date.to_string());
+        let key = (secret.to_string(), date.to_string());
         let entry = CacheEntry {
             key: signing_key,
             expiry: Instant::now() + Duration::from_secs(24 * 3600),

@@ -12,6 +12,8 @@ use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StsSessionData {
+    /// The id that comes with the token.
+    pub access_key: String,
     pub role_arn: String,
     pub temp_secret_key: String,
     pub expiration: u64,
@@ -107,6 +109,7 @@ mod tests {
 
         let data = StsSessionData {
             role_arn: "arn:dfs:iam:::role/test".to_string(),
+            access_key: "ASIA".to_string(),
             temp_secret_key: "secret".to_string(),
             expiration: 123456789,
             claims: Claims {
@@ -142,6 +145,7 @@ mod tests {
         let manager1 = StsTokenManager::new(keys.clone(), 1);
         let data = StsSessionData {
             role_arn: "arn:dfs:iam:::role/test".to_string(),
+            access_key: "ASIA".to_string(),
             temp_secret_key: "secret".to_string(),
             expiration: 123456789,
             claims: Claims {

@@ -20,18 +20,19 @@ How each check is tied to the code:
 | TLA+ `BucketClose` | `meta::bucket::conformance` (`dfs/metaserver/src/meta/bucket/conformance.rs`) |
 | TLA+ `RequestRecord` | `meta::conformance` (`dfs/metaserver/src/meta/conformance.rs`) |
 | TLA+ `RaftLiveness` | none: RaftNode's timing runs on real clocks; the model is kept in step with the code by hand (see its section) |
+| Lean `Auth`, `Policy` | the Rust functions give for every input what the Lean functions give: by a test with all inputs, or, where these have no bound, by Verus about the Rust code (see its section) |
 | TLA+ `Epoch`, `ShardEpoch` | none: the models are abstractions, kept in step with the code by hand; `shard_term_divergence_test.sh` runs the case of `ShardEpoch-Shared.cfg` on the Docker cluster |
 | TLA+ `ClientDedup`, `ClientSessionExpiry` | none: the models abstract Raft to an ordered log (or to attempts applied in any order); unit tests in `sessions.rs` and `master.rs` replay their cases on the real code |
 
-Run them from the repository root. They use Verus release `0.2026.11.22.1ce6a59` and TLA+ tools `v1.7.4` (Java required). Download the appropriate Verus archive from [the release](https://github.com/verus-lang/verus/releases/tag/release%2F0.2026.11.22.1ce6a59), install the Rust toolchain requested by Verus, and download `tla2tools.jar` from [the TLA+ release](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4).
+Run them from the repository root. They use Verus release `0.2026.11.22.1ce6a59` TLA+ tools `v1.7.4` (Java required) and Lean `4.37.1`. Download the appropriate Verus archive from [the release](https://github.com/verus-lang/verus/releases/tag/release%2F0.2026.11.22.1ce6a59), install the Rust toolchain requested by Verus, and download `tla2tools.jar` from [the TLA+ release](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4).
 
 Run all checks, including the expected counterexample, with:
 
 ```sh
-VERUS=/path/to/verus TLA2TOOLS_JAR=/path/to/tla2tools.jar ./formal/check.sh
+VERUS=/path/to/verus LEAN=/path/to/lean TLA2TOOLS_JAR=/path/to/tla2tools.jar ./formal/check.sh
 ```
 
-To run the checks without installing anything by hand (Linux x86_64; needs `curl`, `unzip` and `rustup`):
+To run the checks without installing anything by hand (Linux x86_64; needs `curl`, `unzip`, `zstd` and `rustup`):
 
 ```sh
 ./formal/run_local.sh
@@ -39,7 +40,7 @@ To run the checks without installing anything by hand (Linux x86_64; needs `curl
 
 `check.sh` also runs the conformance tests with their models' bounds (`CONFORMANCE_FULL=1 cargo test --release -p dfs-metaserver --lib conformance`); `cargo test` runs them with smaller bounds.
 
-It downloads the pinned Verus release, `tla2tools.jar` and a Temurin JRE, verifies them against the same SHA-256 digests, caches them in `~/.cache/dfs-formal` (override with `FORMAL_CACHE`), installs Rust 1.100.0 with rustup if needed, and runs `check.sh`.
+It downloads the pinned Verus release, `tla2tools.jar`, Lean and a Temurin JRE, verifies them against the same SHA-256 digests, caches them in `~/.cache/dfs-formal` (override with `FORMAL_CACHE`), installs Rust 1.100.0 with rustup if needed, and runs `check.sh`.
 
 ## Verus: partial read arithmetic
 
@@ -50,6 +51,39 @@ It downloads the pinned Verus release, `tla2tools.jar` and a Temurin JRE, verifi
 The harness imports the production `read_length` function from `dfs/chunkserver/src/read_bounds.rs`, called by `read_block_async`. Verus verifies the function body for all `u64` inputs, including its assertions that the returned length is the minimum of the request and remaining bytes and that the end offset stays within the file size without overflow. The function returns `None` at or beyond EOF. Assertions remain active in the Rust build; no external specification or duplicate implementation is assumed. `--no-external-by-default` is necessary to verify ordinary Rust functions outside `verus!`.
 
 This does not verify the caller, I/O, concurrent file changes, or the subsequent `as usize` conversion (which can truncate on narrower platforms). The assertions are checked only on the successful path; the rejection branch and caller integration are covered by Rust tests, not a Verus postcondition.
+
+## Lean: who may do what in the S3 gateway
+
+```sh
+LEAN=/path/to/lean VERUS=/path/to/verus ./formal/lean/check.sh
+```
+
+`formal/lean/Auth.lean` has the functions of `dfs/common/src/auth/decide.rs`, and `Policy.lean` those of `pattern.rs`, with theorems about them for all inputs. Those of the Rust functions whose inputs have no bound are in `unbounded.rs` beside them. The proofs use no `sorry` and no axioms but the three of Lean's own logic, which the script checks.
+
+`Auth.lean` proves:
+
+- **What a key may do.** A key does nothing in a bucket for which it has no level; a key that reads changes nothing; a key that writes does not touch the bucket itself or its settings; a copy needs to read its source; an explicit denial by the bucket's policy wins over everything, but for the requests about the policy itself, without which a wrong policy could not be repaired; a session does only what its role allows. An administrator may do everything that no policy denies.
+- **The same operation is authorized and run.** The gateway computes one `Operation` from the request, asks whether it is permitted, and runs that one (`runs_only_what_is_authorized`).
+- **Who sent it.** After any requests by anybody, a request is taken for one of somebody exactly if its signature is the one that their secret gives (`authentic`), with the cache of signing keys that the gateway has. With a cache by the access key's id this is wrong, which is proved, too.
+- **What a signature is for.** Two requests with the same signed part are the same operation, because every `x-amz-` header has to be signed. A signature counts for the time it says, at most a week, and for a quarter of an hour if it says none; it is never from the future by more than that.
+
+`Policy.lean` proves that a pattern stands for exactly the names it should (`bucket/*` for all the objects of the bucket, whatever characters are in their keys, and for no others), and that of the statements that apply one denial is enough, in any order.
+
+The Rust functions give the same as the Lean functions for every input:
+
+- **Where the inputs are finite**, `main` of each file prints a table of the answers for all of them (shapes of requests, operations, levels, denials), and the tests `..._proved_in_lean` compare it with the answers of the Rust functions (`cargo test` compares with a digest of it, and `check.sh` with what Lean prints). The verdict of a list of statements is a fold (`verdict_is_a_fold`), of which the table has every step.
+- **Where they are not** (times, names of headers, patterns and texts), Verus proves about the Rust functions in `unbounded.rs`, which the gateway runs, that they give what their specs say, with nothing assumed (`--no-cheating`). `spec_to_lean.py` translates the specs to Lean, and `Unbounded.lean` proves that they are the functions of `Auth.lean` and `Policy.lean`. Verus checks as well that no sum overflows and that `glob` ends.
+
+`check.sh` also changes the Lean functions in 18 ways and those of `unbounded.rs` in 11, and checks that a proof or the comparison fails.
+
+Not proved:
+
+- Verus, Lean, the Rust compiler and the translation of the specs (trusted), and that `str::chars` gives the characters of a name;
+- that HMAC-SHA256 cannot be forged, and that the canonical request is built as AWS says (assumed; tested with the AWS CLI and boto3);
+- how the gateway calls these functions (`auth_middleware.rs`, `request.rs`, `handlers.rs`): that it asks for each object of a bulk deletion, passes the right bucket, and has the cache by the secret, is code beside the model, tested by `test_scripts/run_iam_credential_test.sh`;
+- parsing: of requests, keys files, policies and their principals and conditions;
+- OIDC, the encryption of session tokens, and TLS;
+- that a handler does what its operation says.
 
 ## Verus: atomic epoch updates
 

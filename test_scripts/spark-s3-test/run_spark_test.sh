@@ -1,5 +1,6 @@
 #!/bin/bash
 set -e
+source "$(dirname "$0")/../lib/tls.sh"
 
 # Change to the directory containing this script
 cd "$(dirname "$0")"
@@ -73,13 +74,14 @@ echo ""
 echo "Step 3: Creating S3 bucket..."
 python3 << 'EOF'
 import boto3
+import os
 from botocore.config import Config
 
 s3 = boto3.client(
     "s3",
     endpoint_url="http://localhost:9000",
-    aws_access_key_id="dummy",
-    aws_secret_access_key="dummy",
+    aws_access_key_id=os.environ["S3_ACCESS_KEY"],
+    aws_secret_access_key=os.environ["S3_SECRET_KEY"],
     region_name="us-east-1",
     config=Config(s3={"addressing_style": "path"})
 )
@@ -108,8 +110,8 @@ docker compose exec -T spark-submit /opt/spark/bin/spark-submit \
     --master local[*] \
     --jars /app/deps/hadoop-aws-3.3.4.jar,/app/deps/aws-java-sdk-bundle-1.12.262.jar \
     --conf "spark.hadoop.fs.s3a.endpoint=http://s3-server:9000" \
-    --conf "spark.hadoop.fs.s3a.access.key=dummy" \
-    --conf "spark.hadoop.fs.s3a.secret.key=dummy" \
+    --conf "spark.hadoop.fs.s3a.access.key=$S3_ACCESS_KEY" \
+    --conf "spark.hadoop.fs.s3a.secret.key=$S3_SECRET_KEY" \
     --conf "spark.hadoop.fs.s3a.path.style.access=true" \
     --conf "spark.hadoop.fs.s3a.impl=org.apache.hadoop.fs.s3a.S3AFileSystem" \
     --conf "spark.hadoop.fs.s3a.connection.ssl.enabled=false" \

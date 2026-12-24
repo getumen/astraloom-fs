@@ -25,7 +25,6 @@ use dfs_client::WriteOptions;
 use dfs_common::auth::sse::{DataKey, SseManager, NONCE_LEN, SEGMENT_OVERHEAD};
 use futures_util::StreamExt;
 use md5::{Digest, Md5};
-use percent_encoding::percent_decode_str;
 use quick_xml::se::to_string;
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -803,6 +802,31 @@ pub async fn get_object(
         .unwrap()
 }
 
+/// Writes a setting of a bucket, instead of the one it may have, in one step.
+pub async fn put_setting(
+    state: &S3AppState,
+    bucket: &str,
+    path: &str,
+    content: Vec<u8>,
+) -> Response {
+    let opts = dfs_client::WriteOptions {
+        container: Some(bucket_marker(bucket)),
+        ..Default::default()
+    };
+    match state.client.put_buffer(content, path, &opts).await {
+        Ok(_) => empty(StatusCode::NO_CONTENT),
+        Err(e) => failure(&e, &format!("/{bucket}")),
+    }
+}
+
+pub async fn delete_setting(state: &S3AppState, bucket: &str, path: &str) -> Response {
+    match state.client.delete_file(path).await {
+        Ok(()) => empty(StatusCode::NO_CONTENT),
+        Err(e) if format!("{:#}", e).contains("File not found") => empty(StatusCode::NO_CONTENT),
+        Err(e) => failure(&e, &format!("/{bucket}")),
+    }
+}
+
 pub async fn delete_object(state: S3AppState, bucket: &str, key: &str) -> Response {
     let path = object_path(bucket, key);
     match state.client.delete_file(&path).await {
@@ -914,9 +938,7 @@ async fn read_copy_source(
     source: &str,
     headers: &HeaderMap,
 ) -> Result<(FileMetadata, Vec<u8>), Response> {
-    let source = percent_decode_str(source).decode_utf8_lossy();
-    let source = source.split('?').next().unwrap_or_default();
-    let source_path = format!("/{}", source.trim_start_matches('/'));
+    let source_path = format!("/{}", crate::request::source_path(source));
     if source_path
         .splitn(3, '/')
         .nth(2)

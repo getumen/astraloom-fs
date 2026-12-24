@@ -1017,7 +1017,6 @@ dependencies = [
  "rand 0.10.0",
  "rcgen",
  "reed-solomon-erasure",
- "regex",
  "reqwest",
  "rustls",
  "rustls-pemfile",
@@ -1036,6 +1035,7 @@ dependencies = [
  "tower-service",
  "tracing",
  "uuid",
+ "vstd",
  "zeroize",
 ]
 

@@ -1,11 +1,15 @@
+use crate::auth_middleware::{authorized, sees_bucket, Identity};
+use crate::request::{copy_source, S3Request};
 use crate::{listing, objects, s3_types::*, state::AppState as S3AppState, sts_handler};
 use axum::{
     body::Body,
-    extract::{Path, Query, State},
+    extract::{Query, State},
     http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
+    Extension,
 };
 use bytes::Bytes;
+use dfs_common::auth::decide::Operation;
 use quick_xml::de::from_str;
 use quick_xml::se::to_string;
 use serde::Deserialize;
@@ -71,6 +75,7 @@ pub async fn handle_root(
     connect_info: axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: axum::http::HeaderMap,
     method: Method,
+    who: Option<Extension<Identity>>,
     Query(params): Query<S3Query>,
     full_query: Query<sts_handler::StsQueryParams>,
 ) -> Response {
@@ -81,7 +86,10 @@ pub async fn handle_root(
     }
 
     let res = match method {
-        Method::GET => list_buckets(state).await,
+        Method::GET => match who {
+            Some(Extension(who)) => list_buckets(state, &who).await,
+            None => empty_response(StatusCode::FORBIDDEN),
+        },
         _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
     };
     let status = res.status().as_u16().to_string();
@@ -100,7 +108,7 @@ fn s3_time(ms: u64) -> String {
 
 /// The buckets: the top-level directories with a bucket marker, created
 /// when their marker was.
-async fn list_buckets(state: S3AppState) -> Response {
+async fn list_buckets(state: S3AppState, who: &Identity) -> Response {
     let mut buckets = Vec::new();
     let mut after = String::new();
     loop {
@@ -113,6 +121,9 @@ async fn list_buckets(state: S3AppState) -> Response {
         };
         for dir in &page.common_prefixes {
             let name = dir.trim_matches('/');
+            if !sees_bucket(&state, who, name) {
+                continue;
+            }
             match state
                 .client
                 .get_file_info(&objects::bucket_marker(name))
@@ -168,47 +179,17 @@ async fn read_body(body: Body, limit: usize, path: &str) -> Result<Bytes, Respon
         .map_err(|e| e.response(&format!("/{}", path)))
 }
 
-/// A request whose body is an object's or a part's data, streamed to the
-/// write.
-enum Upload {
-    /// PutObject.
-    Object,
-    /// UploadPart: the upload id and the part number.
-    Part(String, i32),
-}
-
-fn copy_source(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("x-amz-copy-source")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-}
-
-fn upload(method: &Method, key: &str, params: &S3Query, headers: &HeaderMap) -> Option<Upload> {
-    if method != Method::PUT
-        || key.is_empty()
-        || params.tagging.is_some()
-        || params.acl.is_some()
-        || copy_source(headers).is_some()
-    {
-        return None;
-    }
-    match (&params.upload_id, params.part_number) {
-        (None, _) => Some(Upload::Object),
-        (Some(upload_id), Some(part)) => Some(Upload::Part(upload_id.clone(), part)),
-        (Some(_), None) => None,
-    }
-}
-
 #[axum::debug_handler]
 pub async fn handle_request(
     State(state): State<S3AppState>,
-    Path(path): Path<String>,
+    Extension(about): Extension<S3Request>,
+    Extension(who): Extension<Identity>,
     Query(params): Query<S3Query>,
     headers: HeaderMap,
     method: Method,
     body: Body,
 ) -> Response {
+    let path = about.path();
     let request_id = headers
         .get(dfs_common::telemetry::REQUEST_ID_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -222,88 +203,102 @@ pub async fn handle_request(
     let path_metrics = path.split('/').next().unwrap_or("unknown").to_string();
 
     let response = async move {
-        let parts: Vec<&str> = path.splitn(2, '/').collect();
-        let bucket = parts[0];
-        let key = if parts.len() > 1 { parts[1] } else { "" };
-
-        if let Some(upload) = upload(&method, key, &params, &headers) {
-            if listing::is_reserved(key) {
-                return objects::reserved_key(&path);
-            }
+        let (bucket, key) = (about.bucket.as_str(), about.key.as_str());
+        let resource = format!("/{}", path);
+        let not_allowed = || StatusCode::METHOD_NOT_ALLOWED.into_response();
+        let op = about.operation;
+        if op == Operation::NotAllowed {
+            return not_allowed();
+        }
+        if listing::is_reserved(key) {
+            return objects::reserved_key(&path);
+        }
+        // The others answer by themselves if there is no bucket.
+        let needs_bucket = !matches!(
+            op,
+            Operation::CreateBucket
+                | Operation::DeleteBucket
+                | Operation::HeadBucket
+                | Operation::ListObjects
+        );
+        if needs_bucket {
             if let Err(r) = require_bucket(&state, bucket).await {
-                return r;
+                return if method == Method::HEAD {
+                    empty_response(r.status())
+                } else {
+                    r
+                };
             }
+        }
+        if matches!(op, Operation::PutObject | Operation::UploadPart) {
             let declared = headers
                 .get(axum::http::header::CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse::<u64>().ok());
             if declared.is_some_and(|n| n > MAX_OBJECT_BYTES) {
-                return crate::body::entity_too_large(&format!("/{}", path));
+                return crate::body::entity_too_large(&resource);
             }
-            if let Err(r) = crate::acl::check_headers(&headers, &format!("/{}", path)) {
+            if let Err(r) = crate::acl::check_headers(&headers, &resource) {
                 return r;
             }
             let (body, trailers) = crate::body::with_trailers(body);
-            return match upload {
-                Upload::Object => {
+            return match (op, params.upload_id, params.part_number) {
+                (Operation::UploadPart, Some(id), Some(part)) => {
+                    objects::upload_part(state, bucket, key, &id, part, body, trailers, headers)
+                        .await
+                }
+                (Operation::PutObject, _, _) => {
                     objects::put_object(state, bucket, key, body, trailers, headers).await
                 }
-                Upload::Part(upload_id, part) => {
-                    objects::upload_part(
-                        state, bucket, key, &upload_id, part, body, trailers, headers,
-                    )
-                    .await
-                }
+                _ => not_allowed(),
             };
         }
         let body_bytes = match read_body(body, MAX_SMALL_BODY_BYTES, &path).await {
             Ok(b) => b,
             Err(response) => return response,
         };
-
-        if key.is_empty() {
-            let needs_bucket = params.policy.is_some()
-                || params.cors.is_some()
-                || params.acl.is_some()
-                || (params.delete.is_some() && method == Method::POST);
-            if needs_bucket {
-                if let Err(r) = require_bucket(&state, bucket).await {
-                    return r;
+        let creates = matches!(
+            op,
+            Operation::CreateBucket
+                | Operation::CopyObject
+                | Operation::CreateUpload
+                | Operation::CopyPart
+                | Operation::CompleteUpload
+        );
+        if creates {
+            if let Err(r) = crate::acl::check_headers(&headers, &resource) {
+                return r;
+            }
+        }
+        if matches!(op, Operation::GetObjectAcl | Operation::PutObjectAcl) {
+            let object = objects::object_path(bucket, key);
+            match state.client.get_file_info(&object).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return objects::error(
+                        StatusCode::NOT_FOUND,
+                        "NoSuchKey",
+                        "The specified key does not exist.",
+                        &resource,
+                    )
                 }
+                Err(e) => return objects::failure(&e, &resource),
             }
-            if params.policy.is_some() {
-                return match method {
-                    Method::GET => get_bucket_policy(state, bucket).await,
-                    Method::PUT => put_bucket_policy(state, bucket, body_bytes).await,
-                    Method::DELETE => delete_bucket_policy(state, bucket).await,
-                    _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
-                };
+        }
+        // There if the operation is one that needs them.
+        let upload_id = params.upload_id.clone().unwrap_or_default();
+        let source = copy_source(&headers).unwrap_or_default();
+        match op {
+            Operation::NotAllowed
+            | Operation::ListBuckets
+            | Operation::PutObject
+            | Operation::UploadPart => not_allowed(),
+            Operation::ListObjects => {
+                let v2 = params.list_type == Some(2);
+                list_objects(state, bucket, params, v2).await
             }
-            if params.acl.is_some() {
-                return match method {
-                    Method::GET => crate::acl::get_acl(),
-                    Method::PUT => {
-                        crate::acl::put_acl(&headers, body_bytes, &format!("/{}", bucket))
-                    }
-                    _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
-                };
-            }
-            if params.cors.is_some() {
-                return match method {
-                    Method::GET => crate::cors::get_bucket_cors(state, bucket).await,
-                    Method::PUT => crate::cors::put_bucket_cors(state, bucket, body_bytes).await,
-                    Method::DELETE => crate::cors::delete_bucket_cors(state, bucket).await,
-                    _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
-                };
-            }
-            if params.delete.is_some() && method == Method::POST {
-                return delete_multiple_objects(state, bucket, body_bytes).await;
-            }
-            if params.uploads.is_some() && method == Method::GET {
-                if let Err(r) = require_bucket(&state, bucket).await {
-                    return r;
-                }
-                return crate::uploads::list_multipart_uploads(
+            Operation::ListUploads => {
+                crate::uploads::list_multipart_uploads(
                     state,
                     bucket,
                     params.prefix,
@@ -312,126 +307,71 @@ pub async fn handle_request(
                     params.upload_id_marker,
                     params.max_uploads,
                 )
-                .await;
+                .await
             }
-            match method {
-                Method::PUT => match crate::acl::check_headers(&headers, &format!("/{}", bucket)) {
-                    Ok(()) => create_bucket(state, bucket).await,
-                    Err(r) => r,
-                },
-                Method::DELETE => delete_bucket(state, bucket).await,
-                Method::HEAD => head_bucket(state, bucket).await,
-                Method::GET => {
-                    let v2 = params.list_type == Some(2);
-                    list_objects(state, bucket, params, v2).await
-                }
-                _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+            Operation::HeadBucket => head_bucket(state, bucket).await,
+            Operation::CreateBucket => create_bucket(state, bucket).await,
+            Operation::DeleteBucket => delete_bucket(state, bucket).await,
+            Operation::GetBucketPolicy => get_bucket_policy(state, bucket).await,
+            Operation::PutBucketPolicy => put_bucket_policy(state, bucket, body_bytes).await,
+            Operation::DeleteBucketPolicy => delete_bucket_policy(state, bucket).await,
+            Operation::GetBucketAcl | Operation::GetObjectAcl => crate::acl::get_acl(),
+            Operation::PutBucketAcl | Operation::PutObjectAcl => {
+                crate::acl::put_acl(&headers, body_bytes, &resource)
             }
-        } else {
-            if listing::is_reserved(key) {
-                return objects::reserved_key(&path);
+            Operation::GetBucketCors => crate::cors::get_bucket_cors(state, bucket).await,
+            Operation::PutBucketCors => {
+                crate::cors::put_bucket_cors(state, bucket, body_bytes).await
             }
-            if let Err(r) = require_bucket(&state, bucket).await {
-                return if method == Method::HEAD {
-                    empty_response(r.status())
-                } else {
-                    r
-                };
+            Operation::DeleteBucketCors => crate::cors::delete_bucket_cors(state, bucket).await,
+            Operation::DeleteObjects => {
+                delete_multiple_objects(state, &who, bucket, body_bytes).await
             }
-            if params.acl.is_some() {
-                let resource = format!("/{}", path);
-                match state
-                    .client
-                    .get_file_info(&objects::object_path(bucket, key))
+            Operation::GetObject => objects::get_object(state, bucket, key, headers).await,
+            Operation::HeadObject => objects::head_object(state, bucket, key, headers).await,
+            Operation::CopyObject => {
+                objects::copy_object(state, bucket, key, &source, headers).await
+            }
+            Operation::DeleteObject => objects::delete_object(state, bucket, key).await,
+            Operation::GetObjectTagging => {
+                crate::tagging::get_object_tagging(state, bucket, key).await
+            }
+            Operation::PutObjectTagging => {
+                crate::tagging::set_object_tagging(state, bucket, key, Some(body_bytes)).await
+            }
+            Operation::DeleteObjectTagging => {
+                crate::tagging::set_object_tagging(state, bucket, key, None).await
+            }
+            Operation::GetObjectAttributes => {
+                crate::attributes::get_object_attributes(state, bucket, key, &headers).await
+            }
+            Operation::CreateUpload => {
+                objects::initiate_multipart_upload(state, bucket, key, headers).await
+            }
+            Operation::CopyPart => {
+                let part = params.part_number.unwrap_or_default();
+                objects::upload_part_copy(state, bucket, key, &upload_id, part, &source, headers)
                     .await
-                {
-                    Ok(Some(_)) => {}
-                    Ok(None) => {
-                        return objects::error(
-                            StatusCode::NOT_FOUND,
-                            "NoSuchKey",
-                            "The specified key does not exist.",
-                            &resource,
-                        )
-                    }
-                    Err(e) => return objects::failure(&e, &resource),
-                }
-                return match method {
-                    Method::GET => crate::acl::get_acl(),
-                    Method::PUT => crate::acl::put_acl(&headers, body_bytes, &resource),
-                    _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
-                };
             }
-            let acl_set = matches!(method, Method::PUT | Method::POST);
-            if acl_set {
-                if let Err(r) = crate::acl::check_headers(&headers, &format!("/{}", path)) {
-                    return r;
-                }
+            Operation::CompleteUpload => {
+                objects::complete_multipart_upload(
+                    state, bucket, key, &upload_id, body_bytes, headers,
+                )
+                .await
             }
-            if params.uploads.is_some() && method == Method::POST {
-                return objects::initiate_multipart_upload(state, bucket, key, headers).await;
+            Operation::AbortUpload => {
+                objects::abort_multipart_upload(state, bucket, key, &upload_id).await
             }
-            if params.attributes.is_some() && method == Method::GET {
-                return crate::attributes::get_object_attributes(state, bucket, key, &headers)
-                    .await;
-            }
-            if params.tagging.is_some() {
-                return match method {
-                    Method::GET => crate::tagging::get_object_tagging(state, bucket, key).await,
-                    Method::PUT => {
-                        crate::tagging::set_object_tagging(state, bucket, key, Some(body_bytes))
-                            .await
-                    }
-                    Method::DELETE => {
-                        crate::tagging::set_object_tagging(state, bucket, key, None).await
-                    }
-                    _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
-                };
-            }
-            if let Some(upload_id) = params.upload_id {
-                // UploadPart itself is streamed above.
-                return match (method, params.part_number, copy_source(&headers)) {
-                    (Method::PUT, Some(part), Some(source)) => {
-                        objects::upload_part_copy(
-                            state, bucket, key, &upload_id, part, &source, headers,
-                        )
-                        .await
-                    }
-                    (Method::POST, _, _) => {
-                        objects::complete_multipart_upload(
-                            state, bucket, key, &upload_id, body_bytes, headers,
-                        )
-                        .await
-                    }
-                    (Method::DELETE, _, _) => {
-                        objects::abort_multipart_upload(state, bucket, key, &upload_id).await
-                    }
-                    (Method::GET, _, _) => {
-                        crate::uploads::list_parts(
-                            state,
-                            bucket,
-                            key,
-                            &upload_id,
-                            params.max_parts,
-                            params.part_number_marker,
-                        )
-                        .await
-                    }
-                    _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
-                };
-            }
-            // PutObject itself is streamed above.
-            match method {
-                Method::PUT => match copy_source(&headers) {
-                    Some(source) => {
-                        objects::copy_object(state, bucket, key, &source, headers).await
-                    }
-                    None => StatusCode::METHOD_NOT_ALLOWED.into_response(),
-                },
-                Method::GET => objects::get_object(state, bucket, key, headers).await,
-                Method::DELETE => objects::delete_object(state, bucket, key).await,
-                Method::HEAD => objects::head_object(state, bucket, key, headers).await,
-                _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+            Operation::ListParts => {
+                crate::uploads::list_parts(
+                    state,
+                    bucket,
+                    key,
+                    &upload_id,
+                    params.max_parts,
+                    params.part_number_marker,
+                )
+                .await
             }
         }
     }
@@ -446,7 +386,12 @@ pub async fn handle_request(
     response
 }
 
-async fn delete_multiple_objects(state: S3AppState, bucket: &str, body: Bytes) -> Response {
+async fn delete_multiple_objects(
+    state: S3AppState,
+    who: &Identity,
+    bucket: &str,
+    body: Bytes,
+) -> Response {
     let body_str = match std::str::from_utf8(&body) {
         Ok(s) => s,
         Err(_) => return empty_response(StatusCode::BAD_REQUEST),
@@ -469,6 +414,20 @@ async fn delete_multiple_objects(state: S3AppState, bucket: &str, body: Bytes) -
                 key: obj.key,
                 code: "InvalidArgument".into(),
                 message: "This key is reserved.".into(),
+            });
+            continue;
+        }
+        let one = S3Request {
+            operation: Operation::DeleteObject,
+            bucket: bucket.to_string(),
+            key: obj.key.clone(),
+            source: None,
+        };
+        if !authorized(&state, who, &one).await {
+            errors.push(DeleteError {
+                key: obj.key,
+                code: "AccessDenied".into(),
+                message: "Access Denied".into(),
             });
             continue;
         }
@@ -501,7 +460,7 @@ async fn delete_multiple_objects(state: S3AppState, bucket: &str, body: Bytes) -
 }
 
 async fn get_bucket_policy(state: S3AppState, bucket: &str) -> Response {
-    let path = format!("/{bucket}/.s3_bucket_policy");
+    let path = policy_path(bucket);
     match state.client.get_file_content(&path).await {
         Ok(data) => {
             if serde_json::from_slice::<serde_json::Value>(&data).is_err() {
@@ -522,30 +481,18 @@ async fn put_bucket_policy(state: S3AppState, bucket: &str, body: Bytes) -> Resp
     if serde_json::from_slice::<BucketPolicyDocument>(&body).is_err() {
         return xml_response(
             StatusCode::BAD_REQUEST,
-            "<Error><Code>MalformedPolicy</Code><Message>Bucket policy must be valid JSON</Message></Error>".to_string(),
+            "<Error><Code>MalformedPolicy</Code><Message>The policy is not valid JSON, or has something that is not supported</Message></Error>".to_string(),
         );
     }
-    let path = format!("/{bucket}/.s3_bucket_policy");
-    match state
-        .client
-        .create_file_from_buffer(body.to_vec(), &path)
-        .await
-    {
-        Ok(_) => empty_response(StatusCode::NO_CONTENT),
-        Err(e) => {
-            tracing::error!("Failed to write bucket policy: {}", e);
-            xml_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "<Error><Code>InternalError</Code><Message>Failed to store bucket policy</Message></Error>".to_string(),
-            )
-        }
-    }
+    objects::put_setting(&state, bucket, &policy_path(bucket), body.to_vec()).await
 }
 
 async fn delete_bucket_policy(state: S3AppState, bucket: &str) -> Response {
-    let path = format!("/{bucket}/.s3_bucket_policy");
-    let _ = state.client.delete_file(&path).await;
-    empty_response(StatusCode::NO_CONTENT)
+    objects::delete_setting(&state, bucket, &policy_path(bucket)).await
+}
+
+pub fn policy_path(bucket: &str) -> String {
+    format!("/{bucket}/.s3_bucket_policy")
 }
 
 fn bucket_policy_not_found(bucket: &str) -> Response {
@@ -807,28 +754,5 @@ mod tests {
             .await
             .unwrap();
         assert!(String::from_utf8_lossy(&body).contains("EntityTooLarge"));
-    }
-
-    #[test]
-    fn test_only_object_and_part_puts_are_streamed() {
-        use super::{upload, S3Query, Upload};
-        use axum::http::{HeaderMap, Method};
-        let query = |q: &str| -> S3Query { serde_urlencoded::from_str(q).unwrap() };
-        let none = HeaderMap::new();
-        let mut copy = HeaderMap::new();
-        copy.insert("x-amz-copy-source", "/b/src".parse().unwrap());
-        assert!(matches!(
-            upload(&Method::PUT, "k", &query(""), &none),
-            Some(Upload::Object)
-        ));
-        assert!(matches!(
-            upload(&Method::PUT, "k", &query("uploadId=u&partNumber=3"), &none),
-            Some(Upload::Part(id, 3)) if id == "u"
-        ));
-        assert!(upload(&Method::PUT, "k", &query(""), &copy).is_none());
-        assert!(upload(&Method::PUT, "k", &query("uploadId=u&partNumber=3"), &copy).is_none());
-        assert!(upload(&Method::PUT, "k", &query("tagging"), &none).is_none());
-        assert!(upload(&Method::PUT, "", &query("policy"), &none).is_none());
-        assert!(upload(&Method::POST, "k", &query("uploadId=u"), &none).is_none());
     }
 }

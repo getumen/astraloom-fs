@@ -10,3 +10,5 @@ Dockerfile
 *.txt
 /tmp/
 certs/
+.env
+.env.*

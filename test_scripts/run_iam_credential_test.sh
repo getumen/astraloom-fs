@@ -1,44 +1,59 @@
 #!/bin/bash
+# S3 authentication and authorization against a real cluster: what the gateway
+# needs to start, access keys with rights per bucket, OIDC, STS
+# (AssumeRoleWithWebIdentity), role and bucket policies, and what a signature
+# has to cover. See iam_credential_test.py and s3_keys_test.py.
 set -e
 source "$(dirname "$0")/lib/tls.sh"
-
-# Functional tests of S3 authentication and authorization: OIDC, STS
-# (AssumeRoleWithWebIdentity), SigV4 with temporary credentials and the
-# policy engine. See test_scripts/iam_credential_test.py.
-#
-# Requires:
-#   - Python 3.8+ with test_scripts/requirements.txt installed
-#   - cargo (the S3 gateway is built and started locally)
-#   - no Metaserver: SigV4, STS and policy evaluation run without a backend
-
 cd "$(dirname "$0")/.."
-SCRIPT_DIR="$(pwd)"
+source test_scripts/lib/common.sh
 
-# Kill any stale processes on the ports used by this test (mock OIDC: 18080, S3: 19000 and 19001)
-source "$SCRIPT_DIR/test_scripts/lib/common.sh"
-for _port in 18080 19000 19001; do free_port $_port; done
-
-echo "========================================"
-echo " S3 authentication and authorization tests"
-echo "========================================"
-echo ""
-
-# 1. Check Python dependencies
-echo "[PREP] Checking Python dependencies..."
 python3 -c "import jwt; import cryptography" || {
     echo "Error: pyjwt/cryptography not installed. Run: pip install -r test_scripts/requirements.txt"
     exit 1
 }
+free_port 18080 # the mock OIDC provider
 
-# 2. Build
-echo "[PREP] Building project..."
-cargo build -p s3-server
+S3_TEST_DIR="$(mktemp -d)"
+STS_SIGNING_KEY="$(openssl rand -hex 32)"
+export S3_TEST_DIR STS_SIGNING_KEY OIDC_ISSUER_URL="http://host.docker.internal:18080"
+python3 test_scripts/iam_credential_test.py --write-config "$S3_TEST_DIR"
+COMPOSE="docker compose -f docker-compose.yml -f test_scripts/compose/s3-iam.override.yml"
 
-# 3. Run tests
-echo ""
-echo "[RUN] Starting functional tests..."
-echo ""
-python3 test_scripts/iam_credential_test.py
-EXIT_CODE=$?
+cleanup() {
+    $COMPOSE down -v >/dev/null 2>&1 || true
+    rm -rf "$S3_TEST_DIR"
+}
+trap cleanup EXIT
+$COMPOSE down -v >/dev/null 2>&1 || true
 
-exit $EXIT_CODE
+# The gateway does not start with settings that would let in more, or fewer,
+# than was meant: $1 is in its last words, the rest are its settings.
+refuses() {
+    local want=$1 out rc=0
+    shift
+    out=$(timeout 30 docker compose run --rm --no-deps -T "$@" s3-server 2>&1) || rc=$?
+    if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ] || ! grep -q "$want" <<<"$out"; then
+        echo "FAIL: expected the gateway to refuse to start ($want), got $rc:"
+        tail -5 <<<"$out"
+        failed=1
+    else
+        echo "✓ The gateway does not start: $want"
+    fi
+}
+failed=
+refuses "set S3_ACCESS_KEY" -e S3_ACCESS_KEY= -e S3_SECRET_KEY=
+refuses "belong together" -e S3_SECRET_KEY=
+refuses "has to be true or false" -e S3_AUTH_ENABLED=no
+refuses "S3_KEYS_FILE" -e S3_KEYS_FILE=/none
+refuses "IAM_CONFIG_PATH" -e IAM_CONFIG_PATH=/none
+refuses "STS_SIGNING_KEY" -e STS_SIGNING_KEY=short
+
+$COMPOSE up -d --no-build
+wait_s3_ready
+wait_default_cluster
+if ! python3 test_scripts/iam_credential_test.py; then
+    $COMPOSE logs --tail 60 s3-server
+    exit 1
+fi
+[ -z "$failed" ]

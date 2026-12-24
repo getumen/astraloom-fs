@@ -311,8 +311,12 @@ services:
       - AUDIT_HMAC_SECRET=chaos_test_audit_secret_key_16bytes
       # Required (64 hex chars): the gateway encrypts every object and does not
       # start without it. Generate one with `openssl rand -hex 32`; the test
-      # scripts do so themselves (test_scripts/lib/sse.sh).
+      # scripts do so themselves (test_scripts/lib/gateway.sh).
       - SSE_MASTER_KEY=${SSE_MASTER_KEY:?set SSE_MASTER_KEY to 64 hex chars, e.g. export SSE_MASTER_KEY=$(openssl rand -hex 32)}
+      # Required: the key pair that may do everything (S3_COMPATIBILITY.md has how to
+      # make keys for single buckets). There is no default.
+      - S3_ACCESS_KEY=${S3_ACCESS_KEY:?set S3_ACCESS_KEY, e.g. export S3_ACCESS_KEY=admin}
+      - S3_SECRET_KEY=${S3_SECRET_KEY:?set S3_SECRET_KEY, e.g. export S3_SECRET_KEY=$(openssl rand -hex 20)}
       - S3_BLOCK_SIZE_BYTES=${S3_BLOCK_SIZE_BYTES:-}
     ports:
       - "9000:9000"

@@ -127,9 +127,11 @@ services:
       - OIDC_CLIENT_ID=test-client
       - STS_SIGNING_KEY=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff
       - IAM_CONFIG_PATH=/app/iam_config.json
-      - S3_ACCESS_KEY=admin
-      - S3_SECRET_KEY=adminsecret12345
       - AUDIT_HMAC_SECRET=spark_oidc_audit_secret_key_16bytes
+      # From test_scripts/lib/gateway.sh.
+      - SSE_MASTER_KEY=${SSE_MASTER_KEY:?}
+      - S3_ACCESS_KEY=${S3_ACCESS_KEY:?}
+      - S3_SECRET_KEY=${S3_SECRET_KEY:?}
     volumes:
       - ../../certs:/certs:ro
       - ./iam_config.json:/app/iam_config.json:ro
@@ -182,9 +184,6 @@ services:
       - spark-master
       - spark-worker
       - s3-server
-    environment:
-      - AWS_ACCESS_KEY_ID=dummy
-      - AWS_SECRET_ACCESS_KEY=dummy
     networks:
       - spark-s3-net
     entrypoint: [ "sleep", "infinity" ]

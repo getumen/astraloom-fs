@@ -1,17 +1,15 @@
-use crate::auth::policy::{matches_wildcard, ActionValue, ResourceValue};
+use crate::auth::pattern::{glob, verdict, Effect, Verdict};
+use crate::auth::policy::{ActionValue, ResourceValue};
 use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PolicyResult {
-    Allow,
-    ExplicitDeny,
-    NotApplicable,
-}
 
 /// S3 Bucket Policy JSON document.
 /// Stored at /{bucket}/.s3_bucket_policy in DFS.
+/// What it says and this gateway does not know, e.g. a condition, is refused.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BucketPolicyDocument {
+    #[serde(rename = "Id", skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     #[serde(rename = "Version")]
     pub version: String,
     #[serde(rename = "Statement")]
@@ -19,9 +17,12 @@ pub struct BucketPolicyDocument {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BucketStatement {
+    #[serde(rename = "Sid", skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
     #[serde(rename = "Effect")]
-    pub effect: String,
+    pub effect: Effect,
     #[serde(rename = "Principal")]
     pub principal: PrincipalValue,
     #[serde(rename = "Action")]
@@ -47,7 +48,7 @@ impl serde::Serialize for PrincipalValue {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum AwsPrincipal {
     Single(String),
     Map {
@@ -87,26 +88,20 @@ impl PrincipalValue {
                 if s == "*" {
                     return true;
                 }
-                principal_arn
-                    .map(|p| matches_wildcard(s, p))
-                    .unwrap_or(false)
+                principal_arn.map(|p| glob(s, p)).unwrap_or(false)
             }
             PrincipalValue::Aws(AwsPrincipal::Map { aws }) => match aws {
                 StringOrVec::Single(s) => {
                     if s == "*" {
                         return true;
                     }
-                    principal_arn
-                        .map(|p| matches_wildcard(s, p))
-                        .unwrap_or(false)
+                    principal_arn.map(|p| glob(s, p)).unwrap_or(false)
                 }
                 StringOrVec::Multiple(v) => v.iter().any(|s| {
                     if s == "*" {
                         return true;
                     }
-                    principal_arn
-                        .map(|p| matches_wildcard(s, p))
-                        .unwrap_or(false)
+                    principal_arn.map(|p| glob(s, p)).unwrap_or(false)
                 }),
             },
         }
@@ -123,46 +118,14 @@ impl BucketPolicyEvaluator {
     }
 
     /// Evaluate whether `principal_arn` (None = unauthenticated) can perform `action` on `resource`.
-    /// Returns ExplicitDeny if any Deny statement matches, Allow if any Allow matches, NotApplicable otherwise.
-    pub fn evaluate(
-        &self,
-        principal_arn: Option<&str>,
-        action: &str,
-        resource: &str,
-    ) -> PolicyResult {
-        let mut allow = false;
-
-        for stmt in &self.policy.statements {
-            // 1. Principal match
-            if !stmt.principal.matches(principal_arn) {
-                continue;
-            }
-
-            // 2. Action match
-            if !stmt.actions.contains(action) {
-                continue;
-            }
-
-            // 3. Resource match
-            if let Some(resources) = &stmt.resources {
-                if !resources.contains(resource) {
-                    continue;
-                }
-            }
-
-            // 4. Effect — Deny always wins immediately
-            if stmt.effect == "Deny" {
-                return PolicyResult::ExplicitDeny;
-            } else if stmt.effect == "Allow" {
-                allow = true;
-            }
-        }
-
-        if allow {
-            PolicyResult::Allow
-        } else {
-            PolicyResult::NotApplicable
-        }
+    pub fn evaluate(&self, principal_arn: Option<&str>, action: &str, resource: &str) -> Verdict {
+        let applying = self.policy.statements.iter().filter(|s| {
+            let resources = s.resources.as_ref();
+            s.principal.matches(principal_arn)
+                && s.actions.contains(action)
+                && resources.is_none_or(|r| r.contains(resource))
+        });
+        verdict(applying.map(|s| s.effect))
     }
 }
 
@@ -182,9 +145,14 @@ mod tests {
             PrincipalValue::Aws(AwsPrincipal::Single(principal.to_string()))
         };
         BucketPolicyDocument {
+            id: None,
             version: "2012-10-17".to_string(),
             statements: vec![BucketStatement {
-                effect: effect.to_string(),
+                sid: None,
+                effect: match effect {
+                    "Deny" => Effect::Deny,
+                    _ => Effect::Allow,
+                },
                 principal: principal_val,
                 actions: ActionValue::Single(action.to_string()),
                 resources: Some(ResourceValue::Single(resource.to_string())),
@@ -198,7 +166,7 @@ mod tests {
         let evaluator = BucketPolicyEvaluator::new(policy);
         assert_eq!(
             evaluator.evaluate(None, "s3:GetObject", "arn:dfs:s3:::mybucket/key"),
-            PolicyResult::Allow
+            Verdict::Allowed
         );
     }
 
@@ -208,7 +176,7 @@ mod tests {
         let evaluator = BucketPolicyEvaluator::new(policy);
         assert_eq!(
             evaluator.evaluate(None, "s3:DeleteObject", "arn:dfs:s3:::mybucket/key"),
-            PolicyResult::ExplicitDeny
+            Verdict::Denied
         );
     }
 
@@ -227,7 +195,7 @@ mod tests {
                 "s3:GetObject",
                 "arn:dfs:s3:::mybucket/key"
             ),
-            PolicyResult::Allow
+            Verdict::Allowed
         );
         assert_eq!(
             evaluator.evaluate(
@@ -235,7 +203,7 @@ mod tests {
                 "s3:GetObject",
                 "arn:dfs:s3:::mybucket/key"
             ),
-            PolicyResult::NotApplicable
+            Verdict::None
         );
     }
 
@@ -245,7 +213,7 @@ mod tests {
         let evaluator = BucketPolicyEvaluator::new(policy);
         assert_eq!(
             evaluator.evaluate(None, "s3:GetObject", "arn:dfs:s3:::mybucket/key"),
-            PolicyResult::NotApplicable
+            Verdict::None
         );
     }
 
@@ -265,5 +233,26 @@ mod tests {
         let back = serde_json::to_string(&doc).unwrap();
         let doc2: BucketPolicyDocument = serde_json::from_str(&back).unwrap();
         assert_eq!(doc2.statements.len(), 1);
+    }
+
+    #[test]
+    fn a_policy_that_is_not_understood_is_refused() {
+        let parses = |statement: &str| {
+            let json = format!(
+                r#"{{"Version": "2012-10-17", "Statement": [{{"Action": "s3:*",
+                    "Resource": "*", {statement}}}]}}"#
+            );
+            serde_json::from_str::<BucketPolicyDocument>(&json).is_ok()
+        };
+        assert!(parses(r#""Effect": "Deny", "Principal": "*", "Sid": "x""#));
+        assert!(!parses(r#""Effect": "deny", "Principal": "*""#));
+        assert!(!parses(
+            r#""Effect": "Deny", "Principal": "*", "Condition": {}"#
+        ));
+        assert!(!parses(
+            r#""Effect": "Deny", "Principal": "*", "NotAction": "s3:GetObject""#
+        ));
+        let two = r#""Effect": "Deny", "Principal": {"AWS": "*", "Service": "x"}"#;
+        assert!(!parses(two));
     }
 }

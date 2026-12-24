@@ -225,6 +225,18 @@ pub async fn handle_sts(
         }
     };
 
+    let duration = params.duration_seconds.unwrap_or(DEFAULT_SESSION_SECS);
+    if !(1..=MAX_SESSION_SECS).contains(&duration) {
+        IAM_STS_REQUESTS
+            .with_label_values(&["failure", "invalid_duration"])
+            .inc();
+        return sts_error(
+            StatusCode::BAD_REQUEST,
+            "ValidationError",
+            "DurationSeconds has to be at most 43200.",
+        );
+    }
+
     // 1. Validate OIDC Token
     let claims = match oidc.validate_token(web_identity_token).await {
         Ok(c) => {
@@ -273,7 +285,6 @@ pub async fn handle_sts(
     }
 
     // 3. Generate Temporary Credentials
-    let duration = params.duration_seconds.unwrap_or(3600);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -296,6 +307,7 @@ pub async fn handle_sts(
     .to_uppercase();
 
     let session_data = StsSessionData {
+        access_key: access_key_id.clone(),
         role_arn: role_arn.clone(),
         temp_secret_key: temp_secret_key.clone(),
         expiration: expiration_ts,
@@ -393,6 +405,10 @@ pub async fn handle_sts(
         }
     }
 }
+
+/// How long a session lasts. It cannot be ended before.
+const DEFAULT_SESSION_SECS: u64 = 3600;
+const MAX_SESSION_SECS: u64 = 12 * 3600;
 
 fn sts_error(status: StatusCode, code: &str, message: &str) -> Response {
     let xml = format!(

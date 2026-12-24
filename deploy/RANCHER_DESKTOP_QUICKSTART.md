@@ -22,7 +22,10 @@ for role in master config chunkserver client; do
     --from-file=ca.crt=certs/ca.crt --from-file=tls.crt=certs/$role.crt --from-file=tls.key=certs/$role.key
 done
 
+S3_SECRET_KEY=$(openssl rand -hex 20) SSE_MASTER_KEY=$(openssl rand -hex 32)   # keep both
 helm install rust-hadoop ./deploy/helm/rust-hadoop \
+  --set s3server.auth.accessKey=admin --set s3server.auth.secretKey=$S3_SECRET_KEY \
+  --set s3server.sse.masterKey=$SSE_MASTER_KEY \
   --set monitoring.enabled=false \
   --set configserver.storage.storageClassName=local-path \
   --set metaserver.storage.storageClassName=local-path \
@@ -54,10 +57,10 @@ rust-hadoop-s3server-<hash>           1/1     Running
 kubectl port-forward svc/rust-hadoop-s3server 9000:9000
 ```
 
-In another terminal (the gateway does not check signatures by default, but the AWS CLI needs some credentials):
+In another terminal, with the `S3_SECRET_KEY` of the installation:
 
 ```bash
-export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1
+export AWS_ACCESS_KEY_ID=admin AWS_SECRET_ACCESS_KEY=$S3_SECRET_KEY AWS_DEFAULT_REGION=us-east-1
 echo "hello" > hello.txt
 aws --endpoint-url http://localhost:9000 s3 mb s3://test-bucket
 aws --endpoint-url http://localhost:9000 s3 cp hello.txt s3://test-bucket/
