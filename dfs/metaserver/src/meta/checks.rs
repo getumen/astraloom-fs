@@ -106,6 +106,12 @@ pub const INVALID_PART: &str = "INVALID_PART";
 
 /// Prefix of the error for a ComposeFile whose attributes_from write is gone.
 pub const NO_SUCH_UPLOAD: &str = "NO_SUCH_UPLOAD";
+/// The answer to a file of more blocks than `MAX_BLOCKS`.
+pub const TOO_MANY_BLOCKS: &str = "TOO_MANY_BLOCKS";
+/// The most blocks of a file. They are in one record, which is read and
+/// written as a whole and has to fit in a message between Masters. The largest
+/// S3 object, 5 TiB, has 81,920 blocks of 64 MiB.
+pub const MAX_BLOCKS: usize = 100_000;
 
 /// Prefix of the error for a write whose container (S3: the bucket's
 /// marker) does not exist when it is published.

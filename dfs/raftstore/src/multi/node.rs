@@ -65,6 +65,8 @@ pub struct RangeStatus {
 #[derive(Clone)]
 pub struct MultiNode {
     requests: SyncSender<Request>,
+    /// Closed when the thread ends, also by a panic.
+    running: tokio::sync::watch::Receiver<()>,
     _thread: Arc<StopOnDrop>,
 }
 
@@ -91,9 +93,11 @@ impl MultiNode {
     /// Runs `raft`, whose ranges are open.
     pub fn start(raft: MultiRaft, transport: impl Transport) -> Result<Self> {
         let (requests, inbox) = sync_channel(INBOX);
+        let (alive, running) = tokio::sync::watch::channel(());
         let thread = std::thread::Builder::new()
             .name(format!("raft-node-{}", raft.id))
             .spawn(move || {
+                let _alive = alive;
                 let id = raft.id;
                 if let Err(e) = Runner::new(raft, transport).run(inbox) {
                     // Its memory may be ahead of its disk: it must not go on.
@@ -107,7 +111,15 @@ impl MultiNode {
                 thread: std::sync::Mutex::new(Some(thread)),
             }),
             requests,
+            running,
         })
+    }
+
+    /// Waits until the node has stopped by itself: after a fault it does
+    /// nothing any more, and answers nobody.
+    pub async fn ended(&self) {
+        let mut running = self.running.clone();
+        while running.changed().await.is_ok() {}
     }
 
     /// Takes messages from other nodes, unless there are too many already.

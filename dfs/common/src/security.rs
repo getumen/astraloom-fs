@@ -195,14 +195,14 @@ impl fmt::Debug for ClusterTls {
     }
 }
 
-/// Installs ring as the process's rustls provider. Every binary calls it
+/// Installs aws-lc-rs as the process's rustls provider. Every binary calls it
 /// first.
 pub fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// How often [`ClusterTls::spawn_reloader`] reads the files again.
@@ -1074,7 +1074,7 @@ pub mod test_certs {
     impl TestPki {
         pub fn new() -> Self {
             // tonic's TLS needs a process-wide provider, as the binaries install.
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             let ca_key = KeyPair::generate().expect("key");
             let mut params = CertificateParams::new(Vec::<String>::new()).expect("params");
             params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);

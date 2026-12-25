@@ -57,7 +57,7 @@ Encryption (`dfs/s3_server/src/sealed.rs`): each write (an object, or a part) ha
 | Presigned URLs | yes | signed URLs | SigV4 query authentication |
 | STS / identity federation | yes | yes | `AssumeRoleWithWebIdentity` (OIDC) |
 | Bucket policies | yes | IAM | yes |
-| Object size | 5 TiB; 5 GiB per PUT or part | 5 TiB | 5 GiB per PUT or part (`EntityTooLarge` above), stored as blocks of at most 64 MiB; up to 10,000 parts |
+| Object size | 5 TiB; 5 GiB per PUT or part | 5 TiB | 5 GiB per PUT or part (`EntityTooLarge` above), stored as blocks of at most 64 MiB; up to 10,000 parts and 100,000 blocks |
 
 ## Known gaps
 

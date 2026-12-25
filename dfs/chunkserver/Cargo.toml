@@ -26,7 +26,7 @@ reed-solomon-erasure = "6.0"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 # Removed tonic-prost
 uuid = { version = "1.11", features = ["v4"] }
-rustls = { version = "0.23", features = ["ring"] }
+rustls = { version = "0.23", features = ["aws_lc_rs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1.0"

@@ -220,6 +220,80 @@ fn a_refused_write_changes_nothing_and_stays_refused() {
 /// The arrays hold the keys that parts are encrypted with: a version without
 /// them could not be read.
 #[test]
+fn a_file_has_a_limit_of_blocks() {
+    let mut s = Store::default();
+    // Two parts with just as many blocks together as a file may have.
+    for (name, blocks) in [("part1", MAX_BLOCKS - 1), ("part2", 1)] {
+        put_sealed(&mut s, name, blocks);
+    }
+    let compose = |s: &mut Store, writer: &str| {
+        let part = |name: &str| crate::dfs::ComposePart {
+            writer_id_prefix: name.into(),
+            etag_md5: "e".into(),
+        };
+        let request = ComposeFileRequest {
+            path: "/f".into(),
+            writer_id: writer.into(),
+            parts: vec![part("part1"), part("part2")],
+            ..Default::default()
+        };
+        s.run("/f", Op::Compose(Box::new(request)))
+    };
+    compose(&mut s, "fits").unwrap();
+    assert_eq!(s.file("/f").unwrap().blocks.len(), MAX_BLOCKS);
+
+    // One more is refused, and the file stays as it was.
+    for (name, blocks) in [("part1", MAX_BLOCKS), ("part2", 1)] {
+        put_sealed(&mut s, name, blocks);
+    }
+    let refused = compose(&mut s, "too long").unwrap_err();
+    assert!(refused.starts_with(TOO_MANY_BLOCKS), "{refused}");
+    assert_eq!(s.file("/f").unwrap().writer_id, "fits");
+}
+
+#[test]
+fn no_block_is_given_to_a_file_that_has_the_most() {
+    let mut s = Store::default();
+    put_write(&mut s, "w", MAX_BLOCKS - 1, false);
+    let allocate = |s: &mut Store, block: &str| {
+        s.run(
+            "/f",
+            Op::Allocate {
+                writer_id: "w".into(),
+                block_id: block.into(),
+                locations: vec!["cs1".into()],
+            },
+        )
+    };
+    allocate(&mut s, "last").unwrap();
+    let refused = allocate(&mut s, "one more").unwrap_err();
+    assert!(refused.starts_with(TOO_MANY_BLOCKS), "{refused}");
+}
+
+/// Stages a write of `/f` that has `blocks` blocks already.
+fn put_write(s: &mut Store, writer: &str, blocks: usize, sealed: bool) {
+    let block = |n| BlockInfo {
+        block_id: format!("{writer}-{n}"),
+        ..Default::default()
+    };
+    let write = FileMetadata {
+        path: "/f".into(),
+        writer_id: writer.into(),
+        blocks: (0..blocks).map(block).collect(),
+        etag_md5: "e".into(),
+        sealed,
+        ..Default::default()
+    };
+    let mut batch = WriteBatch::default();
+    put_staged(&mut batch, &write);
+    s.kv.apply(batch);
+}
+
+fn put_sealed(s: &mut Store, writer: &str, blocks: usize) {
+    put_write(s, writer, blocks, true);
+}
+
+#[test]
 fn a_composition_is_refused_if_the_attributes_of_a_part_cannot_be_joined() {
     for (keys, joined) in [("[1]", Some("[1]")), ("1", None)] {
         let mut s = Store::default();

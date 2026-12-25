@@ -52,6 +52,26 @@ pub async fn os_signal() {
     }
 }
 
+/// Runs what the process is of no use without, for as long as it runs. Without
+/// this a task that panics ends unnoticed, and the process seems healthy; it
+/// ends here, so that it is started again.
+pub fn spawn_vital<F>(name: &'static str, vital: F)
+where
+    F: Future + Send + 'static,
+    F::Output: std::fmt::Debug + Send + 'static,
+{
+    let task = tokio::spawn(vital);
+    tokio::spawn(async move {
+        let ended = task.await;
+        // The runtime ends with the process.
+        if ended.as_ref().is_err_and(|e| e.is_cancelled()) {
+            return;
+        }
+        tracing::error!("{name} has ended, and so does this process: {ended:?}");
+        std::process::exit(1);
+    });
+}
+
 /// Runs `serve`, which is given the future that completes when a signal
 /// arrives and must stop accepting new work when it does.
 pub async fn run_until_shutdown<F, Fut, E>(drain: Duration, serve: F) -> Result<(), E>

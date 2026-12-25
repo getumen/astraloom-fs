@@ -20,7 +20,8 @@ use crate::dfs::{BlockInfo, BlockReport, ComposeFileRequest, FileMetadata, Write
 use anyhow::{Context as _, Result};
 use checks::{
     check_precondition, fill_reports, reports_every_block, BAD_BLOCK_REPORTS, INVALID_PART,
-    NO_SUCH_UPLOAD, PATH_LOCKED_ERROR, PRECONDITION_FAILED, STALE_REQUEST,
+    MAX_BLOCKS, NO_SUCH_UPLOAD, PATH_LOCKED_ERROR, PRECONDITION_FAILED, STALE_REQUEST,
+    TOO_MANY_BLOCKS,
 };
 use prost::Message;
 use raftstore::kv::{update, Key, Kv, KvError, Latches, View, WriteBatch};
@@ -495,6 +496,9 @@ fn execute(reader: &Reader<impl View>, path: &str, op: Op, now_ms: u64) -> Execu
             let Some(mut write) = reader.staged(path, &writer_id)? else {
                 return no_write(&writer_id);
             };
+            if write.blocks.len() >= MAX_BLOCKS {
+                return Ok(Err(too_many_blocks()));
+            }
             write.blocks.push(BlockInfo {
                 block_id: block_id.clone(),
                 locations: locations.clone(),
@@ -758,6 +762,9 @@ fn compose(
         }
         attributes.insert(name.clone(), format!("[{}]", items.join(",")));
     }
+    if parts.iter().map(|p| p.blocks.len()).sum::<usize>() > MAX_BLOCKS {
+        return Ok(Err(too_many_blocks()));
+    }
     let version = FileMetadata {
         path: path.to_string(),
         writer_id: request.writer_id,
@@ -779,6 +786,10 @@ fn compose(
         &consumed,
         now_ms,
     )
+}
+
+fn too_many_blocks() -> String {
+    format!("{TOO_MANY_BLOCKS}: a file has at most {MAX_BLOCKS} blocks")
 }
 
 /// Puts `ec_block` in place of the replicated block `block_id`, if the version

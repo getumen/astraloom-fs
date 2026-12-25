@@ -11,6 +11,7 @@ use super::*;
 use crate::dfs::master_service_server::MasterServiceServer;
 use axum::{body::Bytes, extract::State, http::StatusCode, routing, Json};
 use dfs_common::security::{ClusterTls, HttpAccess, Role};
+use dfs_common::shutdown::spawn_vital;
 use raftstore::multi::node::{decode_messages, HttpTransport, MultiNode};
 use raftstore::multi::{MultiRaft, NodeId};
 use raftstore::range_disk::Bounds;
@@ -157,11 +158,9 @@ pub async fn run(args: Args) -> Result<()> {
         .layer(axum::extract::DefaultBodyLimit::max(MAX_MESSAGE))
         .with_state(web.clone());
     let (tls, addr) = (args.tls.clone(), args.http);
-    tokio::spawn(async move {
-        let served = tls.bind_https(addr, app, HttpAccess::MASTER).await;
-        // Without it this node is cut off from the others.
-        tracing::error!("The HTTPS server has ended: {served:?}");
-        std::process::exit(1);
+    // Without it this node is cut off from the others.
+    spawn_vital("The HTTPS server", async move {
+        tls.bind_https(addr, app, HttpAccess::MASTER).await
     });
 
     // With replicas on it, it is no new one, and this node may be needed for a
@@ -175,6 +174,10 @@ pub async fn run(args: Args) -> Result<()> {
     }
     let raft = hosted(&args, db)?;
     let node = MultiNode::start(raft, transport)?;
+    {
+        let node = node.clone();
+        spawn_vital("The Raft node", async move { node.ended().await });
+    }
     let local = Local::new(Arc::new(node.clone()));
 
     let steps = Arc::new(Steps {
@@ -193,7 +196,9 @@ pub async fn run(args: Args) -> Result<()> {
     let _ = web.running.set(running);
     {
         let (keeper, node, steps) = (keeper.clone(), node.clone(), steps.clone());
-        tokio::spawn(async move { keeper.run(&node, &*steps, &steps.local.load).await });
+        spawn_vital("The keeper of blocks", async move {
+            keeper.run(&node, &*steps, &steps.local.load).await
+        });
     }
     let placement = Placement {
         id: args.id,
@@ -207,7 +212,9 @@ pub async fn run(args: Args) -> Result<()> {
     };
     {
         let (node, steps) = (node.clone(), steps.clone());
-        tokio::spawn(async move { placement.run(&node, &*steps, &contacts).await });
+        spawn_vital("The placement of ranges", async move {
+            placement.run(&node, &*steps, &contacts).await
+        });
     }
 
     let service = Service {

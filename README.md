@@ -118,6 +118,7 @@ Spark and Hadoop (S3A): set `fs.s3a.endpoint=http://<host>:9000` and `fs.s3a.pat
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo audit # known vulnerabilities in the dependencies (cargo install cargo-audit --locked)
 ```
 
 The Docker integration suite runs every `test_scripts/*.sh` in order, each against a fresh Compose cluster. It needs docker, jq, nc, openssl, the AWS CLI and some Python packages, and checks for them first:

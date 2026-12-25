@@ -10,6 +10,7 @@ use dfs_chunkserver::chunkserver::{MyChunkServer, MAX_GRPC_MESSAGE_SIZE};
 use dfs_chunkserver::dfs::chunk_server_service_server::ChunkServerServiceServer;
 use dfs_chunkserver::heartbeat::Heartbeats;
 use dfs_common::security::{ClusterTls, HttpAccess, Role as PeerRole, TlsArgs};
+use dfs_common::shutdown::spawn_vital;
 use prometheus::{Encoder, Gauge, Registry, TextEncoder};
 use std::path::PathBuf;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -79,7 +80,7 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     tracing_subscriber::registry()
         .with(
@@ -116,12 +117,11 @@ async fn main() -> anyhow::Result<()> {
     let http_addr: std::net::SocketAddr = ([0, 0, 0, 0], args.http_port).into();
     let http_tls = tls.clone();
 
-    tokio::spawn(async move {
+    spawn_vital("The HTTPS server", async move {
         tracing::info!("HTTPS server listening on {}", http_addr);
         http_tls
             .bind_https(http_addr, app, HttpAccess::CHUNK_SERVER)
             .await
-            .unwrap();
     });
 
     // Start background scrubber
@@ -129,7 +129,7 @@ async fn main() -> anyhow::Result<()> {
     let server_for_scrubber = chunk_server.clone();
     let scrub_interval = std::time::Duration::from_secs(args.scrub_interval_secs);
     let scrub_rate = (args.scrub_mib_per_sec > 0).then(|| args.scrub_mib_per_sec * 1024 * 1024);
-    tokio::spawn(async move {
+    spawn_vital("The scrubber", async move {
         MyChunkServer::run_background_scrubber(
             server_for_scrubber,
             scrub_interval.min(std::time::Duration::from_secs(3600)),
@@ -139,7 +139,10 @@ async fn main() -> anyhow::Result<()> {
         .await;
     });
 
-    tokio::spawn(Heartbeats::new(chunk_server.clone(), args.rack_id.clone()).run());
+    spawn_vital(
+        "The heartbeats",
+        Heartbeats::new(chunk_server.clone(), args.rack_id.clone()).run(),
+    );
 
     tracing::info!("ChunkServer gRPC server listening on {}", addr);
 

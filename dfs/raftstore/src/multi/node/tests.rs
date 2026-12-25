@@ -205,3 +205,36 @@ async fn three_nodes_over_http_serve_split_and_restart() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+
+struct Faulty;
+
+impl Transport for Faulty {
+    fn send(&self, _: RangeMessage) {
+        panic!("as the test wants");
+    }
+}
+
+#[tokio::test]
+async fn a_node_that_a_fault_stops_is_seen_to_have_ended() {
+    let start = |members: &[NodeId]| {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open_default(dir.path()).unwrap();
+        let mut raft = MultiRaft::new(1, Arc::new(db), 1);
+        let all = Bounds {
+            start: vec![],
+            end: None,
+        };
+        raft.open(1, all, members).unwrap();
+        (MultiNode::start(raft, Faulty).unwrap(), dir)
+    };
+    // Alone it has nobody to send to, and goes on.
+    let (alone, _dir) = start(&[1]);
+    // It asks the others for votes, which fails.
+    let (faulty, _dir2) = start(&[1, 2, 3]);
+    let long = Duration::from_secs(30);
+    tokio::time::timeout(long, faulty.ended()).await.unwrap();
+    assert!(faulty.status().await.is_err());
+    let soon = Duration::from_millis(100);
+    assert!(tokio::time::timeout(soon, alone.ended()).await.is_err());
+    alone.status().await.unwrap();
+}

@@ -77,3 +77,11 @@ fn without_the_handler_sigterm_kills_the_request() {
     let _ = conn.read_to_string(&mut body);
     assert!(!body.ends_with("done"));
 }
+
+#[test]
+fn a_process_ends_with_a_vital_task_that_panics() {
+    let (mut child, _) = spawn(&["--panics"]);
+    let status = wait(&mut child, Duration::from_secs(4));
+    let _ = child.kill();
+    assert_eq!(status.expect("exited").code(), Some(1));
+}

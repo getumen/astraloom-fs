@@ -91,6 +91,13 @@ pub(crate) fn failure(e: &anyhow::Error, resource: &str) -> Response {
             "One or more of the specified parts could not be found.",
             resource,
         )
+    } else if msg.contains(dfs_metaserver_errors::TOO_MANY_BLOCKS) {
+        error(
+            StatusCode::BAD_REQUEST,
+            "EntityTooLarge",
+            "Your proposed upload exceeds the maximum allowed object size.",
+            resource,
+        )
     } else if msg.contains("File not found") {
         error(
             StatusCode::NOT_FOUND,
@@ -115,6 +122,7 @@ pub(crate) mod dfs_metaserver_errors {
     pub const INVALID_PART: &str = "INVALID_PART";
     pub const NO_SUCH_UPLOAD: &str = "NO_SUCH_UPLOAD";
     pub const NO_SUCH_CONTAINER: &str = "NO_SUCH_CONTAINER";
+    pub const TOO_MANY_BLOCKS: &str = "TOO_MANY_BLOCKS";
     pub const NOT_EMPTY: &str = "NOT_EMPTY";
 }
 
