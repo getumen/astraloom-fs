@@ -1,6 +1,6 @@
 ------------------------------ MODULE DiskState -------------------------------
 (* The state machine of one replica on disk, beside its Raft log
-   (dfs/raftstore: raft.rs, raft_kv.rs), over power failures.
+   (dfs/raftstore: raft.rs, multi.rs), over power failures.
 
    Raft's writes are synced. Applying an entry is not: it writes the entry's
    changes and the applied index, and after a power failure the log applies

@@ -1,7 +1,7 @@
 // Unit tests for Dynamic Membership Changes
 // Tests joint consensus, catch-up protocol, and configuration management
 
-use raftstore::raft::{CatchUpProgress, ClusterConfiguration, ConfigChangeState, ServerRole};
+use raftstore::raft::{CatchUpProgress, ClusterConfiguration, ConfigChangeState};
 use std::collections::{HashMap, HashSet};
 
 #[test]
@@ -200,15 +200,6 @@ fn test_catchup_progress_not_caught_up_if_behind() {
         !progress.is_caught_up(100),
         "Should not be caught up if match_index < commit_index"
     );
-}
-
-#[test]
-fn test_server_role_enum() {
-    let voting = ServerRole::Voting;
-    let non_voting = ServerRole::NonVoting;
-
-    assert_ne!(voting, non_voting);
-    assert_eq!(voting, ServerRole::Voting);
 }
 
 #[test]

@@ -171,8 +171,49 @@ pub fn address(node: NodeId) -> String {
     node.to_string()
 }
 
-struct Replica {
-    disk: Arc<RangeDisk>,
+/// What a replica needs of its disk beside the Raft log: its state, and how
+/// far that has applied the log. `RangeDisk` in the product; conformance.rs
+/// has one in memory, to run `Replica` through every interleaving.
+trait Disk: RaftStore {
+    fn descriptor(&self) -> Descriptor;
+    fn applied(&self) -> Result<usize>;
+    fn apply(&self, index: usize, batch: Option<&WriteBatch>) -> Result<()>;
+    fn apply_descriptor(&self, index: usize, descriptor: Descriptor) -> Result<()>;
+    fn apply_split(
+        &self,
+        entry: (usize, u64),
+        at: &[u8],
+        right: RangeId,
+        config: ClusterConfiguration,
+    ) -> Result<()>;
+}
+
+impl Disk for RangeDisk {
+    fn descriptor(&self) -> Descriptor {
+        RangeDisk::descriptor(self)
+    }
+    fn applied(&self) -> Result<usize> {
+        RangeDisk::applied(self)
+    }
+    fn apply(&self, index: usize, batch: Option<&WriteBatch>) -> Result<()> {
+        RangeDisk::apply(self, index, batch)
+    }
+    fn apply_descriptor(&self, index: usize, descriptor: Descriptor) -> Result<()> {
+        RangeDisk::apply_descriptor(self, index, descriptor)
+    }
+    fn apply_split(
+        &self,
+        entry: (usize, u64),
+        at: &[u8],
+        right: RangeId,
+        config: ClusterConfiguration,
+    ) -> Result<()> {
+        RangeDisk::apply_split(self, entry, at, right, config)
+    }
+}
+
+struct Replica<D = RangeDisk> {
+    disk: Arc<D>,
     core: RaftCore<RangeCommand>,
     applied: usize,
     /// When the election timer fires.
@@ -348,29 +389,8 @@ impl MultiRaft {
         let mut core = RaftCore::new(self.id, address(self.id), persisted, first);
         disk.resume(&mut core)
             .with_context(|| format!("range {range}"))?;
-        let replica = Replica {
-            applied: disk.applied()?,
-            disk: Arc::new(disk),
-            core,
-            election_at: self.now + self.rng.gen_range(ELECTION_TICKS),
-            hosted_at: self.now,
-            adding_since: 0,
-            asked_at: 0,
-            question: None,
-            confirmed: false,
-            removed_by: None,
-            merged_into: None,
-            frozen_since: None,
-            merge_asked: 0,
-            hand_to: None,
-            leader_contact: None,
-            leader_since: 0,
-            heard: HashMap::new(),
-            next_send: HashMap::new(),
-            in_flight: HashSet::new(),
-            proposals: BTreeMap::new(),
-            reads: vec![],
-        };
+        let election_at = self.now + self.rng.gen_range(ELECTION_TICKS);
+        let replica = Replica::new(Arc::new(disk), core, self.now, election_at)?;
         self.ranges.insert(range, replica);
         Ok(())
     }
@@ -621,15 +641,10 @@ impl MultiRaft {
                 Input::Read { id, range } => {
                     touched.insert(range);
                     match self.ranges.get_mut(&range) {
-                        Some(r) if r.core.role == Role::Leader => {
-                            let read = r.core.register_read();
-                            r.reads.push((read, id));
-                            // Its round has to be confirmed.
-                            r.next_send.clear();
-                        }
-                        other => out.push(Output::Read {
+                        Some(replica) => replica.read(id, &mut out),
+                        None => out.push(Output::Read {
                             id,
-                            result: Err(other.and_then(|r| r.hint())),
+                            result: Err(None),
                         }),
                     }
                 }
@@ -637,27 +652,17 @@ impl MultiRaft {
         }
         for (range, batches) in proposals {
             touched.insert(range);
-            let mut replica = self.ranges.get_mut(&range);
-            let (mut ids, mut commands) = (Vec::new(), Vec::new());
-            for (id, term, command) in batches {
-                // After the round's messages, which may have deposed it.
-                match &replica {
-                    Some(r) if r.core.leads_in(term) => {
-                        ids.push(id);
-                        commands.push(Command::App(command));
-                    }
-                    other => out.push(Output::Proposed {
-                        id,
-                        result: Err(Refusal::Raft(Rejection::NotLeader(
-                            other.as_ref().and_then(|r| r.hint()),
-                        ))),
-                    }),
+            match self.ranges.get_mut(&range) {
+                Some(replica) => {
+                    let store = replica.store(&self.db, &round);
+                    replica.propose(batches, &store, &mut out);
                 }
-            }
-            if let Some(replica) = replica.as_mut().filter(|_| !ids.is_empty()) {
-                let store = replica.store(&self.db, &round);
-                let indices = replica.core.append_commands(commands, &store);
-                replica.proposals.extend(indices.into_iter().zip(ids));
+                None => {
+                    for (id, ..) in batches {
+                        let result = Err(Refusal::Raft(Rejection::NotLeader(None)));
+                        out.push(Output::Proposed { id, result });
+                    }
+                }
             }
         }
         if ticks > 0 {
@@ -668,11 +673,8 @@ impl MultiRaft {
                 continue;
             }
             let store = replica.store(&self.db, &round);
-            if ticks > 0 {
-                replica.tick(&store, *range, self.now, &mut self.rng, &mut out)?;
-            }
-            replica.replicate(&store, *range, self.now, &mut out)?;
-            replica.hand_over(*range, self.now, &mut out);
+            let ticked = ticks > 0;
+            replica.advance(&store, *range, ticked, self.now, &mut self.rng, &mut out)?;
         }
 
         // Nothing has left the node yet.
@@ -1041,6 +1043,89 @@ impl Replica {
             round,
         }
     }
+}
+
+impl<D: Disk> Replica<D> {
+    fn new(disk: Arc<D>, core: RaftCore<RangeCommand>, now: u64, election_at: u64) -> Result<Self> {
+        Ok(Replica {
+            applied: disk.applied()?,
+            disk,
+            core,
+            election_at,
+            hosted_at: now,
+            adding_since: 0,
+            asked_at: 0,
+            question: None,
+            confirmed: false,
+            removed_by: None,
+            merged_into: None,
+            frozen_since: None,
+            merge_asked: 0,
+            hand_to: None,
+            leader_contact: None,
+            leader_since: 0,
+            heard: HashMap::new(),
+            next_send: HashMap::new(),
+            in_flight: HashSet::new(),
+            proposals: BTreeMap::new(),
+            reads: vec![],
+        })
+    }
+
+    /// `Input::Read`.
+    fn read(&mut self, id: u64, out: &mut Vec<Output>) {
+        if self.core.role != Role::Leader {
+            let result = Err(self.hint());
+            out.push(Output::Read { id, result });
+            return;
+        }
+        let read = self.core.register_read();
+        self.reads.push((read, id));
+        // Its round has to be confirmed.
+        self.next_send.clear();
+    }
+
+    /// The `Input::Propose`s of a round, one write to the log. Called after
+    /// the round's messages, which may have deposed this node.
+    fn propose(
+        &mut self,
+        batches: Vec<(u64, u64, RangeCommand)>,
+        store: &impl RaftStore,
+        out: &mut Vec<Output>,
+    ) {
+        let (mut ids, mut commands) = (Vec::new(), Vec::new());
+        for (id, term, command) in batches {
+            if self.core.leads_in(term) {
+                ids.push(id);
+                commands.push(Command::App(command));
+            } else {
+                let result = Err(Refusal::Raft(Rejection::NotLeader(self.hint())));
+                out.push(Output::Proposed { id, result });
+            }
+        }
+        if !ids.is_empty() {
+            let indices = self.core.append_commands(commands, store);
+            self.proposals.extend(indices.into_iter().zip(ids));
+        }
+    }
+
+    /// What follows the inputs of a round.
+    fn advance(
+        &mut self,
+        store: &impl RaftStore,
+        range: RangeId,
+        ticked: bool,
+        now: u64,
+        rng: &mut StdRng,
+        out: &mut Vec<Output>,
+    ) -> Result<()> {
+        if ticked {
+            self.tick(store, range, now, rng, out)?;
+        }
+        self.replicate(store, range, now, out)?;
+        self.hand_over(range, now, out);
+        Ok(())
+    }
 
     fn hint(&self) -> Option<String> {
         self.core.current_leader_address.clone()
@@ -1053,7 +1138,7 @@ impl Replica {
     /// Handles a message and its reply, if it has one.
     fn receive(
         &mut self,
-        store: &RoundStore,
+        store: &impl RaftStore,
         now: u64,
         rng: &mut StdRng,
         m: RangeMessage,
@@ -1273,7 +1358,7 @@ impl Replica {
 
     fn tick(
         &mut self,
-        store: &RoundStore,
+        store: &impl RaftStore,
         range: RangeId,
         now: u64,
         rng: &mut StdRng,
@@ -1351,7 +1436,7 @@ impl Replica {
     }
 
     /// Takes the next step to the members `wanted`, unless one is under way.
-    fn want_members(&mut self, wanted: &[NodeId], now: u64, store: &RoundStore) {
+    fn want_members(&mut self, wanted: &[NodeId], now: u64, store: &impl RaftStore) {
         if !self.may_change() {
             return;
         }
@@ -1569,7 +1654,7 @@ impl Replica {
     /// send again has come, and a heartbeat otherwise.
     fn replicate(
         &mut self,
-        store: &RoundStore,
+        store: &impl RaftStore,
         range: RangeId,
         now: u64,
         out: &mut Vec<Output>,
@@ -1787,5 +1872,7 @@ fn has_members(config: &ClusterConfiguration, wanted: &[NodeId]) -> bool {
 
 pub mod node;
 
+#[cfg(test)]
+mod conformance;
 #[cfg(test)]
 mod simulation;

@@ -1,71 +1,23 @@
-//! # Simple Raft Consensus Implementation
+//! # Raft
 //!
-//! Raft for any state machine ([`StateMachine`]): this crate knows nothing of
-//! files or shards, and must not depend on the crates that do.
+//! The decisions of a Raft node, for any log entry ([`Entry`]): this crate
+//! knows nothing of files or shards, and must not depend on the crates that
+//! do.
 //!
-//! ## Overview
-//!
-//! The implementation follows the Raft paper (Ongaro & Ousterhout, 2014) and includes:
-//!
-//! - **Leader Election**: Randomized election timeouts with majority voting,
-//!   and PreVote (`MultiRaft`)
-//! - **Log Replication**: Append-only log with strong consistency guarantees
-//! - **Persistence**: RocksDB-backed storage for term, vote, and log entries
-//! - **Snapshotting**: Automatic log compaction with state machine snapshots
-//! - **Membership Changes**: Single-server configuration changes
-//! - **ReadIndex**: Linearizable reads without log replication
-//!
-//! ## Architecture
-//!
-//! ```text
-//! ┌─────────────────────────────────────────────────────────────────┐
-//! │                         RaftNode                                │
-//! │  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────────────┐ │
-//! │  │  State   │  │   Log    │  │ RocksDB  │  │   HTTP Client    │ │
-//! │  │ Machine  │  │ Entries  │  │ Persist  │  │ (Peer Comm)      │ │
-//! │  └──────────┘  └──────────┘  └──────────┘  └──────────────────┘ │
-//! └─────────────────────────────────────────────────────────────────┘
-//! ```
-//!
-//! ## Key Types
-//!
-//! - [`RaftNode`]: The main Raft node implementation
-//! - [`Role`]: Node role (Follower, Candidate, Leader)
-//! - [`Command`]: Application commands to be replicated
-//! - [`Event`]: Events processed by the Raft event loop
-//! - [`RpcMessage`]: Raft RPC messages (RequestVote, AppendEntries, etc.)
+//! [`RaftCore`] follows the Raft paper (Ongaro & Ousterhout, 2014): elections
+//! with PreVote, log replication, commitment, ReadIndex, snapshots and
+//! membership changes with joint consensus. It does no networking and reads no
+//! clock. It writes through a [`RaftStore`] before it returns, and is driven by
+//! `MultiRaft` (multi.rs), which has the timers, the messages and the state.
 
-use crate::range_store::{RangeStore, ONLY_RANGE};
 use anyhow::{Context, Result};
-use rand::Rng;
 use rocksdb::DB;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
-use tokio::time::{Duration, Instant};
 
 /// What a log entry can carry.
 pub trait Entry: Clone + std::fmt::Debug + Serialize + DeserializeOwned + Send + 'static {}
 impl<T: Clone + std::fmt::Debug + Serialize + DeserializeOwned + Send + 'static> Entry for T {}
-
-/// The state machine a group replicates.
-pub trait StateMachine: Send + Sized + 'static {
-    type Command: Entry;
-
-    /// Applies a committed command. Every replica applies the same commands
-    /// in the same order, so the result must depend on nothing else.
-    fn apply(&mut self, command: &Self::Command);
-
-    /// The whole state, for `restore`.
-    fn snapshot(&self) -> Result<Vec<u8>>;
-
-    fn restore(data: &[u8]) -> Result<Self>;
-
-    /// This replica leads in `term`, or no longer leads (0). Local to the
-    /// replica: it must not change what is replicated.
-    fn set_leadership(&mut self, _term: u64) {}
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Role {
@@ -202,19 +154,6 @@ impl ClusterConfiguration {
         }
     }
 }
-
-/// Server role in the cluster
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ServerRole {
-    /// Voting member (participates in elections and quorum)
-    Voting,
-    /// Non-voting member (receives log replication but doesn't vote)
-    NonVoting,
-}
-
-/// Ticks (100ms each) a server being added may take to catch up before the
-/// add is abandoned.
-const CATCH_UP_TIMEOUT_TICKS: u64 = 300;
 
 /// Successful replication rounds a server being added needs before it is
 /// promoted to a voting member.
@@ -451,52 +390,7 @@ impl PendingRead {
     }
 }
 
-pub struct ReadIndexRequest {
-    pub read: PendingRead,
-    pub reply_tx: tokio::sync::oneshot::Sender<Result<usize, Option<String>>>,
-}
-
-pub enum Event<C> {
-    Rpc {
-        msg: RpcMessage<C>,
-        reply_tx: Option<tokio::sync::oneshot::Sender<RpcMessage<C>>>,
-    },
-    ClientRequest {
-        command: Command<C>,
-        reply_tx: tokio::sync::oneshot::Sender<Result<(), Option<String>>>,
-    },
-    /// A ClientRequest whose failure says whether its entry was appended
-    /// (and may still commit), for requests a client retries.
-    SessionRequest {
-        command: Command<C>,
-        reply_tx: tokio::sync::oneshot::Sender<Result<(), Rejection>>,
-    },
-    /// A SessionRequest to be appended only while this node leads in `term`,
-    /// for a command that was decided on what the node had applied in that
-    /// term (raft_kv.rs).
-    TermRequest {
-        term: u64,
-        command: Command<C>,
-        reply_tx: tokio::sync::oneshot::Sender<Result<(), Rejection>>,
-    },
-    GetLeaderInfo {
-        reply_tx: tokio::sync::oneshot::Sender<Option<String>>,
-    },
-    GetClusterInfo {
-        reply_tx: tokio::sync::oneshot::Sender<ClusterInfo>,
-    },
-    GetReadIndex {
-        reply_tx: tokio::sync::oneshot::Sender<Result<usize, Option<String>>>,
-    },
-    /// Start a membership change (add or remove servers) via joint consensus.
-    /// The reply is sent once the change has started, not when it completes.
-    ChangeMembership {
-        change: MembershipChange,
-        reply_tx: tokio::sync::oneshot::Sender<Result<(), MembershipChangeError>>,
-    },
-}
-
-/// Why a SessionRequest got no answer, with the leader's address if known.
+/// Why a proposed entry got no answer, with the leader's address if known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rejection {
     /// This node is not the leader: the entry was not appended.
@@ -504,82 +398,6 @@ pub enum Rejection {
     /// The leader appended the entry and stepped down before it was
     /// applied: it may still commit under the next leader.
     Lost(Option<String>),
-}
-
-/// A reply channel of a client request waiting for its entry to be applied.
-pub enum PendingReply {
-    Plain(tokio::sync::oneshot::Sender<Result<(), Option<String>>>),
-    Session(tokio::sync::oneshot::Sender<Result<(), Rejection>>),
-}
-
-impl PendingReply {
-    fn applied(self) {
-        match self {
-            PendingReply::Plain(tx) => {
-                let _ = tx.send(Ok(()));
-            }
-            PendingReply::Session(tx) => {
-                let _ = tx.send(Ok(()));
-            }
-        }
-    }
-
-    /// The entry was not appended (`appended` false), or this leader
-    /// stepped down before it was applied.
-    fn failed(self, hint: Option<String>, appended: bool) {
-        match self {
-            PendingReply::Plain(tx) => {
-                let _ = tx.send(Err(hint));
-            }
-            PendingReply::Session(tx) => {
-                let _ = tx.send(Err(if appended {
-                    Rejection::Lost(hint)
-                } else {
-                    Rejection::NotLeader(hint)
-                }));
-            }
-        }
-    }
-}
-
-/// A membership change requested by an operator.
-#[derive(Debug, Clone)]
-pub enum MembershipChange {
-    Add { server_id: usize, address: String },
-    Remove { server_id: usize },
-}
-
-/// Why a membership change could not be started.
-#[derive(Debug, Clone)]
-pub enum MembershipChangeError {
-    /// This node is not the leader; carries the leader's address if known.
-    NotLeader(Option<String>),
-    /// The last configuration entry is not committed yet (a new leader
-    /// commits it with its NoOp, a change with its C-new): the request can
-    /// start once it is.
-    Uncommitted,
-    Rejected(String),
-}
-
-/// Information about the Raft cluster state
-#[derive(Debug, Clone, Serialize)]
-pub struct ClusterInfo {
-    pub node_id: usize,
-    pub role: Role,
-    pub current_term: u64,
-    pub leader_id: Option<usize>,
-    pub leader_address: Option<String>,
-    pub peers: Vec<String>,
-    pub commit_index: usize,
-    pub last_applied: usize,
-    pub log_len: usize,
-    pub votes_received: usize,
-    pub cluster_config: ClusterConfiguration,
-    /// The index of the entry `cluster_config` comes from (or the
-    /// snapshot's last index): the configuration is committed once
-    /// `commit_index` reaches it.
-    pub config_index: usize,
-    pub config_change_state: ConfigChangeState,
 }
 
 /// Where a node persists its Raft term, vote and log: RocksDB in production.
@@ -788,7 +606,7 @@ pub enum AppendReplyOutcome {
 /// The Raft protocol state of a node and its decisions: elections, votes,
 /// log replication and commitment. Every change of the persisted term, vote
 /// and log goes to the `RaftStore` given, before the decision's reply is
-/// returned. `RaftNode` runs these on its event loop and does the I/O; the
+/// returned. `MultiRaft` calls these and sends the messages; the
 /// conformance test (raft_conformance.rs) runs them against
 /// formal/tla/Raft.tla.
 #[derive(Debug, Clone)]
@@ -852,10 +670,10 @@ pub struct RaftCore<C> {
     pub noop_index: usize,
     /// Incremented by every read registered; requests carry it.
     pub read_round: u64,
-    /// Set when this node became leader; RaftNode takes it.
+    /// Set when this node became leader; the driver takes it.
     elected: bool,
     /// Set when this node stopped being leader in step_down, with the leader
-    /// hint; RaftNode takes it and fails the requests it was serving.
+    /// hint; the driver takes it and fails the requests it was serving.
     stepped_down: Option<Option<String>>,
 }
 
@@ -1214,7 +1032,7 @@ impl<C: Entry> RaftCore<C> {
     /// RequestVote. The vote is persisted before the reply is returned.
     ///
     /// `leader_recent`: this node heard from a current leader within the
-    /// minimum election timeout, or is the leader (RaftNode decides by its
+    /// minimum election timeout, or is the leader (the driver decides by its
     /// timers). Such a node ignores a RequestVote of a higher term that is
     /// not a leadership transfer: it neither takes the term nor votes
     /// (Raft dissertation 4.2.3), so a server removed from the
@@ -1759,7 +1577,7 @@ impl<C: Entry> RaftCore<C> {
     /// still get its AppendEntries but whose replies are lost would
     /// otherwise ignore every other candidate (handle_request_vote's
     /// recent leader) while it commits nothing. `heard`: the members it
-    /// heard from in that time (RaftNode keeps the times). Returns whether
+    /// heard from in that time (the driver keeps the times). Returns whether
     /// it stepped down.
     pub fn check_quorum<S: RaftStore + ?Sized>(
         &mut self,
@@ -2269,7 +2087,7 @@ impl<C: Entry> RaftCore<C> {
     /// configuration is then that of the entries kept, or the snapshot's.
     /// `applied` is this node's applied index. Returns the reply, and
     /// whether the node's state machine must be replaced by the snapshot's
-    /// (`RaftNode` restores it, and its applied index is then the
+    /// (the driver restores it, and its applied index is then the
     /// snapshot's last index); a node that applied past the snapshot keeps
     /// its state machine and only compacts its log.
     pub fn handle_install_snapshot<S: RaftStore + ?Sized>(
@@ -2388,249 +2206,6 @@ impl<C: Entry> RaftCore<C> {
     }
 }
 
-/// A single Raft consensus node.
-///
-/// The `RaftNode` manages all Raft state including:
-/// - Persistent state: current term, voted_for, log entries (backed by RocksDB)
-/// - Volatile state: commit_index, last_applied, role
-/// - Leader state: next_index and match_index for each follower
-///
-/// # Event Loop
-///
-/// The node runs an async event loop that:
-/// 1. Handles incoming RPC messages from peers
-/// 2. Processes client requests (log append)
-/// 3. Triggers elections on timeout (followers/candidates)
-/// 4. Sends heartbeats (leaders)
-/// 5. Applies committed log entries to the state machine
-///
-/// # Thread Safety
-///
-/// The node itself is single-threaded (owned by one tokio task).
-/// The `app_state` is wrapped in `Arc<Mutex<>>` for cross-task access.
-pub struct RaftNode<M: StateMachine> {
-    /// The protocol state: term, vote, log, role and replication progress.
-    pub core: RaftCore<M::Command>,
-    /// Index of highest log entry applied to state machine.
-    pub last_applied: usize,
-
-    /// Randomized election timeout (typically 150-300ms range, extended here).
-    pub election_timeout: Duration,
-    /// Timestamp of the last election timeout reset.
-    pub last_election_time: Instant,
-    /// The term and the time this node last heard from a leader of that
-    /// term (AppendEntries or InstallSnapshot): within the minimum election
-    /// timeout of it, and in the same term, it ignores RequestVote
-    /// (RaftCore::handle_request_vote). A contact of an older term does not
-    /// count.
-    pub last_leader_contact: Option<(u64, Instant)>,
-
-    /// Channel receiver for incoming events (RPCs, client requests).
-    pub inbox: mpsc::Receiver<Event<M::Command>>,
-    /// Self-sender for queuing internal events (e.g., RPC responses).
-    pub self_tx: mpsc::Sender<Event<M::Command>>,
-    /// Shared application state (the actual state machine being replicated).
-    pub app_state: Arc<Mutex<M>>,
-
-    /// This group's part of the node's RocksDB.
-    pub db: RangeStore,
-    /// HTTP client for sending RPCs to peers.
-    pub http_client: reqwest::Client,
-
-    /// Pending ReadIndex requests awaiting majority confirmation.
-    pub pending_read_indices: Vec<ReadIndexRequest>,
-    /// Pending ClientRequest reply channels, keyed by absolute log index.
-    /// Replies are sent when the entry is committed and applied.
-    pub pending_replies: HashMap<usize, PendingReply>,
-    /// Timestamp of the last heartbeat sent (leader only).
-    pub last_heartbeat_time: Instant,
-    /// When this leader heard from each peer (check-quorum).
-    pub reply_times: ReplyTimes,
-    /// The snapshots and the AppendEntries this leader has in flight.
-    pub snapshots_in_flight: RpcsInFlight,
-    pub appends_in_flight: RpcsInFlight,
-    /// The empty heartbeats sent while an AppendEntries is in flight.
-    pub heartbeats_in_flight: RpcsInFlight,
-
-    /// Server roles (voting vs non-voting).
-    pub server_roles: HashMap<usize, ServerRole>,
-    /// Monotonic time counter (for tracking timeouts and progress).
-    pub monotonic_time: u64,
-}
-
-/// The election timeout, in milliseconds: each timer takes a random length
-/// in this range.
-const ELECTION_TIMEOUT_MS: std::ops::Range<u64> = 1500..3000;
-
-/// Whether a node of term `term` heard from a leader within the minimum
-/// election timeout before `now`, by its last contact (term, time): only a
-/// leader of its current term counts, so a contact is void once the term
-/// rises (a vote, a campaign, a transfer).
-fn heard_leader_recently(contact: Option<(u64, Instant)>, term: u64, now: Instant) -> bool {
-    contact.is_some_and(|(contact_term, at)| {
-        contact_term == term
-            && now.saturating_duration_since(at) < Duration::from_millis(ELECTION_TIMEOUT_MS.start)
-    })
-}
-
-/// When a leader last heard a reply of its term from each peer, and since
-/// when it leads: what check-quorum (RaftCore::check_quorum) decides on.
-#[derive(Debug, Default)]
-pub struct ReplyTimes {
-    since: Option<Instant>,
-    replies: HashMap<usize, Instant>,
-}
-
-impl ReplyTimes {
-    /// This node became leader at `now`: it has heard from nobody yet.
-    pub fn start(&mut self, now: Instant) {
-        self.since = Some(now);
-        self.replies.clear();
-    }
-
-    pub fn record(&mut self, peer: usize, now: Instant) {
-        self.replies.insert(peer, now);
-    }
-
-    /// Whether `peer` was answering when a request was sent at `sent`: it
-    /// replied, or this node became leader, within `window` before.
-    pub fn answering_at(&self, peer: usize, sent: Instant, window: Duration) -> bool {
-        let last = self
-            .replies
-            .get(&peer)
-            .copied()
-            .into_iter()
-            .chain(self.since)
-            .max();
-        last.is_some_and(|t| sent.saturating_duration_since(t) < window)
-    }
-
-    /// The peers heard from within `window` before `now`, or None if this
-    /// node has led for less than `window`.
-    pub fn heard(&self, now: Instant, window: Duration) -> Option<HashSet<usize>> {
-        let since = self.since?;
-        if now.saturating_duration_since(since) < window {
-            return None;
-        }
-        Some(
-            self.replies
-                .iter()
-                .filter(|(_, &t)| now.saturating_duration_since(t) < window)
-                .map(|(&peer, _)| peer)
-                .collect(),
-        )
-    }
-}
-
-/// The largest Raft RPC body a node's HTTP server takes. A snapshot is
-/// sent whole, its state as a JSON array of numbers (up to four bytes per
-/// byte of state), so axum's default of 2 MB would refuse the snapshot of
-/// any but a small state, and the peer would never catch up.
-pub const RAFT_RPC_BODY_LIMIT: usize = 1 << 30;
-
-/// How long a leader waits for an InstallSnapshot of `bytes` bytes of
-/// state to be sent, installed (parsed, applied and synced) and answered:
-/// 10 s, plus 1 s per MiB, generous for a slow disk. The 1.5 s of the
-/// other RPCs would cut off every large install, which then never
-/// produced a reply.
-pub fn snapshot_timeout(bytes: usize) -> Duration {
-    Duration::from_secs(10) + Duration::from_millis((bytes as u64).div_ceil(1024 * 1024) * 1000)
-}
-
-/// How long a leader waits for an AppendEntries of `bytes` bytes to be
-/// sent, stored (the follower syncs before it answers) and answered: the
-/// maximum election timeout, plus 1 s per MiB. A shorter timeout cut off the
-/// replies of a follower on a slow disk, which then looked silent.
-/// How long a leader waits for the reply to a heartbeat it sends while an
-/// AppendEntries is in flight: well below the shortest election timeout, so
-/// that a lost request does not keep the follower without a heartbeat until
-/// the AppendEntries times out.
-pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(ELECTION_TIMEOUT_MS.start / 3);
-
-pub fn append_timeout(bytes: usize) -> Duration {
-    Duration::from_millis(ELECTION_TIMEOUT_MS.end)
-        + Duration::from_millis((bytes as u64).div_ceil(1024 * 1024) * 1000)
-}
-
-/// The requests of one kind (AppendEntries, or InstallSnapshot) a leader has
-/// sent and not seen end, by peer URL: when each was sent and its deadline.
-/// A leader has at most one of each kind in flight to a peer, and sends the
-/// next once the last is answered, fails or times out, so a slow follower
-/// gets no pile of requests.
-#[derive(Clone, Debug, Default)]
-pub struct RpcsInFlight(Arc<Mutex<HashMap<String, (Instant, Instant)>>>);
-
-impl RpcsInFlight {
-    /// Marks a request to `peer` sent at `now`, in flight until `deadline`,
-    /// unless one still is; returns whether it did.
-    pub fn start(&self, peer: &str, now: Instant, deadline: Instant) -> bool {
-        let mut map = self.0.lock().expect("Mutex poisoned");
-        if map.get(peer).is_some_and(|&(_, d)| now < d) {
-            return false;
-        }
-        map.insert(peer.to_string(), (now, deadline));
-        true
-    }
-
-    /// The request to `peer` sent at `sent` ended: answered, failed or
-    /// timed out. A later request is left alone.
-    pub fn finish(&self, peer: &str, sent: Instant) {
-        let mut map = self.0.lock().expect("Mutex poisoned");
-        if map.get(peer).is_some_and(|&(at, _)| at == sent) {
-            map.remove(peer);
-        }
-    }
-
-    /// When the request in flight to `peer` at `now`, if any, was sent.
-    pub fn sent_at(&self, peer: &str, now: Instant) -> Option<Instant> {
-        self.0
-            .lock()
-            .expect("Mutex poisoned")
-            .get(peer)
-            .filter(|&&(_, d)| now < d)
-            .map(|&(at, _)| at)
-    }
-
-    /// A new term: nothing this node sent before counts.
-    pub fn clear(&self) {
-        self.0.lock().expect("Mutex poisoned").clear();
-    }
-}
-
-/// How a node takes part in its cluster when its log and snapshot have no
-/// configuration.
-#[derive(Debug, Clone)]
-pub enum Start {
-    /// An initial member of a new cluster: its own Raft URL and the other
-    /// initial members, by id and Raft URL. Every member's entry of the
-    /// configuration is its Raft URL, its own included: the leader
-    /// replicates the configuration, and the others send Raft RPCs to the
-    /// URLs it names.
-    Member {
-        raft_url: String,
-        peers: Vec<(usize, String)>,
-    },
-    /// Started to be added to a running cluster: it has no initial
-    /// members, and it is not a voter until a configuration in its log or
-    /// snapshot names it (with the URL the add gave).
-    Join,
-}
-
-pub struct RaftNodeConfig<M: StateMachine> {
-    pub id: usize,
-    pub start: Start,
-    /// The gRPC address clients are redirected to when this node leads; not
-    /// a Raft URL.
-    pub client_address: String,
-    pub storage_dir: String,
-    pub app_state: Arc<Mutex<M>>,
-    pub inbox: mpsc::Receiver<Event<M::Command>>,
-    pub self_tx: mpsc::Sender<Event<M::Command>>,
-    /// Mutual-TLS client for the peers' Raft endpoints
-    /// (`ClusterTls::http_client`).
-    pub http_client: reqwest::Client,
-}
-
 /// The term, vote, log, snapshot index and term, and the snapshot's
 /// configuration (None without a snapshot) a node persists.
 pub type PersistedState<C> = (
@@ -2641,40 +2216,6 @@ pub type PersistedState<C> = (
     u64,
     Option<ClusterConfiguration>,
 );
-
-/// Checks that `url` names a node's Raft endpoint as peers reach it: an
-/// https URL with a host and nothing after the port, to which "/raft/..."
-/// paths are appended. A configuration entry is replicated to every member,
-/// and every member sends Raft RPCs to the URLs it names, so an entry that
-/// is not one (a gRPC address such as "10.0.0.1:50051") cuts its node off.
-pub fn check_raft_url(url: &str) -> Result<(), String> {
-    let parsed = reqwest::Url::parse(url)
-        .map_err(|e| format!("not a URL ({}): give https://HOST:PORT", e))?;
-    if parsed.scheme() != "https" {
-        return Err(format!(
-            "scheme '{}' is not https: give https://HOST:PORT",
-            parsed.scheme()
-        ));
-    }
-    if parsed.host_str().is_none_or(str::is_empty) {
-        return Err("no host: give https://HOST:PORT".to_string());
-    }
-    // The url crate drops a default port (443), so look at the text too.
-    let explicit_443 = url.rsplit_once(':').is_some_and(|(_, port)| port == "443");
-    if parsed.port().is_none() && !explicit_443 {
-        return Err("no port: give https://HOST:PORT".to_string());
-    }
-    if !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.path() != "/"
-        || url.ends_with('/')
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return Err("only https://HOST:PORT, with nothing after the port".to_string());
-    }
-    Ok(())
-}
 
 /// Loads the persisted term, vote, log and the start of the log. Any unreadable
 /// entry is an error: defaulting a term or vote would break Raft safety (a node
@@ -2733,970 +2274,6 @@ pub fn load_raft_state<C: Entry, S: RaftStore + ?Sized>(db: &S) -> Result<Persis
     ))
 }
 
-impl<M: StateMachine> RaftNode<M> {
-    /// The configuration a node starts with when its log and snapshot have
-    /// none: the initial members of a new cluster (its peers and itself),
-    /// or, for a node started to join a running cluster, no members, so
-    /// that it neither campaigns nor counts itself before the cluster adds
-    /// it. A joining node that counted its command-line peers could form a
-    /// majority disjoint from the cluster's if they were wrong.
-    pub fn initial_config(id: usize, start: &Start) -> ClusterConfiguration {
-        let members = match start {
-            Start::Member { raft_url, peers } => {
-                let mut members: HashMap<usize, String> = peers.iter().cloned().collect();
-                members.insert(id, raft_url.clone());
-                members
-            }
-            Start::Join => HashMap::new(),
-        };
-        ClusterConfiguration::Simple {
-            members,
-            version: 0,
-        }
-    }
-
-    pub fn new(config: RaftNodeConfig<M>) -> Self {
-        let RaftNodeConfig {
-            id,
-            start,
-            client_address,
-            storage_dir,
-            app_state,
-            inbox,
-            self_tx,
-            http_client,
-        } = config;
-        let path = format!("{}/raft_node_{}", storage_dir, id);
-        let db = crate::open_db(&path).unwrap_or_else(|e| panic!("{e:#}"));
-        let db = RangeStore::new(Arc::new(db), ONLY_RANGE);
-
-        let persisted = Self::load_state(&db, &app_state)
-            .unwrap_or_else(|e| panic!("Cannot load Raft state from {}: {:#}", path, e));
-        let last_included_index = persisted.3;
-
-        // The configuration of the log or the snapshot, or the initial
-        // members if neither has one (RaftCore::new).
-        let initial_config = Self::initial_config(id, &start);
-        let core = RaftCore::new(id, client_address, persisted, initial_config);
-
-        let mut server_roles = HashMap::new();
-        for member_id in core.cluster_config.all_members().keys() {
-            server_roles.insert(*member_id, ServerRole::Voting);
-        }
-
-        RaftNode {
-            core,
-            last_applied: last_included_index,
-            election_timeout: Duration::from_millis(
-                rand::thread_rng().gen_range(ELECTION_TIMEOUT_MS.start..ELECTION_TIMEOUT_MS.end),
-            ),
-            last_election_time: Instant::now(),
-            last_leader_contact: None,
-            inbox,
-            self_tx,
-            app_state,
-            db,
-            http_client,
-            pending_read_indices: vec![],
-            pending_replies: HashMap::new(),
-            last_heartbeat_time: Instant::now(),
-            reply_times: ReplyTimes::default(),
-            snapshots_in_flight: RpcsInFlight::default(),
-            appends_in_flight: RpcsInFlight::default(),
-            heartbeats_in_flight: RpcsInFlight::default(),
-            server_roles,
-            monotonic_time: 0,
-        }
-    }
-
-    /// The initial members a node is started with: its own Raft URL and its
-    /// peers' specs ("ID=URL" or a bare URL with a Kubernetes-style
-    /// hostname, see `parse_peer`), every URL checked by `check_raft_url`.
-    pub fn member_start(id: usize, raft_url: &str, peers: &[String]) -> Result<Start, String> {
-        check_raft_url(raft_url).map_err(|e| format!("--raft-url: {}", e))?;
-        let mut parsed = Vec::with_capacity(peers.len());
-        for spec in peers {
-            let (peer_id, url) = Self::parse_peer(spec).ok_or_else(|| {
-                format!(
-                    "Cannot determine the Raft node ID of peer '{}': use ID=URL \
-                     (e.g. 2=https://host:8080) or a metaserver-N hostname",
-                    spec
-                )
-            })?;
-            check_raft_url(&url).map_err(|e| format!("peer '{}': {}", spec, e))?;
-            if peer_id == id || parsed.iter().any(|(p, _)| *p == peer_id) {
-                return Err(format!("peer '{}': node {} is given twice", spec, peer_id));
-            }
-            parsed.push((peer_id, url));
-        }
-        Ok(Start::Member {
-            raft_url: raft_url.to_string(),
-            peers: parsed,
-        })
-    }
-
-    /// Parse a peer spec: "ID=URL" (explicit node ID) or a bare URL whose ID is
-    /// derived from a Kubernetes-style hostname. Returns None if no ID can be found.
-    pub fn parse_peer(spec: &str) -> Option<(usize, String)> {
-        if let Some((id, url)) = spec.split_once('=') {
-            if let Ok(id) = id.trim().parse::<usize>() {
-                return Some((id, url.trim().to_string()));
-            }
-        }
-        Self::extract_node_id_from_address(spec).map(|id| (id, spec.to_string()))
-    }
-
-    /// The node id of a Kubernetes-style hostname: pod index N of
-    /// "...-metaserver-N..." is node N + 1.
-    fn extract_node_id_from_address(address: &str) -> Option<usize> {
-        let (_, after) = address.split_once("metaserver-")?;
-        let digits = after.split(|c: char| !c.is_ascii_digit()).next()?;
-        Some(digits.parse::<usize>().ok()? + 1)
-    }
-
-    /// Loads the persisted Raft state (`load_raft_state`), and the state
-    /// machine of its snapshot into `app_state`.
-    pub fn load_state<S: RaftStore + ?Sized>(
-        db: &S,
-        app_state: &Arc<Mutex<M>>,
-    ) -> Result<PersistedState<M::Command>> {
-        let persisted = load_raft_state(db)?;
-        if persisted.5.is_some() {
-            let data = db
-                .read_snapshot()
-                .context("Failed to read snapshot data")?
-                .ok_or_else(|| anyhow::anyhow!("Snapshot metadata without data"))?;
-            *app_state.lock().expect("Mutex poisoned") =
-                M::restore(&data).context("Corrupted snapshot data")?;
-        }
-        Ok(persisted)
-    }
-
-    fn check_read_indices(&mut self) {
-        let mut satisfied_indices = Vec::new();
-        for (idx, req) in self.pending_read_indices.iter().enumerate() {
-            if req.read.ready(self.last_applied) {
-                satisfied_indices.push(idx);
-            }
-        }
-
-        for idx in satisfied_indices.into_iter().rev() {
-            let req = self.pending_read_indices.remove(idx);
-            tracing::info!(
-                "Node {} (L) satisfying ReadIndex request with read_index {} (last_applied: {})",
-                self.core.id,
-                req.read.read_index,
-                self.last_applied
-            );
-            let _ = req.reply_tx.send(Ok(req.read.read_index));
-        }
-    }
-
-    fn create_snapshot(&mut self) -> Result<()> {
-        let state = self
-            .app_state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Mutex poisoned"))?;
-        let snapshot_data = state.snapshot().context("Failed to serialize app state")?;
-        drop(state);
-        self.core
-            .compact(self.last_applied, &snapshot_data, &self.db)
-    }
-
-    pub async fn run(&mut self) {
-        let tick_rate = Duration::from_millis(100);
-        let mut tick_interval = tokio::time::interval(tick_rate);
-        // After a stall, one tick rather than a burst of them.
-        tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-        loop {
-            tokio::select! {
-                _ = tick_interval.tick() => {
-                    if let Err(e) = self.tick().await {
-                         tracing::error!("Error in tick: {:?}", e);
-                    }
-                }
-                Some(event) = self.inbox.recv() => {
-                    let mut events = vec![event];
-                    while events.len() < 256 {
-                        match self.inbox.try_recv() {
-                            Ok(more) => events.push(more),
-                            Err(_) => break,
-                        }
-                    }
-                    if let Err(e) = self.handle_event_batch(events).await {
-                        tracing::error!("Error in handle_event_batch: {:?}", e);
-                    }
-                }
-            }
-        }
-    }
-
-    async fn tick(&mut self) -> Result<()> {
-        // Increment monotonic time counter
-        self.monotonic_time += 1;
-
-        // Decide on time only after what has already arrived: after a stall
-        // of the loop (a slow fsync or snapshot), the replies and
-        // AppendEntries queued meanwhile would otherwise look like silence
-        // to check-quorum and the election timer.
-        self.handle_queued_events().await;
-
-        match self.core.role {
-            Role::Follower | Role::Candidate => {
-                // A node removed from the configuration, or not added yet,
-                // does not campaign.
-                if self.last_election_time.elapsed() > self.election_timeout
-                    && self.core.may_campaign()
-                {
-                    self.start_election().await?;
-                }
-            }
-            Role::Leader => {
-                let window = Duration::from_millis(ELECTION_TIMEOUT_MS.end);
-                let now = Instant::now();
-                if let Some(mut heard) = self.reply_times.heard(now, window) {
-                    // A peer installing a snapshot cannot answer meanwhile. It
-                    // counts if it was answering when the snapshot was sent:
-                    // a snapshot resent to a silent peer does not keep it
-                    // alive.
-                    for (id, url) in self.core.cluster_config.all_members() {
-                        if let Some(sent) = self.snapshots_in_flight.sent_at(&url, now) {
-                            if self.reply_times.answering_at(id, sent, window) {
-                                heard.insert(id);
-                            }
-                        }
-                    }
-                    let stepped_down = self.core.check_quorum(&heard, &self.db);
-                    self.after_core();
-                    if stepped_down {
-                        // A full timeout before campaigning, as any follower.
-                        self.restart_election_timer();
-                        return Ok(());
-                    }
-                }
-                self.send_heartbeats().await?;
-
-                // Check membership change progress
-                self.check_promote_non_voting_members()?;
-                self.check_finalize_joint_consensus()?;
-            }
-        }
-        self.apply_logs();
-
-        // Create snapshot if log is too large (threshold: 100 entries)
-        const SNAPSHOT_THRESHOLD: usize = 100;
-        if self.core.log.len() > SNAPSHOT_THRESHOLD
-            && self.last_applied > self.core.last_included_index
-        {
-            self.create_snapshot()?;
-        }
-        Ok(())
-    }
-
-    async fn start_election(&mut self) -> Result<()> {
-        let args = self.core.start_election(&self.db);
-        if args.is_ok() {
-            self.restart_election_timer();
-        }
-        self.after_core();
-        // None: a single-node cluster, now led by this node.
-        let Some(args) = args? else {
-            return Ok(());
-        };
-        self.send_request_votes(&args);
-        Ok(())
-    }
-
-    /// Starts a new election timeout, of a random length.
-    fn restart_election_timer(&mut self) {
-        self.last_election_time = Instant::now();
-        self.election_timeout = Duration::from_millis(
-            rand::thread_rng().gen_range(ELECTION_TIMEOUT_MS.start..ELECTION_TIMEOUT_MS.end),
-        );
-    }
-
-    /// Sends this candidate's RequestVote to every peer; the replies come
-    /// back as events.
-    fn send_request_votes(&self, args: &RequestVoteArgs) {
-        for peer in self.core.peers.iter() {
-            let url = format!("{}/raft/vote", peer);
-            let args = args.clone();
-            let tx = self.self_tx.clone();
-            let client = self.http_client.clone();
-
-            tokio::spawn(async move {
-                let mut attempt = 0;
-                let max_retries = 3;
-                let mut delay = Duration::from_millis(50);
-
-                loop {
-                    match client.post(&url).json(&args).send().await {
-                        Ok(resp) => match resp.json::<RequestVoteReply>().await {
-                            Ok(reply) => {
-                                let _ = tx
-                                    .send(Event::Rpc {
-                                        msg: RpcMessage::RequestVoteResponse(reply),
-                                        reply_tx: None,
-                                    })
-                                    .await;
-                                break;
-                            }
-                            Err(e) => {
-                                tracing::error!(
-                                    "Failed to parse RequestVoteResponse from {}: {}",
-                                    url,
-                                    e
-                                );
-                            }
-                        },
-                        Err(e) => {
-                            tracing::warn!(
-                                "RequestVote failed to {} (attempt {}/{}): {}",
-                                url,
-                                attempt + 1,
-                                max_retries,
-                                e
-                            );
-                        }
-                    }
-
-                    attempt += 1;
-                    if attempt >= max_retries {
-                        break;
-                    }
-                    tokio::time::sleep(delay).await;
-                    delay *= 2; // Exponential backoff
-                }
-            });
-        }
-    }
-
-    /// Runs the bookkeeping for the role changes of the last core decision.
-    /// Call it before applying entries: a node that stopped being leader must
-    /// fail its pending requests before their indices are applied.
-    fn after_core(&mut self) {
-        // Leader bookkeeping (membership changes) is the core's.
-        let elected = self.core.take_elected();
-        if elected {
-            self.reply_times.start(Instant::now());
-            self.snapshots_in_flight.clear();
-            self.appends_in_flight.clear();
-            self.heartbeats_in_flight.clear();
-        }
-        let stepped_down = self.core.take_stepped_down();
-        let changed = elected || stepped_down.is_some();
-        if let Some(leader_hint) = stepped_down {
-            self.on_stepped_down(leader_hint);
-        }
-        if changed {
-            let term = if self.core.role == Role::Leader {
-                self.core.current_term
-            } else {
-                0
-            };
-            self.set_leadership(term);
-        }
-    }
-
-    /// Tells the state machine that this node leads in `term` (0: no longer
-    /// leads).
-    fn set_leadership(&self, term: u64) {
-        self.app_state
-            .lock()
-            .expect("Mutex poisoned")
-            .set_leadership(term);
-    }
-
-    async fn send_heartbeats(&mut self) -> Result<()> {
-        // The peers are the other members and the non-voting members
-        // (update_peer_tracking); the tracking arrays are indexed by position.
-        for i in 0..self.core.peers.len() {
-            self.send_to_peer(i, true);
-        }
-        Ok(())
-    }
-
-    /// Sends peer `i` what it lacks (AppendEntries, empty as a heartbeat, or
-    /// the snapshot), unless a request of that kind is still in flight to
-    /// it: then the peer is busy with it, and gets the rest once it answers.
-    /// While an AppendEntries is in flight, each tick (`tick`) sends an empty
-    /// heartbeat instead, one at a time with HEARTBEAT_TIMEOUT (as etcd
-    /// does): a request lost on the way must not silence the leader for as
-    /// long as the AppendEntries waits, longer than the election timeout.
-    fn send_to_peer(&mut self, i: usize, tick: bool) {
-        let peer = self.core.peers[i].clone();
-        let now = Instant::now();
-        let args = match self.core.replication_for(i) {
-            Replication::Nothing => return,
-            Replication::AppendEntries(args) => args,
-            Replication::Snapshot => {
-                if self.snapshots_in_flight.sent_at(&peer, now).is_some() {
-                    return;
-                }
-                let args = match self.core.snapshot_args(&self.db) {
-                    Ok(args) => args,
-                    Err(e) => {
-                        tracing::error!("Failed to read the snapshot to send: {:?}", e);
-                        return;
-                    }
-                };
-                let timeout = snapshot_timeout(args.data.len());
-                self.snapshots_in_flight.start(&peer, now, now + timeout);
-
-                let url = format!("{}/raft/snapshot", peer);
-                let tx = self.self_tx.clone();
-                let client = self.http_client.clone();
-                let in_flight = self.snapshots_in_flight.clone();
-
-                // One attempt: the next tick sends again once it ends.
-                tokio::spawn(async move {
-                    let result = client.post(&url).timeout(timeout).json(&args).send().await;
-                    let reply = match result {
-                        Ok(resp) => resp.json::<InstallSnapshotReply>().await.map_err(|e| {
-                            tracing::error!(
-                                "Failed to parse InstallSnapshotReply from {}: {}",
-                                url,
-                                e
-                            );
-                        }),
-                        Err(e) => {
-                            tracing::warn!("InstallSnapshot failed to {}: {}", url, e);
-                            Err(())
-                        }
-                    };
-                    in_flight.finish(&peer, now);
-                    if let Ok(reply) = reply {
-                        let _ = tx
-                            .send(Event::Rpc {
-                                msg: RpcMessage::InstallSnapshotResponse(reply),
-                                reply_tx: None,
-                            })
-                            .await;
-                    }
-                });
-                return;
-            }
-        };
-        let (body, entries, in_flight, timeout) =
-            if self.appends_in_flight.sent_at(&peer, now).is_none() {
-                let body = serialize(&args, "an AppendEntries request");
-                let timeout = append_timeout(body.len());
-                (
-                    body,
-                    args.entries.len(),
-                    self.appends_in_flight.clone(),
-                    timeout,
-                )
-            } else if tick && self.heartbeats_in_flight.sent_at(&peer, now).is_none() {
-                let mut heartbeat = args;
-                heartbeat.entries.clear();
-                (
-                    serialize(&heartbeat, "a heartbeat"),
-                    0,
-                    self.heartbeats_in_flight.clone(),
-                    HEARTBEAT_TIMEOUT,
-                )
-            } else {
-                return;
-            };
-        in_flight.start(&peer, now, now + timeout);
-
-        let url = format!("{}/raft/append", peer);
-        let tx = self.self_tx.clone();
-        let client = self.http_client.clone();
-
-        // One attempt: the next tick, or the reply, sends again once it ends.
-        tokio::spawn(async move {
-            let result = client
-                .post(&url)
-                .timeout(timeout)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body)
-                .send()
-                .await;
-            let reply = match result {
-                Ok(resp) => resp.json::<AppendEntriesReply>().await.map_err(|e| {
-                    tracing::debug!("Failed to parse AppendEntriesReply from {}: {}", url, e);
-                }),
-                Err(e) => {
-                    if entries > 0 {
-                        tracing::warn!(
-                            "AppendEntries ({} entries) failed to {}: {}",
-                            entries,
-                            url,
-                            e
-                        );
-                    } else {
-                        tracing::debug!("Heartbeat failed to {}: {}", url, e);
-                    }
-                    Err(())
-                }
-            };
-            // Ended before the reply is queued, so the reply can send the next.
-            in_flight.finish(&peer, now);
-            if let Ok(reply) = reply {
-                let _ = tx
-                    .send(Event::Rpc {
-                        msg: RpcMessage::AppendEntriesResponse(reply),
-                        reply_tx: None,
-                    })
-                    .await;
-            }
-        });
-    }
-
-    /// Leader-only bookkeeping once this node stopped being leader.
-    fn on_stepped_down(&mut self, leader_hint: Option<String>) {
-        // Drain pending write replies (only exist if we were leader)
-        for (_, reply) in self.pending_replies.drain() {
-            reply.failed(leader_hint.clone(), true);
-        }
-        // Drain pending read-index replies
-        for req in self.pending_read_indices.drain(..) {
-            let _ = req.reply_tx.send(Err(leader_hint.clone()));
-        }
-    }
-
-    /// Process a batch of events, grouping ClientRequests for batched disk
-    /// writes and a single round of AppendEntries RPCs.
-    /// Handles the events queued now, and no more: under steady load the
-    /// inbox never empties, and the tick must still run.
-    async fn handle_queued_events(&mut self) {
-        let mut queued = self.inbox.len();
-        while queued > 0 {
-            let mut events = Vec::new();
-            while events.len() < queued.min(256) {
-                match self.inbox.try_recv() {
-                    Ok(event) => events.push(event),
-                    Err(_) => break,
-                }
-            }
-            if events.is_empty() {
-                return;
-            }
-            queued -= events.len();
-            if let Err(e) = self.handle_event_batch(events).await {
-                tracing::error!("Error in handle_event_batch: {:?}", e);
-            }
-        }
-    }
-
-    async fn handle_event_batch(&mut self, events: Vec<Event<M::Command>>) -> Result<()> {
-        // Separate into client requests and other events
-        let mut client_requests = Vec::new();
-        let mut other_events = Vec::new();
-
-        for event in events {
-            match event {
-                Event::ClientRequest { .. }
-                | Event::SessionRequest { .. }
-                | Event::TermRequest { .. } => client_requests.push(event),
-                other => other_events.push(other),
-            }
-        }
-
-        // Process non-ClientRequests first (may trigger stepdown)
-        for event in other_events {
-            self.handle_event(event).await?;
-        }
-
-        // Process ClientRequests as a batch (if still leader)
-        self.handle_client_requests(client_requests).await
-    }
-
-    /// Appends the commands of ClientRequest events to the log as one batch;
-    /// each is answered once its entry is committed and applied.
-    async fn handle_client_requests(
-        &mut self,
-        client_requests: Vec<Event<M::Command>>,
-    ) -> Result<()> {
-        if client_requests.is_empty() {
-            return Ok(());
-        }
-
-        let mut commands = Vec::new();
-        let mut reply_txs = Vec::new();
-        for event in client_requests {
-            match event {
-                Event::ClientRequest { command, reply_tx } => {
-                    commands.push(command);
-                    reply_txs.push(PendingReply::Plain(reply_tx));
-                }
-                Event::SessionRequest { command, reply_tx } => {
-                    commands.push(command);
-                    reply_txs.push(PendingReply::Session(reply_tx));
-                }
-                Event::TermRequest {
-                    term,
-                    command,
-                    reply_tx,
-                } => {
-                    let reply = PendingReply::Session(reply_tx);
-                    if self.core.leads_in(term) {
-                        commands.push(command);
-                        reply_txs.push(reply);
-                    } else {
-                        reply.failed(self.core.current_leader_address.clone(), false);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if self.core.role != Role::Leader {
-            // Not leader — reject all with leader hint
-            let hint = self.core.current_leader_address.clone();
-            for reply in reply_txs {
-                reply.failed(hint.clone(), false);
-            }
-            return Ok(());
-        }
-
-        // Leader: batch append all entries
-
-        let indices = self.core.append_commands(commands, &self.db);
-
-        // Store reply senders
-        for (idx, reply_tx) in indices.into_iter().zip(reply_txs) {
-            self.pending_replies.insert(idx, reply_tx);
-        }
-
-        // The only voter has committed them at once.
-        self.apply_logs();
-
-        // Send heartbeats once for the whole batch
-        self.send_heartbeats().await?;
-
-        Ok(())
-    }
-
-    async fn handle_event(&mut self, event: Event<M::Command>) -> Result<()> {
-        match event {
-            Event::Rpc { msg, reply_tx } => {
-                let response = self.handle_rpc(msg).await?;
-                if let Some(tx) = reply_tx {
-                    let _ = tx.send(response);
-                }
-            }
-            event @ (Event::ClientRequest { .. }
-            | Event::SessionRequest { .. }
-            | Event::TermRequest { .. }) => {
-                self.handle_client_requests(vec![event]).await?;
-            }
-            Event::GetLeaderInfo { reply_tx } => {
-                let _ = reply_tx.send(self.core.current_leader_address.clone());
-            }
-            Event::ChangeMembership { change, reply_tx } => {
-                if self.core.role != Role::Leader {
-                    let _ = reply_tx.send(Err(MembershipChangeError::NotLeader(
-                        self.core.current_leader_address.clone(),
-                    )));
-                    return Ok(());
-                }
-                if self.core.config_index() > self.core.commit_index {
-                    let _ = reply_tx.send(Err(MembershipChangeError::Uncommitted));
-                    return Ok(());
-                }
-                let result = match change {
-                    MembershipChange::Add { server_id, address } => {
-                        match check_raft_url(&address) {
-                            Ok(()) => {
-                                self.handle_add_servers_request(HashMap::from([(
-                                    server_id, address,
-                                )]))
-                                .await
-                            }
-                            Err(e) => Err(format!("server address '{}': {}", address, e)),
-                        }
-                    }
-                    MembershipChange::Remove { server_id } => {
-                        self.handle_remove_servers_request(vec![server_id]).await
-                    }
-                };
-                let _ = reply_tx.send(result.map_err(MembershipChangeError::Rejected));
-            }
-            Event::GetClusterInfo { reply_tx } => {
-                let info = ClusterInfo {
-                    node_id: self.core.id,
-                    role: self.core.role,
-                    current_term: self.core.current_term,
-                    leader_id: self.core.current_leader,
-                    leader_address: self.core.current_leader_address.clone(),
-                    peers: self.core.peers.clone(),
-                    commit_index: self.core.commit_index,
-                    config_index: self.core.config_index(),
-                    last_applied: self.last_applied,
-                    log_len: self.core.log.len() + self.core.last_included_index,
-                    votes_received: self.core.votes_received,
-                    cluster_config: self.core.cluster_config.clone(),
-                    config_change_state: self.core.config_change_state.clone(),
-                };
-
-                let _ = reply_tx.send(info);
-            }
-            Event::GetReadIndex { reply_tx } => {
-                if self.core.role != Role::Leader {
-                    let _ = reply_tx.send(Err(self.core.current_leader_address.clone()));
-                    return Ok(());
-                }
-
-                // ReadIndex: register the read, then confirm leadership with
-                // a round of heartbeats (register_read, PendingRead).
-                let read = self.core.register_read();
-                let confirmed = read.confirmed;
-                self.pending_read_indices
-                    .push(ReadIndexRequest { read, reply_tx });
-                if confirmed {
-                    self.check_read_indices();
-                }
-
-                // Trigger heartbeats immediately to speed up ReadIndex (for multi-node clusters)
-                if !self.core.peers.is_empty() {
-                    self.send_heartbeats().await?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    async fn handle_rpc(&mut self, msg: RpcMessage<M::Command>) -> Result<RpcMessage<M::Command>> {
-        match msg {
-            RpcMessage::RequestVote(args) => {
-                let leader_recent = self.core.role == Role::Leader
-                    || heard_leader_recently(
-                        self.last_leader_contact,
-                        self.core.current_term,
-                        Instant::now(),
-                    );
-                let reply = self
-                    .core
-                    .handle_request_vote(&args, leader_recent, &self.db);
-                self.after_core();
-                let reply = reply?;
-                if reply.vote_granted {
-                    self.last_election_time = Instant::now();
-                }
-                Ok(RpcMessage::RequestVoteResponse(reply))
-            }
-            RpcMessage::RequestVoteResponse(reply) => {
-                self.core.handle_vote_reply(&reply, &self.db);
-                self.after_core();
-                Ok(RpcMessage::RequestVoteResponse(reply))
-            }
-            RpcMessage::AppendEntries(args) => {
-                if args.term >= self.core.current_term {
-                    self.last_election_time = Instant::now();
-                    self.last_leader_contact = Some((args.term, Instant::now()));
-                }
-                let reply = self.core.handle_append_entries(&args, &self.db);
-                self.after_core();
-                let reply = reply?;
-                // Storing the entries may have taken long on a slow disk: the
-                // leader was heard from when it ended, too.
-                if args.term == self.core.current_term {
-                    self.last_election_time = Instant::now();
-                    self.last_leader_contact = Some((args.term, Instant::now()));
-                }
-                self.apply_logs();
-                Ok(RpcMessage::AppendEntriesResponse(reply))
-            }
-            RpcMessage::AppendEntriesResponse(reply) => {
-                let outcome = self.core.handle_append_reply(&reply, &self.db);
-                self.after_core();
-                if let AppendReplyOutcome::Recorded { acked } = outcome {
-                    self.reply_times.record(reply.peer_id, Instant::now());
-                    if acked {
-                        // Update ReadIndex acks
-                        for req in self.pending_read_indices.iter_mut() {
-                            req.read.ack(
-                                reply.peer_id,
-                                reply.term,
-                                reply.read_round,
-                                &self.core.cluster_config,
-                            );
-                        }
-                        self.check_read_indices();
-                    }
-                    if self.core.advance_commit() {
-                        self.apply_logs();
-                    }
-                    // The peer answered: send it what it still lacks, or a
-                    // request of a newer read round, without waiting for
-                    // the tick.
-                    if let Some(i) = self.core.peer_index(reply.peer_id) {
-                        let behind = self.core.next_index[i] <= self.core.last_log_index();
-                        let reads = !self.pending_read_indices.is_empty();
-                        if self.core.role == Role::Leader && (behind || reads) {
-                            self.send_to_peer(i, false);
-                        }
-                    }
-                }
-                Ok(RpcMessage::AppendEntriesResponse(reply))
-            }
-            RpcMessage::InstallSnapshot(args) => {
-                // Parse before persisting, so a corrupt snapshot is neither
-                // saved nor applied.
-                let state = if args.term >= self.core.current_term
-                    && args.last_included_index > self.core.last_included_index
-                {
-                    Some(M::restore(&args.data).context("Corrupted snapshot data")?)
-                } else {
-                    None
-                };
-                if args.term >= self.core.current_term {
-                    self.last_election_time = Instant::now();
-                    self.last_leader_contact = Some((args.term, Instant::now()));
-                }
-                let result = self
-                    .core
-                    .handle_install_snapshot(&args, self.last_applied, &self.db);
-                self.after_core();
-                let (reply, restore) = result?;
-                if restore {
-                    if let Some(state) = state {
-                        *self
-                            .app_state
-                            .lock()
-                            .map_err(|_| anyhow::anyhow!("Mutex poisoned"))? = state;
-                    }
-                    self.last_applied = args.last_included_index;
-                    tracing::info!(
-                        "Node {} installed snapshot at index {}",
-                        self.core.id,
-                        self.core.last_included_index
-                    );
-                }
-                // Entries kept after the snapshot may be committed.
-                self.apply_logs();
-                Ok(RpcMessage::InstallSnapshotResponse(reply))
-            }
-            RpcMessage::InstallSnapshotResponse(reply) => {
-                let recorded = self.core.handle_install_snapshot_reply(&reply, &self.db);
-                self.after_core();
-                if recorded {
-                    self.reply_times.record(reply.peer_id, Instant::now());
-                    for req in self.pending_read_indices.iter_mut() {
-                        req.read.ack(
-                            reply.peer_id,
-                            reply.term,
-                            reply.read_round,
-                            &self.core.cluster_config,
-                        );
-                    }
-                    self.check_read_indices();
-                }
-                Ok(RpcMessage::InstallSnapshotResponse(reply))
-            }
-            RpcMessage::TimeoutNow(args) => {
-                let (reply, vote) = self.core.handle_timeout_now(&args, &self.db);
-                self.after_core();
-                if let Some(vote) = vote {
-                    self.restart_election_timer();
-                    self.send_request_votes(&vote);
-                }
-                Ok(RpcMessage::TimeoutNowResponse(reply))
-            }
-            RpcMessage::TimeoutNowResponse(reply) => {
-                // Fire-and-forget response, just log it
-                tracing::debug!(
-                    "Received TimeoutNowResponse: term={}, success={}",
-                    reply.term,
-                    reply.success
-                );
-                Ok(RpcMessage::TimeoutNowResponse(reply))
-            }
-            RpcMessage::PreVote(_)
-            | RpcMessage::PreVoteResponse(_)
-            | RpcMessage::Removed { .. }
-            | RpcMessage::AskRemoved { .. }
-            | RpcMessage::GiveUp { .. } => {
-                anyhow::bail!("a message for MultiRaft")
-            }
-        }
-    }
-
-    fn apply_logs(&mut self) {
-        while self.core.commit_index > self.last_applied {
-            self.last_applied += 1;
-            let log_index = self.last_applied - self.core.last_included_index;
-            if log_index < self.core.log.len() {
-                let command = self.core.log[log_index].command.clone();
-
-                // Handle membership commands specially - they modify RaftNode itself
-                match command {
-                    Command::Membership(ref cmd) => {
-                        self.apply_membership_command(cmd, self.last_applied)
-                    }
-                    Command::App(ref cmd) => {
-                        self.app_state.lock().expect("Mutex poisoned").apply(cmd)
-                    }
-                    Command::NoOp => {}
-                }
-                // After applying a log entry, check if any pending read indices can be satisfied
-                self.check_read_indices();
-            } else {
-                tracing::warn!(
-                    "Warning: log_index {} >= log.len() {} during apply_logs. last_applied={}, last_included_index={}",
-                    log_index, self.core.log.len(), self.last_applied, self.core.last_included_index
-                );
-            }
-            // Send pending reply if we have one for this index (entry committed and applied)
-            if let Some(reply) = self.pending_replies.remove(&self.last_applied) {
-                reply.applied();
-            }
-        }
-    }
-
-    fn apply_membership_command(&mut self, cmd: &MembershipCommand, index: usize) {
-        self.core.apply_membership(cmd, index, &self.db);
-        self.after_core();
-    }
-
-    /// Periodic check: abandons an add that did not catch up in time, or
-    /// promotes the servers being added once they have.
-    fn check_promote_non_voting_members(&mut self) -> Result<()> {
-        if let ConfigChangeState::AddingServers { started_at, .. } = &self.core.config_change_state
-        {
-            if self.monotonic_time.saturating_sub(*started_at) > CATCH_UP_TIMEOUT_TICKS {
-                for id in self.core.abandon_add() {
-                    self.server_roles.remove(&id);
-                }
-                return Ok(());
-            }
-        }
-        self.core.promote_if_caught_up(&self.db)?;
-        Ok(())
-    }
-
-    /// Check if joint consensus is committed and finalize
-    fn check_finalize_joint_consensus(&mut self) -> Result<()> {
-        self.core.finalize_if_committed(&self.db)
-    }
-
-    /// Handle a client request to add servers (public API)
-    /// This implements the safe multi-phase protocol
-    pub async fn handle_add_servers_request(
-        &mut self,
-        servers: HashMap<usize, String>,
-    ) -> Result<(), String> {
-        let ids: Vec<usize> = servers.keys().copied().collect();
-        self.core.begin_add(servers, self.monotonic_time)?;
-        for server_id in ids {
-            self.server_roles.insert(server_id, ServerRole::NonVoting);
-        }
-        tracing::info!("Servers added as non-voting members, waiting for catch-up");
-        Ok(())
-    }
-
-    /// Handle a client request to remove servers (public API)
-    pub async fn handle_remove_servers_request(
-        &mut self,
-        server_ids: Vec<usize>,
-    ) -> Result<(), String> {
-        self.core.begin_remove(&server_ids, &self.db)
-    }
-}
-
 #[cfg(test)]
 mod conformance;
 #[cfg(test)]
@@ -3708,54 +2285,9 @@ mod tests {
     // The groups of these tests replicate a state machine of numbers.
     type Command = super::Command<u64>;
     type LogEntry = super::LogEntry<u64>;
-    type Event = super::Event<u64>;
-    type RpcMessage = super::RpcMessage<u64>;
     type AppendEntriesArgs = super::AppendEntriesArgs<u64>;
     type Replication = super::Replication<u64>;
     type RaftCore = super::RaftCore<u64>;
-    type RaftNode = super::RaftNode<TestState>;
-    type RaftNodeConfig = super::RaftNodeConfig<TestState>;
-
-    #[derive(Debug, Default, Serialize, Deserialize)]
-    struct TestState {
-        applied: Vec<u64>,
-        leader_term: u64,
-    }
-
-    impl StateMachine for TestState {
-        type Command = u64;
-
-        fn apply(&mut self, command: &u64) {
-            self.applied.push(*command);
-        }
-
-        fn snapshot(&self) -> Result<Vec<u8>> {
-            Ok(serde_json::to_vec(self)?)
-        }
-
-        fn restore(data: &[u8]) -> Result<Self> {
-            Ok(serde_json::from_slice(data)?)
-        }
-
-        fn set_leadership(&mut self, term: u64) {
-            self.leader_term = term;
-        }
-    }
-
-    /// The state machine learns the term it leads in, and that it no longer
-    /// leads.
-    #[tokio::test]
-    async fn test_the_state_machine_is_told_of_leadership() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut node, _tx) = leader_node(dir.path(), ["http://127.0.0.1:9"; 2]);
-        let term = |node: &RaftNode| node.app_state.lock().unwrap().leader_term;
-        assert_eq!(term(&node), node.core.current_term);
-        assert_ne!(term(&node), 0);
-        node.core
-            .step_down(&node.db, node.core.current_term + 1, None);
-        node.after_core();
-        assert_eq!(term(&node), 0);
-    }
 
     #[test]
     fn test_load_state_rejects_unreadable_state() {
@@ -3770,8 +2302,7 @@ mod tests {
             db.put(b"log:1", serde_json::to_vec(&entry).unwrap())
                 .unwrap();
             db.put(key, val).unwrap();
-            let state = Arc::new(Mutex::new(TestState::default()));
-            RaftNode::load_state(&db, &state).map(|(term, _, log, _, _, _)| (term, log.len()))
+            load_raft_state::<u64, _>(&db).map(|(term, _, log, _, _, _)| (term, log.len()))
         };
         assert_eq!(load(b"unrelated", b"x").unwrap(), (3, 2));
         assert!(load(b"term", b"bad").is_err(), "corrupt term");
@@ -3787,8 +2318,7 @@ mod tests {
     fn test_peer_index_finds_the_peer_by_id() {
         let dir = tempfile::tempdir().unwrap();
         let db = DB::open_default(dir.path()).unwrap();
-        let state = Arc::new(Mutex::new(TestState::default()));
-        let persisted = RaftNode::load_state(&db, &state).unwrap();
+        let persisted = load_raft_state::<u64, _>(&db).unwrap();
         // Node 1's id is a substring of node 12's address, which comes first.
         let members = HashMap::from([
             (3, "http://m3:1".to_string()),
@@ -3976,7 +2506,7 @@ mod tests {
                 members: HashMap::from([member(1), member(2)]),
                 version: 2,
             },
-            data: serde_json::to_vec(&TestState::default()).unwrap(),
+            data: vec![],
             read_round: 0,
         }
     }
@@ -4013,8 +2543,7 @@ mod tests {
             .unwrap();
         assert!(!restore, "the state machine is ahead of the snapshot");
         assert_eq!((core.last_log_index(), core.commit_index), (3, 3));
-        let state = Arc::new(Mutex::new(TestState::default()));
-        let (_, _, log, snapshot_index, _, _) = RaftNode::load_state(&db, &state).unwrap();
+        let (_, _, log, snapshot_index, _, _) = load_raft_state::<u64, _>(&db).unwrap();
         assert_eq!((snapshot_index, log.len()), (2, 2), "entry 3 stored");
     }
 
@@ -4177,12 +2706,11 @@ mod tests {
         core.handle_install_snapshot(&snapshot_of_two(2, 2), 0, &db)
             .unwrap();
         assert_eq!(core.last_log_index(), 2);
-        let state = Arc::new(Mutex::new(TestState::default()));
-        let (_, _, log, snapshot_index, _, _) = RaftNode::load_state(&db, &state).unwrap();
+        let (_, _, log, snapshot_index, _, _) = load_raft_state::<u64, _>(&db).unwrap();
         assert_eq!((snapshot_index, log.len()), (2, 1), "entry 3 deleted");
     }
 
-    /// A node of a cluster the test drives by hand: RaftNode's steps on a
+    /// A node of a cluster the test drives by hand: a driver's steps on a
     /// RaftCore, with messages delivered at once.
     struct Peer {
         core: RaftCore,
@@ -4219,7 +2747,7 @@ mod tests {
             self.applied = self.core.last_included_index;
         }
 
-        /// RaftNode::apply_logs, for the configuration entries.
+        /// Applies the configuration entries.
         fn apply(&mut self) {
             while self.applied < self.core.commit_index {
                 self.applied += 1;
@@ -4460,7 +2988,7 @@ mod tests {
         let db = DB::open_default(dir.path()).unwrap();
         let mut core = RaftCore::new(1, member(1).1, (1, Some(1), log, 0, 0, None), initial);
         core.role = Role::Leader;
-        // C-new is committed, so the next change may start, but RaftNode
+        // C-new is committed, so the next change may start, but the driver
         // has not applied it yet.
         core.commit_index = 2;
         core.begin_remove(&[2], &db).unwrap();
@@ -4476,7 +3004,11 @@ mod tests {
 
     #[test]
     fn test_a_server_to_be_added_does_not_campaign() {
-        let initial = RaftNode::initial_config(4, &Start::Join);
+        // As a node that is started to join a cluster.
+        let initial = ClusterConfiguration::Simple {
+            members: HashMap::new(),
+            version: 0,
+        };
         let dir = tempfile::tempdir().unwrap();
         let db = DB::open_default(dir.path()).unwrap();
         let mut core = boot_core(4, &db, &initial);
@@ -4622,33 +3154,30 @@ mod tests {
         let mut nodes: Vec<RaftCore> = (1..=3)
             .map(|id| boot_core(id, &dbs[id - 1], &initial))
             .collect();
-        let t0 = Instant::now();
-        let window = Duration::from_millis(ELECTION_TIMEOUT_MS.end);
-        let lease = Duration::from_millis(ELECTION_TIMEOUT_MS.start);
+        // In milliseconds: the longest and shortest election timeouts.
+        let (window, lease) = (3000, 1500);
 
         // 1 is elected with 3's vote.
         let vote = nodes[0].start_election(&dbs[0]).unwrap().unwrap();
         let reply = nodes[2].handle_request_vote(&vote, false, &dbs[2]).unwrap();
         nodes[0].handle_vote_reply(&reply, &dbs[0]);
         assert_eq!(nodes[0].role, Role::Leader);
-        let mut replies = ReplyTimes::default();
-        replies.start(t0);
 
         // For a while 1's AppendEntries reach 3 (3's replies are lost), so 3
         // heard from a leader recently and ignores 2.
-        let mut last_contact = t0;
-        let mut now = t0;
+        let mut last_contact = 0;
+        let mut now = 0;
         let mut stepped_down = false;
-        while now < t0 + 2 * window && !stepped_down {
-            now += Duration::from_millis(100);
+        while now < 2 * window && !stepped_down {
+            now += 100;
             let to_3 = nodes[0].peer_index(3).unwrap();
             if let Replication::AppendEntries(args) = nodes[0].replication_for(to_3) {
                 nodes[2].handle_append_entries(&args, &dbs[2]).unwrap();
                 last_contact = now;
             }
             let vote = nodes[1].start_election(&dbs[1]).unwrap().unwrap();
-            let recent = now.duration_since(last_contact) < lease
-                && nodes[2].current_term == nodes[0].current_term;
+            let recent =
+                now - last_contact < lease && nodes[2].current_term == nodes[0].current_term;
             let reply = nodes[2]
                 .handle_request_vote(&vote, recent, &dbs[2])
                 .unwrap();
@@ -4658,8 +3187,9 @@ mod tests {
                 Role::Leader,
                 "3 ignores 2 while 1 reaches it"
             );
-            if let Some(heard) = replies.heard(now, window) {
-                stepped_down = nodes[0].check_quorum(&heard, &dbs[0]);
+            // No reply reaches 1.
+            if now > window {
+                stepped_down = nodes[0].check_quorum(&HashSet::new(), &dbs[0]);
             }
         }
         assert!(stepped_down, "1 heard from no majority: it steps down");
@@ -4673,362 +3203,6 @@ mod tests {
             nodes[2].handle_vote_reply(&reply, &dbs[2]);
         }
         assert_eq!(nodes[2].role, Role::Leader);
-    }
-
-    #[test]
-    fn test_reply_times_report_the_peers_heard_within_the_window() {
-        let t0 = Instant::now();
-        let s = Duration::from_secs(1);
-        let mut times = ReplyTimes::default();
-        assert_eq!(times.heard(t0, 3 * s), None, "not a leader");
-        times.start(t0);
-        times.record(2, t0 + s);
-        times.record(3, t0 + 2 * s);
-        assert_eq!(
-            times.heard(t0 + 2 * s, 3 * s),
-            None,
-            "led for less than the window"
-        );
-        assert_eq!(times.heard(t0 + 3 * s, 3 * s), Some(HashSet::from([2, 3])));
-        assert_eq!(times.heard(t0 + 4 * s, 3 * s), Some(HashSet::from([3])));
-        times.start(t0 + 5 * s);
-        assert_eq!(
-            times.heard(t0 + 8 * s, 3 * s),
-            Some(HashSet::new()),
-            "a new term starts over"
-        );
-    }
-
-    #[test]
-    fn test_a_leader_contact_counts_in_its_term_only() {
-        let t0 = Instant::now();
-        let ms = Duration::from_millis;
-        assert!(!heard_leader_recently(None, 2, t0));
-        assert!(heard_leader_recently(Some((2, t0)), 2, t0 + ms(1000)));
-        assert!(
-            !heard_leader_recently(Some((2, t0)), 2, t0 + ms(1500)),
-            "too old"
-        );
-        assert!(
-            !heard_leader_recently(Some((2, t0)), 3, t0 + ms(100)),
-            "the term rose since: that leader is not current"
-        );
-    }
-
-    /// Node 1 of nodes 1, 2 and 3 (at `peer_urls`), elected leader of
-    /// term 1 with node 2's vote; its store is in `dir`.
-    fn leader_node(dir: &std::path::Path, peer_urls: [&str; 2]) -> (RaftNode, mpsc::Sender<Event>) {
-        let (tx, rx) = mpsc::channel(1024);
-        let mut node = RaftNode::new(RaftNodeConfig {
-            id: 1,
-            start: Start::Member {
-                raft_url: "http://127.0.0.1:1".to_string(),
-                peers: vec![(2, peer_urls[0].to_string()), (3, peer_urls[1].to_string())],
-            },
-            client_address: "127.0.0.1:2".to_string(),
-            storage_dir: dir.to_str().unwrap().to_string(),
-            app_state: Arc::new(Mutex::new(TestState::default())),
-            inbox: rx,
-            self_tx: tx.clone(),
-            // The test's peers serve plain HTTP.
-            http_client: reqwest::Client::new(),
-        });
-        node.core.start_election(&node.db).unwrap().unwrap();
-        let reply = RequestVoteReply {
-            term: node.core.current_term,
-            vote_granted: true,
-            peer_id: 2,
-        };
-        node.core.handle_vote_reply(&reply, &node.db);
-        node.after_core();
-        assert_eq!(node.core.role, Role::Leader);
-        (node, tx)
-    }
-
-    /// After a stall of the event loop longer than check-quorum's window,
-    /// a reply that arrived during the stall is still queued when the tick
-    /// runs: the tick handles it before it decides, and stays leader.
-    #[tokio::test]
-    async fn test_a_tick_after_a_stall_counts_the_replies_queued_meanwhile() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut node, tx) = leader_node(dir.path(), ["http://127.0.0.1:9", "http://127.0.0.1:9"]);
-        // The leader has led, and heard nothing, for longer than the window.
-        let window = Duration::from_millis(ELECTION_TIMEOUT_MS.end);
-        node.reply_times
-            .start(Instant::now() - window - Duration::from_millis(500));
-        let reply = AppendEntriesReply {
-            term: node.core.current_term,
-            success: true,
-            match_index: 1,
-            peer_id: 2,
-            read_round: node.core.read_round,
-        };
-        tx.send(Event::Rpc {
-            msg: RpcMessage::AppendEntriesResponse(reply),
-            reply_tx: None,
-        })
-        .await
-        .unwrap();
-        node.tick().await.unwrap();
-        assert_eq!(
-            node.core.role,
-            Role::Leader,
-            "node 2 answered: 1 and 2 are a majority"
-        );
-        assert_eq!(node.core.commit_index, 1, "and the reply was recorded");
-    }
-
-    /// A peer whose install of a snapshot takes longer than the other
-    /// RPCs' 1.5 s timeout, and longer than check-quorum's window, while
-    /// the third member is down: the leader sends the snapshot once, waits
-    /// for it, and stays leader.
-    #[tokio::test]
-    async fn test_a_slow_snapshot_install_is_sent_once_and_keeps_the_leader() {
-        use axum::{routing::post, Json, Router};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let install = Duration::from_millis(ELECTION_TIMEOUT_MS.end + 1000);
-        let sent = Arc::new(AtomicUsize::new(0));
-        let counter = sent.clone();
-        let app = Router::new()
-            .route(
-                "/raft/snapshot",
-                post(move |Json(args): Json<InstallSnapshotArgs>| {
-                    let counter = counter.clone();
-                    async move {
-                        counter.fetch_add(1, Ordering::SeqCst);
-                        tokio::time::sleep(install).await;
-                        Json(InstallSnapshotReply {
-                            term: args.term,
-                            last_included_index: args.last_included_index,
-                            peer_id: 2,
-                            read_round: args.read_round,
-                        })
-                    }
-                }),
-            )
-            .route(
-                "/raft/append",
-                post(|Json(args): Json<AppendEntriesArgs>| async move {
-                    Json(AppendEntriesReply {
-                        term: args.term,
-                        success: true,
-                        match_index: args.prev_log_index + args.entries.len(),
-                        peer_id: 2,
-                        read_round: args.read_round,
-                    })
-                }),
-            );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let peer2 = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-
-        // Node 3 is down. Node 1 commits its NoOp with node 2, compacts, and
-        // takes node 2 to lack the snapshot.
-        let dir = tempfile::tempdir().unwrap();
-        let (mut node, tx) = leader_node(dir.path(), [&peer2, "http://127.0.0.1:9"]);
-        let ack = AppendEntriesReply {
-            term: node.core.current_term,
-            success: true,
-            match_index: 1,
-            peer_id: 2,
-            read_round: node.core.read_round,
-        };
-        node.core.handle_append_reply(&ack, &node.db);
-        node.core.advance_commit();
-        node.apply_logs();
-        node.create_snapshot().unwrap();
-        assert_eq!(node.core.last_included_index, 1);
-        let to_2 = node.core.peer_index(2).unwrap();
-        node.core.next_index[to_2] = 1;
-        node.reply_times.start(Instant::now());
-        tokio::spawn(async move { node.run().await });
-
-        let start = Instant::now();
-        while start.elapsed() < install + Duration::from_millis(1500) {
-            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-            tx.send(Event::GetClusterInfo { reply_tx }).await.unwrap();
-            let info = reply_rx.await.unwrap();
-            assert_eq!(
-                info.role,
-                Role::Leader,
-                "stepped down after {:?}",
-                start.elapsed()
-            );
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        assert_eq!(sent.load(Ordering::SeqCst), 1, "the snapshot is sent once");
-    }
-
-    /// A follower that never answers the first AppendEntries (lost on the
-    /// way, or stuck) keeps getting heartbeats while the leader waits for
-    /// it: it never goes as long as its shortest election timeout without
-    /// one, so it does not start an election.
-    #[tokio::test]
-    async fn test_a_swallowed_append_does_not_silence_the_leader() {
-        use axum::{routing::post, Json, Router};
-        let arrivals = Arc::new(Mutex::new(Vec::<Instant>::new()));
-        let a = arrivals.clone();
-        let app = Router::new().route(
-            "/raft/append",
-            post(move |Json(args): Json<AppendEntriesArgs>| {
-                let a = a.clone();
-                async move {
-                    let first = {
-                        let mut a = a.lock().unwrap();
-                        a.push(Instant::now());
-                        a.len() == 1
-                    };
-                    if first {
-                        tokio::time::sleep(Duration::from_secs(60)).await;
-                    }
-                    Json(AppendEntriesReply {
-                        term: args.term,
-                        success: true,
-                        match_index: args.prev_log_index + args.entries.len(),
-                        peer_id: 2,
-                        read_round: args.read_round,
-                    })
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let peer2 = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-
-        let dir = tempfile::tempdir().unwrap();
-        let (mut node, _tx) = leader_node(dir.path(), [&peer2, "http://127.0.0.1:9"]);
-        node.reply_times.start(Instant::now());
-        let start = Instant::now();
-        tokio::spawn(async move { node.run().await });
-        tokio::time::sleep(Duration::from_millis(5000)).await;
-
-        let arrivals = arrivals.lock().unwrap().clone();
-        let mut last = start;
-        let mut longest = Duration::ZERO;
-        for t in arrivals.iter().chain([Instant::now()].iter()) {
-            longest = longest.max(t.duration_since(last));
-            last = *t;
-        }
-        assert!(
-            longest < Duration::from_millis(ELECTION_TIMEOUT_MS.start),
-            "the follower went {:?} without a request ({} requests)",
-            longest,
-            arrivals.len()
-        );
-    }
-
-    /// A follower whose disk takes 2 s to store each AppendEntries (longer
-    /// than the 1.5 s the leader used to wait), with the third member down:
-    /// the leader has one AppendEntries in flight to it at a time (and
-    /// heartbeats meanwhile), gets every reply, and stays leader.
-    #[tokio::test]
-    async fn test_a_follower_on_a_slow_disk_gets_one_request_at_a_time() {
-        use axum::{routing::post, Json, Router};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let fsync = Duration::from_millis(2000);
-        let open = Arc::new(AtomicUsize::new(0));
-        let most = Arc::new(AtomicUsize::new(0));
-        let total = Arc::new(AtomicUsize::new(0));
-        let (o, m, n) = (open.clone(), most.clone(), total.clone());
-        let app = Router::new().route(
-            "/raft/append",
-            post(move |Json(args): Json<AppendEntriesArgs>| {
-                let (o, m, n) = (o.clone(), m.clone(), n.clone());
-                async move {
-                    // Counts the requests with entries: the heartbeats sent
-                    // meanwhile are cut off and sent again.
-                    let stored = !args.entries.is_empty();
-                    if stored {
-                        n.fetch_add(1, Ordering::SeqCst);
-                        let now_open = o.fetch_add(1, Ordering::SeqCst) + 1;
-                        m.fetch_max(now_open, Ordering::SeqCst);
-                    }
-                    tokio::time::sleep(fsync).await;
-                    if stored {
-                        o.fetch_sub(1, Ordering::SeqCst);
-                    }
-                    Json(AppendEntriesReply {
-                        term: args.term,
-                        success: true,
-                        match_index: args.prev_log_index + args.entries.len(),
-                        peer_id: 2,
-                        read_round: args.read_round,
-                    })
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let peer2 = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-
-        let dir = tempfile::tempdir().unwrap();
-        let (mut node, tx) = leader_node(dir.path(), [&peer2, "http://127.0.0.1:9"]);
-        // Node 2 lacks the NoOp: the first AppendEntries carries it.
-        let to_2 = node.core.peer_index(2).unwrap();
-        node.core.next_index[to_2] = 1;
-        node.reply_times.start(Instant::now());
-        tokio::spawn(async move { node.run().await });
-
-        let start = Instant::now();
-        let mut commit = 0;
-        while start.elapsed() < Duration::from_millis(7000) {
-            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-            tx.send(Event::GetClusterInfo { reply_tx }).await.unwrap();
-            let info = reply_rx.await.unwrap();
-            assert_eq!(
-                info.role,
-                Role::Leader,
-                "stepped down after {:?}",
-                start.elapsed()
-            );
-            commit = info.commit_index;
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        assert_eq!(commit, 1, "the NoOp committed with node 2");
-        assert_eq!(
-            most.load(Ordering::SeqCst),
-            1,
-            "one AppendEntries in flight at a time"
-        );
-        assert!(
-            total.load(Ordering::SeqCst) <= 2,
-            "{} AppendEntries with entries",
-            total.load(Ordering::SeqCst)
-        );
-    }
-
-    #[test]
-    fn test_a_request_in_flight_counts_only_if_the_peer_was_answering() {
-        let t0 = Instant::now();
-        let s = Duration::from_secs(1);
-        let window = 3 * s;
-        let mut times = ReplyTimes::default();
-        times.start(t0);
-        assert!(times.answering_at(2, t0 + s, window), "just elected");
-        assert!(
-            !times.answering_at(2, t0 + 4 * s, window),
-            "silent since the election"
-        );
-        times.record(2, t0 + 5 * s);
-        assert!(times.answering_at(2, t0 + 7 * s, window));
-        assert!(
-            !times.answering_at(2, t0 + 9 * s, window),
-            "a resend to a silent peer"
-        );
-
-        let in_flight = RpcsInFlight::default();
-        assert!(in_flight.start("p", t0, t0 + window));
-        assert!(!in_flight.start("p", t0 + s, t0 + 4 * s), "one at a time");
-        assert_eq!(in_flight.sent_at("p", t0 + s), Some(t0));
-        assert_eq!(in_flight.sent_at("p", t0 + window), None, "timed out");
-        assert!(in_flight.start("p", t0 + window, t0 + 2 * window));
-        in_flight.finish("p", t0);
-        assert!(
-            in_flight.sent_at("p", t0 + 4 * s).is_some(),
-            "the end of an older request"
-        );
-        in_flight.finish("p", t0 + window);
-        assert!(in_flight.sent_at("p", t0 + 4 * s).is_none());
     }
 
     #[test]
@@ -5166,149 +3340,9 @@ mod tests {
         );
     }
 
-    /// RaftNode::new's start of node `id` from its store.
+    /// The start of node `id` from its store.
     fn boot_core(id: usize, db: &DB, initial: &ClusterConfiguration) -> RaftCore {
-        let state = Arc::new(Mutex::new(TestState::default()));
-        let persisted = RaftNode::load_state(db, &state).unwrap();
+        let persisted = load_raft_state(db).unwrap();
         RaftCore::new(id, member(id).1, persisted, initial.clone())
-    }
-
-    /// Each member of a statically started cluster sends Raft RPCs to the
-    /// URLs of the configuration the leader replicates, so the leader's own
-    /// entry must be its Raft URL, not the gRPC address clients use: as the
-    /// gRPC address "192.168.10.100:51012" it cut node 1 off for good.
-    #[test]
-    fn test_every_member_of_a_new_cluster_is_named_by_its_raft_url() {
-        let peers = [
-            "2=https://192.168.10.101:51023".to_string(),
-            "3=https://192.168.10.102:51033".to_string(),
-        ];
-        let start = RaftNode::member_start(1, "https://192.168.10.100:51013", &peers).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let (tx, rx) = mpsc::channel(16);
-        let node = RaftNode::new(RaftNodeConfig {
-            id: 1,
-            start,
-            client_address: "192.168.10.100:51012".to_string(),
-            storage_dir: dir.path().to_str().unwrap().to_string(),
-            app_state: Arc::new(Mutex::new(TestState::default())),
-            inbox: rx,
-            self_tx: tx,
-            http_client: reqwest::Client::new(),
-        });
-        let members = node.core.cluster_config.all_members();
-        assert_eq!(
-            members,
-            HashMap::from([
-                (1, "https://192.168.10.100:51013".to_string()),
-                (2, "https://192.168.10.101:51023".to_string()),
-                (3, "https://192.168.10.102:51033".to_string()),
-            ])
-        );
-        for url in members.values() {
-            check_raft_url(url).unwrap();
-        }
-        // Clients are still redirected to the gRPC address.
-        assert_eq!(node.core.client_address, "192.168.10.100:51012");
-    }
-
-    #[test]
-    fn test_a_raft_url_is_an_https_url_of_a_host_and_port() {
-        for good in [
-            "https://10.0.0.1:8080",
-            "https://master-0.dfs:8080",
-            "https://h:443",
-            "https://[::1]:8080",
-        ] {
-            assert_eq!(check_raft_url(good), Ok(()), "{}", good);
-        }
-        for bad in [
-            "192.168.10.100:51012",
-            "master:50051",
-            "http://10.0.0.1:8080",
-            "https://10.0.0.1:8080/",
-            "https://10.0.0.1:8080/raft",
-            "https://u@10.0.0.1:8080",
-            "https://10.0.0.1:8080?x",
-            "https://h",
-            "https://10.0.0.1",
-            "https://[::1]",
-            "",
-        ] {
-            assert!(check_raft_url(bad).is_err(), "{} accepted", bad);
-        }
-    }
-
-    #[test]
-    fn test_a_node_is_started_only_with_raft_urls() {
-        let ok = |url: &str, peers: &[&str]| {
-            let peers: Vec<String> = peers.iter().map(|p| p.to_string()).collect();
-            RaftNode::member_start(1, url, &peers).map(|_| ())
-        };
-        assert!(ok("https://a:1", &["2=https://b:1"]).is_ok());
-        assert!(ok("a:50051", &["2=https://b:1"]).is_err(), "own URL");
-        assert!(ok("https://a:1", &["2=b:50051"]).is_err(), "peer URL");
-        assert!(ok("https://a:1", &["1=https://b:1"]).is_err(), "own id");
-        assert!(
-            ok("https://a:1", &["2=https://b:1", "2=https://c:1"]).is_err(),
-            "id twice"
-        );
-        assert!(ok("https://a:1", &["https://b:1"]).is_err(), "no id");
-    }
-
-    /// A server is added by its Raft URL: the configuration with it is
-    /// replicated, and every member sends it Raft RPCs at that URL.
-    #[tokio::test]
-    async fn test_a_server_is_added_only_by_its_raft_url() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut node, _tx) = leader_node(dir.path(), ["http://127.0.0.1:9", "http://127.0.0.1:9"]);
-        let add = |address: &str| {
-            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-            (
-                Event::ChangeMembership {
-                    change: MembershipChange::Add {
-                        server_id: 4,
-                        address: address.to_string(),
-                    },
-                    reply_tx,
-                },
-                reply_rx,
-            )
-        };
-        let (event, reply) = add("10.0.0.4:50051");
-        node.handle_event(event).await.unwrap();
-        assert!(
-            matches!(reply.await, Ok(Err(MembershipChangeError::Rejected(_)))),
-            "a gRPC address was added"
-        );
-        assert!(node.core.non_voting_members.is_empty());
-        let (event, reply) = add("https://10.0.0.4:8080");
-        node.handle_event(event).await.unwrap();
-        assert!(matches!(reply.await, Ok(Ok(()))));
-        assert_eq!(
-            node.core.non_voting_members.get(&4).map(String::as_str),
-            Some("https://10.0.0.4:8080")
-        );
-    }
-
-    #[test]
-    fn test_parse_peer_explicit_id() {
-        assert_eq!(
-            RaftNode::parse_peer("2=http://localhost:8081"),
-            Some((2, "http://localhost:8081".to_string()))
-        );
-    }
-
-    #[test]
-    fn test_parse_peer_kubernetes_hostname() {
-        assert_eq!(
-            RaftNode::parse_peer("http://dfs-metaserver-1.dfs:8080"),
-            Some((2, "http://dfs-metaserver-1.dfs:8080".to_string()))
-        );
-    }
-
-    #[test]
-    fn test_parse_peer_unresolvable() {
-        assert_eq!(RaftNode::parse_peer("http://localhost:8081"), None);
     }
 }

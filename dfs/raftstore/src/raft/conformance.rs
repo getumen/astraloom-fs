@@ -10,12 +10,12 @@
 //! `snapshot_args`), the delivery of a message to its receiver
 //! (`handle_request_vote`, `handle_vote_reply`, `handle_append_entries`,
 //! `handle_append_reply` then `advance_commit`, `handle_install_snapshot`,
-//! `handle_install_snapshot_reply`, as `RaftNode` runs them), a delivery
+//! `handle_install_snapshot_reply`, as a driver runs them), a delivery
 //! that leaves the message in flight to be delivered again, a lost message,
-//! and a crash and restart (`RaftNode::load_state` from the store, then
+//! and a crash and restart (`load_raft_state` from the store, then
 //! `RaftCore::new`, which takes the configuration of the log or snapshot). Messages in flight can be delivered in
 //! any order. A leader also registers linearizable reads
-//! (`register_read`); as `RaftNode` does, a successful AppendEntries or
+//! (`register_read`); as a driver does, a successful AppendEntries or
 //! InstallSnapshot reply acks them (`PendingRead::ack`), a node serves those
 //! that are `ready` at its applied index, and a leader that steps down or a
 //! restart drops them.
@@ -25,7 +25,7 @@
 //! removes a server (`begin_remove`) and appends C-new once C-old,new is
 //! committed (`finalize_if_committed`); a node's configuration is that of
 //! its log, and every node applies the configuration entries it commits
-//! (`apply_membership`, as `RaftNode::apply_logs` does). Snapshots: a node compacts its log up to
+//! (`apply_membership`, as a driver does). Snapshots: a node compacts its log up to
 //! its applied index (`compact`, with its state machine as the data). The
 //! state machine of a node is the set of indexes it applied, stored in a
 //! snapshot's data.
@@ -47,9 +47,9 @@
 //! model take the same steps from the same states.
 
 use super::{
-    AppendReplyOutcome, ClusterConfiguration, ConfigChangeState, InstallSnapshotArgs,
-    InstallSnapshotReply, MembershipCommand, PendingRead, RaftStore, RequestVoteArgs,
-    RequestVoteReply, Role, Start, StateMachine, TimeoutNowArgs,
+    load_raft_state, AppendReplyOutcome, ClusterConfiguration, ConfigChangeState,
+    InstallSnapshotArgs, InstallSnapshotReply, MembershipCommand, PendingRead, RaftStore,
+    RequestVoteArgs, RequestVoteReply, Role, TimeoutNowArgs,
 };
 use anyhow::Result;
 use std::cell::RefCell;
@@ -62,21 +62,8 @@ use std::thread;
 /// number of a client's request.
 type Applied = BTreeSet<usize>;
 
-impl StateMachine for Applied {
-    type Command = usize;
-
-    /// The test applies entries itself, by their index.
-    fn apply(&mut self, _: &usize) {
-        unreachable!()
-    }
-
-    fn snapshot(&self) -> Result<Vec<u8>> {
-        Ok(serde_json::to_vec(self)?)
-    }
-
-    fn restore(data: &[u8]) -> Result<Self> {
-        Ok(serde_json::from_slice(data)?)
-    }
+fn applied_of(data: &[u8]) -> Applied {
+    serde_json::from_slice(data).expect("a snapshot")
 }
 
 type Command = super::Command<usize>;
@@ -85,7 +72,6 @@ type AppendEntriesArgs = super::AppendEntriesArgs<usize>;
 type AppendEntriesReply = super::AppendEntriesReply;
 type Replication = super::Replication<usize>;
 type RaftCore = super::RaftCore<usize>;
-type RaftNode = super::RaftNode<Applied>;
 
 const NODES: [usize; 3] = [1, 2, 3];
 
@@ -294,32 +280,31 @@ fn members(ids: impl IntoIterator<Item = usize>) -> HashMap<usize, String> {
     ids.into_iter().map(|n| (n, address(n))).collect()
 }
 
-/// The configuration node `id` starts with (Raft.tla's InitCfgOf), as
-/// RaftNode::new makes it: the initial members, or none for a node started
-/// to join them.
+/// The configuration node `id` starts with (Raft.tla's InitCfgOf): the
+/// initial members, or none for a node started to join them.
 fn initial_config(id: usize, b: &Bounds) -> ClusterConfiguration {
-    let start = if id > b.init_members {
-        Start::Join
+    let initial = if id > b.init_members {
+        0
     } else {
-        Start::Member {
-            raft_url: address(id),
-            peers: (1..=b.init_members)
-                .filter(|&n| n != id)
-                .map(|n| (n, address(n)))
-                .collect(),
-        }
+        b.init_members
     };
-    RaftNode::initial_config(id, &start)
+    ClusterConfiguration::Simple {
+        members: members(1..=initial),
+        version: 0,
+    }
 }
 
-/// A node as it starts after a crash: RaftNode::new's loads and
-/// RaftCore::new, and the state machine of its snapshot.
+/// A node as it starts after a crash: what it loads, RaftCore::new, and the
+/// state of its snapshot.
 fn boot(id: usize, store: &MemStore, b: &Bounds) -> Node {
-    let state = Arc::new(Mutex::new(Applied::new()));
-    let persisted = RaftNode::load_state(store, &state).expect("readable store");
+    let persisted = load_raft_state(store).expect("readable store");
+    let mut sm = Applied::new();
+    if persisted.5.is_some() {
+        let data = store.read_snapshot().expect("readable store");
+        sm = applied_of(&data.expect("a snapshot"));
+    }
     let mut core = RaftCore::new(id, address(id), persisted, initial_config(id, b));
     core.catch_up_rounds = b.catch_up_rounds;
-    let sm = state.lock().unwrap().clone();
     Node {
         applied: core.last_included_index,
         core,
@@ -488,7 +473,7 @@ impl Msg {
                 a.last_included_index,
                 a.last_included_term,
                 config_of(&a.config, p),
-                data_index(&Applied::restore(&a.data).expect("a snapshot")),
+                data_index(&applied_of(&a.data)),
                 a.read_round,
             ),
             Msg::SnapshotReply(to, m) => Key::InstallSnapshotReply(
@@ -516,17 +501,17 @@ const PERMUTATIONS: [[usize; 3]; 6] = [
 struct Node {
     core: RaftCore,
     store: MemStore,
-    /// RaftNode's last_applied.
+    /// The index the node applied.
     applied: usize,
     /// The state machine: the indexes applied.
     sm: BTreeSet<usize>,
-    /// RaftNode's pending reads, each with the highest index committed
+    /// The pending reads, each with the highest index committed
     /// anywhere when it was registered (the model's ghost `need`).
     reads: Vec<(PendingRead, usize)>,
 }
 
 impl Node {
-    /// RaftNode::apply_logs: applies the committed entries in order; a
+    /// Applies the committed entries in order; a
     /// configuration entry takes effect.
     fn apply(&mut self) {
         while self.applied < self.core.commit_index {
@@ -735,14 +720,14 @@ impl World {
             events.election = true;
         }
         if node.core.take_stepped_down().is_some() {
-            // RaftNode::on_stepped_down fails the pending reads.
+            // A leader that steps down fails its pending reads.
             node.reads.clear();
             events.step_down = true;
         }
         self.serve_reads(id, events);
     }
 
-    /// RaftNode::check_read_indices.
+    /// Serves the reads that are ready.
     fn serve_reads(&mut self, id: usize, events: &mut Events) {
         let node = &mut self.nodes[id - 1];
         let applied = node.applied;
@@ -1283,7 +1268,7 @@ fn successors(w: &World, b: &Bounds) -> Vec<(Step, World, Events)> {
             }
             // SendAppendEntries: replication_for, or the snapshot. With
             // partial appends, also every shorter prefix of the entries, as
-            // RaftNode's heartbeat (none) and a request built earlier.
+            // a heartbeat (none) and a request built earlier.
             for (k, addr) in core.peers.iter().enumerate() {
                 let j = id_of(addr);
                 let mut v = w.clone();
@@ -1365,7 +1350,7 @@ fn successors(w: &World, b: &Bounds) -> Vec<(Step, World, Events)> {
             let mut v = w.clone();
             v.snapshots += 1;
             let node = v.node(i);
-            let data = node.sm.snapshot().expect("a snapshot");
+            let data = serde_json::to_vec(&node.sm).expect("a snapshot");
             node.core
                 .compact(node.applied, &data, &node.store)
                 .expect("store");
@@ -1473,7 +1458,7 @@ fn successors(w: &World, b: &Bounds) -> Vec<(Step, World, Events)> {
                         .handle_install_snapshot(args, node.applied, &node.store)
                         .expect("store");
                     if restore {
-                        node.sm = Applied::restore(&args.data).expect("a snapshot");
+                        node.sm = applied_of(&args.data);
                         node.applied = args.last_included_index;
                         events.snapshot_installed = true;
                     }

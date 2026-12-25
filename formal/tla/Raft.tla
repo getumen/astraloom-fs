@@ -36,7 +36,7 @@
    - replication_for: the leader sends a peer prev = nextIndex - 1 and the
      entries after it, with its commit index; a peer whose nextIndex is in
      the snapshot gets the snapshot (snapshot_args). With PartialAppends the
-     model sends any prefix of those entries, none included: RaftNode sends
+     model sends any prefix of those entries, none included: a driver sends
      all of them, or none as a heartbeat while an AppendEntries is in
      flight, and a request sent earlier carries a prefix of what the leader
      holds now;
@@ -63,12 +63,12 @@
      not the leader a candidate of the next term at once, sending
      RequestVote marked as a transfer; any other TimeoutNow is refused;
    - restart: a crashed node comes back as a follower with its persisted
-     term, vote, log and snapshot (RaftNode::load_state), its configuration
+     term, vote, log and snapshot (load_raft_state), its configuration
      that of its log (RaftCore::new), its peers the other members;
      commit index, votes and leader state start over.
 
    A server applies the entries it commits in the same step
-   (RaftNode::apply_logs), so its commit index is also its applied index.
+   (Replica::apply), so its commit index is also its applied index.
 
    Membership (joint consensus, one server at a time). A server's
    configuration is that of the last configuration entry in its log,
@@ -111,7 +111,7 @@
    next) and repeated (up to MaxDuplicates deliveries keep the message in
    flight). At most MaxInFlight messages are in flight at a time.
 
-   ReadIndex (RaftCore::register_read, PendingRead, and RaftNode's
+   ReadIndex (RaftCore::register_read, PendingRead, and the driver's
    handling of pending reads):
 
    - ReadIndex: a leader registers a read at index max(commit index, index
@@ -128,7 +128,7 @@
      configuration follows;
    - a confirmed read is served by its node as soon as the node's
      applied index reaches the read's index, whatever the node's role by
-     then (RaftNode::check_read_indices);
+     then (Replica::apply);
    - a leader that steps down fails its reads, and a restart loses them.
 
    Not modelled: client replies, more than one server added or removed at
@@ -176,7 +176,7 @@ CONSTANTS Servers, Nil,
           ReadAfterNoOp, ReadRounds, CommitToPrefix, PartialAppends
 
 VARIABLES
-    srv,        \* per server: its RaftCore and what RaftNode keeps for it
+    srv,        \* per server: its RaftCore and what a driver keeps for it
     messages,   \* in flight
     counts,     \* client requests, restarts, duplicates, reads, changes,
                 \* snapshots so far
@@ -203,7 +203,7 @@ Maj(M, S) == 2 * Cardinality(S \cap M) > Cardinality(M)
 JointQuorum(c, S) == Maj(c.old, S) /\ Maj(c.new, S)
 EntryCfg(e) == Cfg(e.cfg[2], e.cfg[3])
 
-\* The configuration a server starts with (RaftNode::initial_config): an
+\* The configuration a server starts with (MultiRaft::host): an
 \* initial member's is the initial members, its peers on the command line and
 \* itself. A server outside InitMembers is started to join (--join): it has
 \* no members, so it neither campaigns nor counts itself until a
@@ -240,7 +240,7 @@ LogCfg(s) == CfgAt(s, LastIndex(s))
 \* (RaftCore::config_index).
 CfgIndex(s) == IF CfgPositions(s) = {} THEN s.snap ELSE s.snap + Max(CfgPositions(s))
 
-\* A server as RaftNode::new starts it from what it persisted (load_state):
+\* A server as MultiRaft::host starts it from what it persisted (load_raft_state):
 \* a follower with nothing committed beyond its snapshot, and no membership
 \* change in progress. p holds what it persisted: term, vote, log and
 \* snapshot (snap, snapTerm, and snapCfg, the configuration as of snap, or

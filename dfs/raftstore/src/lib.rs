@@ -9,7 +9,6 @@ mod open;
 #[cfg(test)]
 mod power_failure;
 pub mod raft;
-pub mod raft_kv;
 pub mod range_disk;
 pub mod range_store;
 

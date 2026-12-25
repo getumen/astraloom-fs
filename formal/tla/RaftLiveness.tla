@@ -6,7 +6,7 @@
    out what these properties do not depend on: membership changes, crashes,
    reads, the state machine.
 
-   Time is counted in ticks (RaftNode::run's 100 ms interval). Tick
+   Time is counted in ticks (MultiRaft's ticks, coarser). Tick
    advances every clock by one; then each node whose tick handler has
    something to do (a leader, or a node whose election timer ran out) runs
    it once (NodeTick). Each node's interval has its own fixed phase, so in
@@ -18,7 +18,7 @@
    its reply take less than a tick. A message on a broken link is lost when
    it is sent.
 
-   Timers, as RaftNode keeps them:
+   Timers, as MultiRaft keeps them:
    - election timer (last_election_time, election_timeout): `elapsed`
      ticks since it restarted, `timeout` drawn from Tmin..Tmax
      (ELECTION_TIMEOUT_MS) when the node campaigns, is asked to by a
@@ -28,13 +28,13 @@
      candidate whose timer ran out asks for votes (RaftCore::
      start_pre_vote). The leader's timer runs on, so a leader deposed by a
      higher term campaigns at its next tick, as in the code;
-   - leader contact (last_leader_contact, heard_leader_recently): `leaseAge`
+   - leader contact (Replica::leader_recent): `leaseAge`
      ticks since an AppendEntries or InstallSnapshot of the node's term;
      Tmin means none in this term (a term change voids it). A node that is
      the leader, or whose contact is younger than Tmin, ignores a
      RequestVote of a higher term that is not a transfer (Raft
      dissertation 4.2.3; handle_request_vote's leader_recent);
-   - check-quorum (ReplyTimes, RaftCore::check_quorum): `replyAge[i][j]`
+   - check-quorum (Replica::heard, RaftCore::check_quorum): `replyAge[i][j]`
      ticks since leader i last had a reply of its term from j, `ledFor[i]`
      ticks since it was elected. At NodeTick, a leader that has led for
      Tmax (the window, ELECTION_TIMEOUT_MS.end) and heard from no majority
@@ -67,7 +67,7 @@
      leader, which appends a NoOp and sets nextIndex to its last index + 1
      and matchIndex to 0 (become_leader; MatchFromSnapshot sets it to
      the leader's snapshot index instead);
-   - replication (send_to_peer, replication_for): a leader sends a peer
+   - replication (replication_for; MultiRaft sends in another way, see README): a leader sends a peer
      whose nextIndex is in its snapshot the snapshot, else an
      AppendEntries "append" (prev = nextIndex - 1 and every entry after
      it) if none is in flight to the peer, else, at a tick or a client
@@ -153,7 +153,7 @@ VARIABLES
     role, term, votedFor, votes, preVotes, \* RaftCore
     log, snapIdx, snapTerm, snapReq, commit,
     nextIndex, matchIndex,
-    elapsed, timeout, leaseAge,           \* RaftNode's timers
+    elapsed, timeout, leaseAge,           \* the driver's timers
     replyAge, ledFor, due, phase,
     msgs,                                 \* in flight
     faulty, timeoutNows, compactions
@@ -220,7 +220,7 @@ SnapMsg(i, j) ==
     [type |-> "IS", kind |-> "snapshot", src |-> i, dst |-> j, term |-> term[i],
      idx |-> snapIdx[i], sterm |-> snapTerm[i], sreq |-> snapReq[i]]
 
-\* send_to_peer(j, tick) with the leader's log lg, nextIndex nx for j and
+\* Sending to j (tick) with the leader's log lg, nextIndex nx for j and
 \* commit index ci, ms in flight. A request to an unreachable server is lost.
 ToPeer(ms, i, j, tick, lg, nx, ci) ==
     IF ~CanSend(j) THEN {}

@@ -76,36 +76,18 @@ impl RaftStore for RangeStore {
 mod tests {
     use super::*;
     use crate::raft::{
-        ClusterConfiguration, Command, RaftCore, RaftNode, RequestVoteArgs, StateMachine,
+        load_raft_state, ClusterConfiguration, Command, RaftCore, RaftStore, RequestVoteArgs,
     };
     use std::collections::HashMap;
-    use std::sync::Mutex;
 
-    /// A state machine that is its last command.
-    #[derive(Default)]
-    struct Last(String);
-
-    impl StateMachine for Last {
-        type Command = String;
-
-        fn apply(&mut self, command: &String) {
-            self.0 = command.clone();
-        }
-
-        fn snapshot(&self) -> Result<Vec<u8>> {
-            Ok(self.0.clone().into_bytes())
-        }
-
-        fn restore(data: &[u8]) -> Result<Self> {
-            Ok(Last(String::from_utf8(data.to_vec())?))
-        }
-    }
-
-    /// The core of a node restarted from its store, and the state machine it
-    /// loaded.
+    /// The core of a node restarted from its store, and the state of its
+    /// snapshot.
     fn boot(store: &RangeStore, members: &[usize]) -> (RaftCore<String>, String) {
-        let state = Arc::new(Mutex::new(Last::default()));
-        let persisted = RaftNode::load_state(store, &state).unwrap();
+        let persisted = load_raft_state(store).unwrap();
+        let state = match persisted.5 {
+            Some(_) => String::from_utf8(store.read_snapshot().unwrap().unwrap()).unwrap(),
+            None => String::new(),
+        };
         let initial = ClusterConfiguration::Simple {
             members: members
                 .iter()
@@ -114,8 +96,7 @@ mod tests {
             version: 0,
         };
         let core = RaftCore::new(members[0], "m:1".into(), persisted, initial);
-        let loaded = state.lock().unwrap().0.clone();
-        (core, loaded)
+        (core, state)
     }
 
     /// Two groups of one database vote, append, compact and restart without
