@@ -1,4 +1,4 @@
-//! The metadata of files on a key-value store (docs/multi_raft.md).
+//! The metadata of files on a key-value store.
 //!
 //! Here are staging a write, allocating its blocks, publishing
 //! it, also as one version of several parts, aborting it, changing a file's

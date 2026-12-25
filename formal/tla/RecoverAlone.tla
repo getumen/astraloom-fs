@@ -1,6 +1,6 @@
 ---------------------------- MODULE RecoverAlone -----------------------------
 (* One member of a range goes on alone after the others were lost for good
-   (MultiRaft::recover_alone, docs/two_machines.md).
+   (MultiRaft::recover_alone).
 
    Raft is abstracted to what matters here: the entries of each member's log, of
    which the leader's are the longest, and a commit when a majority has an

@@ -1,5 +1,5 @@
 ------------------------------ MODULE RoundSync -------------------------------
-(* One node's driver of many Raft groups (docs/multi_raft.md, dfs/raftstore
+(* One node's driver of many Raft groups (dfs/raftstore
    multi.rs): it lets every group decide on what has arrived, writes what all
    of them want to persist in one synced write, and only then sends their
    messages and applies what they committed.

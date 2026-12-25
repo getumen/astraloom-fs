@@ -1,4 +1,4 @@
-# Two machines (docs/two_machines.md): a has master1 and two ChunkServers, b has
+# Two machines: a has master1 and two ChunkServers, b has
 # master2 and one. Used by two_machines_test.sh.
 services:
   master1:

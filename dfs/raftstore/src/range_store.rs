@@ -1,4 +1,4 @@
-//! The Raft state of many ranges in one database (docs/multi_raft.md).
+//! The Raft state of many ranges in one database.
 
 use crate::raft::RaftStore;
 use anyhow::Result;

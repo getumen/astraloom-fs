@@ -1,5 +1,5 @@
 //! `Kv` replicated by one Raft group: the entries are write batches, and the
-//! leader evaluates requests (docs/multi_raft.md).
+//! leader evaluates requests.
 //!
 //! The state is in memory for now, and a snapshot is all of it.
 

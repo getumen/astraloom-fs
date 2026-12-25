@@ -1,6 +1,6 @@
 ----------------------------- MODULE BucketClose ------------------------------
-(* Deleting a bucket whose objects are in many ranges (docs/multi_raft.md,
-   "Deleting a bucket"). BucketDelete.tla checks that a bucket is empty and
+(* Deleting a bucket whose objects are in many ranges.
+   BucketDelete.tla checks that a bucket is empty and
    deletes it in one step, which needs all of it in one shard. Here every step
    is about one path:
 

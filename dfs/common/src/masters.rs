@@ -1,4 +1,4 @@
-//! How ChunkServers and clients find the Masters (docs/finding_masters.md).
+//! How ChunkServers and clients find the Masters.
 //!
 //! The Masters keep a list of themselves in the metadata, with a number that
 //! rises with every change of it. The decisions are `write`, `adopt` and

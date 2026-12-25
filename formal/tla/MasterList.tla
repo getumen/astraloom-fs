@@ -1,6 +1,5 @@
 ----------------------------- MODULE MasterList ------------------------------
-(* How ChunkServers and clients find the Masters without a Config Server
-   (docs/finding_masters.md).
+(* How ChunkServers and clients find the Masters without a Config Server.
 
    The Masters keep a list of themselves in the metadata, with a number that
    rises with every change of it. Each Master writes itself in every few

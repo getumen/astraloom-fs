@@ -41,7 +41,7 @@ service MasterService {
   rpc DrainNode (DrainNodeRequest) returns (DrainNodeResponse);
   // Takes a Master that is gone off the list that ChunkServers and clients get.
   rpc ForgetNode (ForgetNodeRequest) returns (ForgetNodeResponse);
-  // How ChunkServers and clients find the Masters (docs/finding_masters.md).
+  // How ChunkServers and clients find the Masters.
   // UNAVAILABLE from a Master that has no copy of the list yet.
   rpc ListMasters (ListMastersRequest) returns (MasterList);
 }

@@ -1,6 +1,6 @@
 ---------------------------- MODULE RenameLock ----------------------------
-(* A rename between two paths, which may be in different ranges
-   (docs/multi_raft.md, "Renames"). Every step is one batch about one path:
+(* A rename between two paths, which may be in different ranges.
+   Every step is one batch about one path:
 
    1. Prepare, at the source: lock it, and record beside it what is to move
       where. A locked path takes no other change, and its readers wait.

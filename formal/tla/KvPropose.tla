@@ -1,5 +1,5 @@
 ------------------------------ MODULE KvPropose -------------------------------
-(* Evaluating a request at the leader before proposing it (docs/multi_raft.md).
+(* Evaluating a request at the leader before proposing it.
 
    Requests are read-modify-writes of one key: each reads the value, adds 1
    and proposes the result. The leader reads its applied state, not its log,

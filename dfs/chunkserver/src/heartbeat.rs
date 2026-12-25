@@ -1,5 +1,4 @@
-//! The heartbeats to the Masters, and how this server finds them
-//! (docs/finding_masters.md).
+//! The heartbeats to the Masters, and how this server finds them.
 //!
 //! In each round every Master of the list gets a heartbeat, all at the same time,
 //! so that one that does not answer delays none of the others. The seeds that are

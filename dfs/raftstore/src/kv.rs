@@ -1,5 +1,5 @@
 //! The read and write interface of the metadata store, separate from how it
-//! is replicated (docs/multi_raft.md): ordered keys, consistent views and
+//! is replicated: ordered keys, consistent views and
 //! atomic batches.
 //!
 //! A request is evaluated once, where it is served: `update` reads a view,

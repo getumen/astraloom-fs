@@ -1,5 +1,5 @@
 //! A replica of a range on disk: its Raft log and its state, in the node's
-//! database (docs/multi_raft.md).
+//! database.
 //!
 //! The state is where it is used: applying an entry writes its changes and
 //! the applied index in one write, not synced, because the synced log applies

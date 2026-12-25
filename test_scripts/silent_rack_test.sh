@@ -1,7 +1,6 @@
 #!/bin/bash
 # A Master that leads ranges, and does not hear the ChunkServers of one rack,
-# leaves the copies there in place (docs/finding_masters.md, "What a Master may
-# do about a server that it does not hear"): no block loses its second rack.
+# leaves the copies there in place: no block loses its second rack.
 #
 # Master 4 comes in on a network that rack b is not on. When it leads ranges, the
 # servers of rack b are silent for it, and live for the other Masters.

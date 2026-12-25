@@ -1,5 +1,5 @@
 #!/bin/bash
-# Two machines and nothing else (docs/two_machines.md): a Master on each, and
+# Two machines and nothing else: a Master on each, and
 # writes that need copies on both. One machine is lost with all of its disks
 # while clients write; the other goes on alone, and has every file whose write
 # was acknowledged.

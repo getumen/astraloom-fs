@@ -1,8 +1,7 @@
 //! # Simple Raft Consensus Implementation
 //!
 //! Raft for any state machine ([`StateMachine`]): this crate knows nothing of
-//! files or shards, and must not depend on the crates that do (see
-//! docs/multi_raft.md).
+//! files or shards, and must not depend on the crates that do.
 //!
 //! ## Overview
 //!
@@ -322,7 +321,7 @@ pub enum RpcMessage<C> {
     TimeoutNowResponse(TimeoutNowReply),
     /// Of `MultiRaft` only: the receiver is not a member of the configuration as
     /// of the entry `at` (index and term), which is committed and after `splits`
-    /// of the range (docs/multi_raft.md).
+    /// of the range.
     Removed {
         at: (usize, u64),
         splits: Vec<(usize, u64)>,

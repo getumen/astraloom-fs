@@ -1,5 +1,5 @@
 #!/bin/bash
-# Three Masters whose metadata is in ranges (docs/multi_raft.md):
+# Three Masters whose metadata is in ranges:
 #   - ranges split by themselves, and every node serves every file;
 #   - histories of concurrent clients are linearizable while ranges split and
 #     Masters are paused, killed, cut off and stopped, and a ChunkServer is killed;

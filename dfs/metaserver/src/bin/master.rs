@@ -4,7 +4,7 @@ use dfs_metaserver::meta::{keeper, server, sweep};
 use std::time::Duration;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-/// Keeps the metadata in ranges, each a Raft group (docs/multi_raft.md).
+/// Keeps the metadata in ranges, each a Raft group.
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
@@ -50,7 +50,7 @@ struct Args {
     /// A write needs copies in two racks, or, if it is erasure coded, enough
     /// shards outside of each. With racks for machines, and one Master on each
     /// of two, nothing that was acknowledged is lost with one of them; writes
-    /// fail while one is down (docs/two_machines.md).
+    /// fail while one is down.
     #[arg(long)]
     survive_rack_loss: bool,
 

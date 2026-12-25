@@ -49,8 +49,8 @@ tls:
     renewBefore: 360h  # 15 days
     caDuration: 87600h # 10 years, for the chart's own CA
 
-# Masters. The metadata is in ranges, each on three of them
-# (docs/multi_raft.md). More Masters get ranges by themselves.
+# Masters. The metadata is in ranges, each on three of them.
+# More Masters get ranges by themselves.
 metaserver:
   # At least firstMembers.
   replicaCount: 3

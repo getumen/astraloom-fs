@@ -1,4 +1,4 @@
-//! The Raft groups of one node (docs/multi_raft.md).
+//! The Raft groups of one node.
 //!
 //! `MultiRaft` drives the replicas of many ranges over one database. It does
 //! no networking and reads no clock: `step` takes what has arrived and how

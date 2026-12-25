@@ -1,5 +1,5 @@
 #!/bin/bash
-# The replicas of ranges spread over racks (docs/multi_raft.md): three Masters
+# The replicas of ranges spread over racks: three Masters
 # are in two racks, and when one in a third rack comes, every range gets a
 # replica in each. Evening out alone would leave some ranges on both Masters
 # of the first rack.

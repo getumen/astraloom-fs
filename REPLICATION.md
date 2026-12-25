@@ -29,9 +29,7 @@ EC blocks are not pipelined: the client encodes the block and writes each shard 
 
 ## Integrity
 
-See [docs/block_integrity.md](docs/block_integrity.md).
-
-- Blocks are write-once: a ChunkServer refuses a write of a block id it holds. A Master's `REPLICATE` to a server that holds the block keeps a copy with the recorded BLAKE3 and replaces a corrupt one (see [docs/block_integrity.md](docs/block_integrity.md)).
+- Blocks are write-once: a ChunkServer refuses a write of a block id it holds. A Master's `REPLICATE` to a server that holds the block keeps a copy with the recorded BLAKE3 and replaces a corrupt one.
 - The Master records the BLAKE3 of every block (of every shard, for EC) at CompleteFile, and refuses a CompleteFile without them.
 - Next to each block, a `<block_id>.b3` file holds its BLAKE3 and the chaining value of each 64 KiB group, so that a range can be verified against the block's hash.
 - Reads are verified by the ChunkServer and again by the client, against the Master's hash. On a mismatch the client reads another replica and reports the bad copy; the ChunkServer reports it in its heartbeat, and the healer has it replaced from a replica with the recorded hash.

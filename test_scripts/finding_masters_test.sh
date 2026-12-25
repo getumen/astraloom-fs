@@ -1,6 +1,6 @@
 #!/bin/bash
-# ChunkServers and the gateway find the Masters by themselves
-# (docs/finding_masters.md). They are started with the first three Masters, and
+# ChunkServers and the gateway find the Masters by themselves.
+# They are started with the first three Masters, and
 # never again:
 #   - the Master they ask first is cut off from the others, but still answers
 #     them, with an old list; they learn of a new Master all the same;

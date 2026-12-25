@@ -418,7 +418,7 @@ fn published(resp: crate::dfs::CompleteFileResponse) -> anyhow::Result<crate::df
 
 impl Client {
     /// `seeds` are the addresses of some Masters of the cluster; the others are
-    /// found from them (docs/finding_masters.md). In a Tokio runtime, a task
+    /// found from them. In a Tokio runtime, a task
     /// keeps the list up to date for as long as a clone of the client is there.
     pub fn new(seeds: Vec<String>, tls: ClusterTls) -> Self {
         let client = Self {
@@ -1045,7 +1045,7 @@ impl Client {
     /// Reads `length` bytes at `offset` of the version `metadata` describes
     /// (as returned by get_file_info), whatever version is current now. A
     /// part of an erasure-coded block is checked against the hashes of its
-    /// shards only, not of the block (docs/block_integrity.md).
+    /// shards only, not of the block.
     pub async fn read_version_range(
         &self,
         metadata: &crate::dfs::FileMetadata,

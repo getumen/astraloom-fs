@@ -47,8 +47,7 @@ pub struct Node {
     pub leads: usize,
 }
 
-/// The numbers of the cluster and of its list of Masters
-/// (docs/finding_masters.md).
+/// The numbers of the cluster and of its list of Masters.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Head {
     /// Random and not 0, made with the first record and never changed.

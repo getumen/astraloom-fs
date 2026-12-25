@@ -1,8 +1,6 @@
 ------------------------------ MODULE HealShards -----------------------------
 (* HealRacks.tla for the shards of an encoded block, which cannot be listed
-   beside each other: a repair that may do harm has to wait
-   (docs/finding_masters.md, "What a Master may do about a server that it does
-   not hear").
+   beside each other: a repair that may do harm has to wait.
 
    Two data shards and two for parity, of which any two are enough to read the
    block, in two racks. The leader may list a new shard on t in place of the one

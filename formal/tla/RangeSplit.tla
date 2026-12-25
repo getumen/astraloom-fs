@@ -1,5 +1,5 @@
 ------------------------------ MODULE RangeSplit ------------------------------
-(* Splitting a range inside its Raft group (docs/multi_raft.md, dfs/raftstore
+(* Splitting a range inside its Raft group (dfs/raftstore
    multi.rs), seen from one key that moves to the new range on the right.
 
    The split is an entry of the left range. A replica that applies it creates

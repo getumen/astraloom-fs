@@ -1,5 +1,5 @@
 #!/bin/bash
-# Ranges that have become small merge again (docs/multi_raft.md): files make the
+# Ranges that have become small merge again: files make the
 # metadata split, most of them are deleted, and the ranges merge while clients
 # work, whose history has to be linearizable.
 set -euo pipefail

@@ -1,5 +1,5 @@
 ----------------------------- MODULE RangeMerge ------------------------------
-(* Merging a range into its left neighbour (docs/multi_raft.md, "Merging").
+(* Merging a range into its left neighbour.
 
    Both ranges have the same members. Each has a log of its own; Raft is
    abstracted to the committed log and how much of it each node has applied.

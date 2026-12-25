@@ -2,7 +2,7 @@
 # The image runs as an ordinary user. Here the servers run as root, because the
 # keys in ./certs are readable only by the user who made them.
 services:
-  # Masters: the metadata is in ranges, each on all three (docs/multi_raft.md)
+  # Masters: the metadata is in ranges, each on all three
   master1:
     build:
       context: .

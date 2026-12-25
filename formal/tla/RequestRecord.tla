@@ -1,6 +1,5 @@
 ----------------------------- MODULE RequestRecord ----------------------------
-(* Answers to requests kept beside the path they are about, and generations
-   (docs/multi_raft.md, "What a path has").
+(* Answers to requests kept beside the path they are about, and generations.
 
    Requests on one path: puts, which publish a new version, and deletes. A
    client gives a request a stamp and sends it again until it has the answer,

@@ -1,7 +1,6 @@
 ------------------------------ MODULE HealRacks ------------------------------
 (* A Master that does not know all ChunkServers must not bring the copies of a
-   block into one rack (docs/finding_masters.md, "What a Master may do about a
-   server that it does not hear").
+   block into one rack.
 
    With --survive-rack-loss, a write is acknowledged once its copies are in two
    racks. The healer takes a server that it does not hear from for dead, though

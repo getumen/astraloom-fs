@@ -1,5 +1,5 @@
 /-
-How ChunkServers and clients find the Masters (docs/finding_masters.md): the
+How ChunkServers and clients find the Masters: the
 decisions, for lists of any length and any number of messages. Who asks whom,
 and that everybody learns the list in the end, is in formal/tla/MasterList.tla.
 -/
