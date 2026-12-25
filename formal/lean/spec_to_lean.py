@@ -20,7 +20,11 @@ RULES = [
     (r"\.drop_first\(\)", ".tail"),
     (r"\.len\(\)", ".length"),
     (r"(\w+)\.take\((\d+)\)", r"(\1.take \2)"),
+    (r"(\w+)\.skip\(([^()]*)\)", r"(\1.drop (\2))"),
+    (r"\] \+ ", "] ++ "),
     (r"\b([pt])\[0\]", r"\1.head!"),
+    (r"\bp\[1\]", "p.tail.head!"),
+    (r"labels_spec\(([\w.]+)\)", r"labels_spec \1"),
     (r"glob_spec\(([\w.]+), ([\w.]+)\)", r"glob_spec \1 \2"),
     (r"==", "="),
     (r"\bif (.*?) \{", r"if \1 then ("),
@@ -32,11 +36,11 @@ for name, params, _, body in functions:
     params = [p.split(": ") for p in params.split(", ")]
     for rule, to in RULES:
         body = re.sub(rule, to, body)
-    known = r"'.'|\d+|[a-z_]+(\.(isSome|get!|tail|length|head!|take))?|<=|<|=|\+|&&|\|\||!|[()\[\],]"
+    known = r"'.'|\d+|[a-z_]+(\.(isSome|get!|tail|length|head!|take|drop))*|<=|<|=|\+|-|&&|\|\||!|[()\[\],]"
     if re.sub(known, "", body).strip():
         sys.exit(f"{name}: not known: {re.sub(known, '', body).split()}")
     print(f"def {name} " + " ".join(f"({n} : {TYPES[t]})" for n, t in params) + " : Bool :=")
     print(body.rstrip())
     if f"{name} " in body:
-        print("termination_by p.length + t.length\ndecreasing_by all_goals (simp only [List.length_tail]; omega)")
+        print("termination_by " + " + ".join(f"{n}.length" for n, _ in params) + "\ndecreasing_by all_goals (simp only [List.length_tail]; omega)")
     print()

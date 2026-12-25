@@ -1,4 +1,4 @@
-//! What a request does and whether it may: the decisions of the S3 gateway,
+//! What a request is about and does, and whether it may: the decisions of the S3 gateway,
 //! without I/O.
 //!
 //! `formal/lean/Auth.lean` has the same functions and proves what they
@@ -19,7 +19,64 @@ pub enum Method {
     Other,
 }
 
-/// What the path of a request names.
+/// Where a request is sent to, by its host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    /// The path begins with the bucket.
+    Path,
+    /// The host names the bucket, and the path is the key.
+    Bucket(String),
+    /// None of the gateway's hosts, and refused: whoever sent it could mean a
+    /// bucket by the host, and by the path the gateway would take another one.
+    Unknown,
+}
+
+/// `host` is in lower case and without the port; `address` is whether it is an IP
+/// address, which has no names under it. Without domains the host does not count.
+pub fn place(domains: &[String], host: &str, address: bool) -> Place {
+    if domains.is_empty() || address || domains.iter().any(|d| d == host) {
+        return Place::Path;
+    }
+    let host: Vec<char> = host.chars().collect();
+    for domain in domains {
+        let domain: Vec<char> = domain.chars().collect();
+        if super::unbounded::under(&host, &domain) {
+            let name = &host[..host.len() - domain.len() - 1];
+            if super::unbounded::is_name(name) {
+                return Place::Bucket(name.iter().collect());
+            }
+            break;
+        }
+    }
+    Place::Unknown
+}
+
+/// The bucket and the key that a request is about, by its path, which is
+/// decoded. Both are empty for the root, and the key for a bucket. None if the
+/// request is malformed.
+pub fn names(place: &Place, path: &str) -> Option<(String, String)> {
+    let rest = path.strip_prefix('/')?;
+    let path = match place {
+        Place::Unknown => return None,
+        Place::Path => rest.to_string(),
+        Place::Bucket(bucket) => format!("{bucket}/{rest}"),
+    };
+    let (bucket, key) = path.split_once('/').unwrap_or((&path, ""));
+    if bucket.is_empty() && !path.is_empty() {
+        return None;
+    }
+    Some((bucket.to_string(), key.to_string()))
+}
+
+pub fn target(bucket: &str, key: &str) -> Target {
+    match (bucket, key) {
+        ("", _) => Target::Root,
+        (_, "") => Target::Bucket,
+        _ => Target::Object,
+    }
+}
+
+/// What a request names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     Root,
@@ -236,7 +293,7 @@ mod tests {
 
     /// SHA-256 of the table that both sides have to give. `formal/check.sh`
     /// compares the tables themselves (`AUTH_TABLE`).
-    const TABLE: &str = "6aecf5b5c7df388010f21cd751b7e946ff11e62a25f28434148c2c34b2ec2e03";
+    const TABLE: &str = "105c36e3cb613bd819037135a1512867abfa2bc23fad65d9830eb84f04e7f152";
 
     const METHODS: [Method; 6] = [
         Method::Get,
@@ -256,7 +313,26 @@ mod tests {
         }
     }
 
-    /// The answers for every input, but for a sample of times and headers.
+    /// All texts of up to `n` of `chars`, the short ones first.
+    fn texts(chars: &[char], n: usize) -> Vec<String> {
+        let mut all = vec![String::new()];
+        let mut longest = 0..1;
+        for _ in 0..n {
+            for i in longest.clone() {
+                all.extend(
+                    chars
+                        .iter()
+                        .map(|c| format!("{}{c}", all[i]))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            longest = longest.end..all.len();
+        }
+        all
+    }
+
+    /// The answers for every input, but for a sample of times, headers, hosts and
+    /// paths.
     fn table() -> String {
         let mut out = String::new();
         let mut ops = Vec::new();
@@ -335,6 +411,34 @@ mod tests {
         ] {
             let (no, yes) = (is_covered(header, false), is_covered(header, true));
             writeln!(out, "header {header} {}{}", bit(no), bit(yes)).unwrap();
+        }
+        let mut before = texts(&['a', '-', '.', '/'], 4);
+        before.extend([62, 63, 64].map(|n| "a".repeat(n)));
+        for domains in ["", "d", "d,e", "b.d,e", "e,d"] {
+            let list: Vec<String> = domains.split(',').map(str::to_string).collect();
+            let list = if domains.is_empty() { &[] } else { &list[..] };
+            for after in ["", "d", ".d", ".e", ".b.d", ".d.e"] {
+                for before in &before {
+                    let host = format!("{before}{after}");
+                    let said = |address| match place(list, &host, address) {
+                        Place::Path => "path".to_string(),
+                        Place::Bucket(name) => format!("bucket {name}"),
+                        Place::Unknown => "unknown".to_string(),
+                    };
+                    writeln!(out, "place {domains} {host} {}", said(false)).unwrap();
+                    if before.is_empty() {
+                        writeln!(out, "address {domains} {host} {}", said(true)).unwrap();
+                    }
+                }
+            }
+        }
+        for place in [Place::Path, Place::Unknown, Place::Bucket("b".into())] {
+            for path in texts(&['/', 'a', 'b'], 5) {
+                let said = names(&place, &path).map_or("malformed".to_string(), |(bucket, key)| {
+                    format!("{:?} {bucket} {key}", target(&bucket, &key))
+                });
+                writeln!(out, "names {path} {said}").unwrap();
+            }
         }
         out
     }

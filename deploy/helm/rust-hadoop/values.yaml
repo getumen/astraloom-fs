@@ -112,6 +112,10 @@ s3server:
   replicaCount: 1
   port: 9000
   httpPort: 9000
+  # The names by which clients reach the gateway, e.g. ["s3.example.com"], also
+  # those inside the cluster. Then a name in one of them is a bucket
+  # (photos.s3.example.com), and other hosts are refused (S3_COMPATIBILITY.md).
+  domains: []
   resources:
     requests:
       cpu: "100m"      # 0.1 CPU core - API gateway, stateless

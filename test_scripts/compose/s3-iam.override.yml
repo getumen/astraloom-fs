@@ -5,6 +5,7 @@ services:
   s3-server:
     environment:
       - S3_KEYS_FILE=/test/keys.json
+      - S3_DOMAINS=s3.test,localhost
       - IAM_CONFIG_PATH=/test/iam.json
       - OIDC_ISSUER_URL=${OIDC_ISSUER_URL:?}
       - OIDC_CLIENT_ID=test-client

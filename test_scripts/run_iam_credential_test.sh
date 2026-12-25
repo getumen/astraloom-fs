@@ -48,6 +48,7 @@ refuses "has to be true or false" -e S3_AUTH_ENABLED=no
 refuses "S3_KEYS_FILE" -e S3_KEYS_FILE=/none
 refuses "IAM_CONFIG_PATH" -e IAM_CONFIG_PATH=/none
 refuses "STS_SIGNING_KEY" -e STS_SIGNING_KEY=short
+refuses "S3_DOMAINS" -e S3_DOMAINS=http://s3.test
 
 $COMPOSE up -d --no-build
 wait_s3_ready

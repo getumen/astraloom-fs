@@ -66,25 +66,27 @@ LEAN=/path/to/lean VERUS=/path/to/verus ./formal/lean/check.sh
 `Auth.lean` proves:
 
 - **What a key may do.** A key does nothing in a bucket for which it has no level; a key that reads changes nothing; a key that writes does not touch the bucket itself or its settings; a copy needs to read its source; an explicit denial by the bucket's policy wins over everything, but for the requests about the policy itself, without which a wrong policy could not be repaired; a session does only what its role allows. An administrator may do everything that no policy denies.
-- **The same operation is authorized and run.** The gateway computes one `Operation` from the request, asks whether it is permitted, and runs that one (`runs_only_what_is_authorized`).
+- **The same operation is authorized and run.** The gateway computes one `Operation` from the request, asks whether it is permitted, and runs that one, on the bucket and the key that it asked about (`runs_only_what_is_authorized`).
 - **Who sent it.** After any requests by anybody, a request is taken for one of somebody exactly if its signature is the one that their secret gives (`authentic`), with the cache of signing keys that the gateway has. With a cache by the access key's id this is wrong, which is proved, too.
-- **What a signature is for.** Two requests with the same signed part are the same operation, because every `x-amz-` header has to be signed. A signature counts for the time it says, at most a week, and for a quarter of an hour if it says none; it is never from the future by more than that.
+- **Which bucket a request is about.** With `S3_DOMAINS`, a host `<bucket>.<domain>` names the bucket: exactly the names that S3 allows, before one of the domains (`only_names_in_a_domain`), and each of them in each domain (`every_name_has_its_bucket`, if no domain is in another one, which `Hosts::new` checks). Such a request is the same as one with the bucket in the path, and is never one for the root, where a session is asked for without a signature (`the_host_names_the_bucket`). A host that is neither a domain nor in one is refused (`other_hosts_are_refused`).
+- **What a signature is for.** Two requests with the same signed part are the same operation on the same bucket and key, because the host and every `x-amz-` header have to be signed. Without the host this is wrong, which is proved, too. A signature counts for the time it says, at most a week, and for a quarter of an hour if it says none; it is never from the future by more than that.
 
 `Policy.lean` proves that a pattern stands for exactly the names it should (`bucket/*` for all the objects of the bucket, whatever characters are in their keys, and for no others), and that of the statements that apply one denial is enough, in any order.
 
 The Rust functions give the same as the Lean functions for every input:
 
 - **Where the inputs are finite**, `main` of each file prints a table of the answers for all of them (shapes of requests, operations, levels, denials), and the tests `..._proved_in_lean` compare it with the answers of the Rust functions (`cargo test` compares with a digest of it, and `check.sh` with what Lean prints). The verdict of a list of statements is a fold (`verdict_is_a_fold`), of which the table has every step.
-- **Where they are not** (times, names of headers, patterns and texts), Verus proves about the Rust functions in `unbounded.rs`, which the gateway runs, that they give what their specs say, with nothing assumed (`--no-cheating`). `spec_to_lean.py` translates the specs to Lean, and `Unbounded.lean` proves that they are the functions of `Auth.lean` and `Policy.lean`. Verus checks as well that no sum overflows and that `glob` ends.
+- **Where they are not** (times, names of headers and buckets, hosts, patterns and texts), Verus proves about the Rust functions in `unbounded.rs`, which the gateway runs, that they give what their specs say, with nothing assumed (`--no-cheating`). `spec_to_lean.py` translates the specs to Lean, and `Unbounded.lean` proves that they are the functions of `Auth.lean` and `Policy.lean`. Verus checks as well that no sum overflows and that `glob` ends.
 
-`check.sh` also changes the Lean functions in 18 ways and those of `unbounded.rs` in 11, and checks that a proof or the comparison fails.
+`check.sh` also changes the Lean functions in 27 ways and those of `unbounded.rs` in 16, and checks that a proof or the comparison fails.
 
 Not proved:
 
 - Verus, Lean, the Rust compiler and the translation of the specs (trusted), and that `str::chars` gives the characters of a name;
 - that HMAC-SHA256 cannot be forged, and that the canonical request is built as AWS says (assumed; tested with the AWS CLI and boto3);
 - how the gateway calls these functions (`auth_middleware.rs`, `request.rs`, `handlers.rs`): that it asks for each object of a bulk deletion, passes the right bucket, and has the cache by the secret, is code beside the model, tested by `test_scripts/run_iam_credential_test.sh`;
-- parsing: of requests, keys files, policies and their principals and conditions;
+- that `place` and `names` in `decide.rs`, which put the verified `under` and `is_name` together, are those of `Auth.lean` for every host and path: the table has all short ones (30,000 lines in all);
+- parsing: of the header `Host` (`hosts.rs`: the port, upper case, IP addresses), of other parts of requests, keys files, policies and their principals and conditions;
 - OIDC, the encryption of session tokens, and TLS;
 - that a handler does what its operation says.
 

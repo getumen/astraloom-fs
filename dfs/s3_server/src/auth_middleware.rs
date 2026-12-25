@@ -7,6 +7,7 @@ use axum::{
     http::{Request, StatusCode},
     middleware::Next,
     response::Response,
+    Extension,
 };
 use chrono::{DateTime, Utc};
 use dfs_common::auth::audit::AuditRecord;
@@ -46,14 +47,10 @@ impl Identity {
 
 pub async fn auth_middleware(
     State(state): State<AppState>,
+    Extension(about): Extension<S3Request>,
     mut req: Request<Body>,
     next: Next,
 ) -> Response {
-    let Some(about) = S3Request::of(&req) else {
-        return malformed();
-    };
-    req.extensions_mut().insert(about.clone());
-
     // 1. Auth enabled check
     if !state.auth_enabled {
         req.extensions_mut().insert(Identity::Anyone);
@@ -87,8 +84,7 @@ pub async fn auth_middleware(
         resource: about.resource(),
     };
 
-    let is_sts = is_sts_request(&path, req.uri().query());
-    if is_sts {
+    if about.sts {
         audit_ctx.action = "AssumeRoleWithWebIdentity";
         audit_ctx.resource = "arn:dfs:sts:::*".to_string();
     }
@@ -117,7 +113,7 @@ pub async fn auth_middleware(
     }
 
     // STS requests authenticate by the token of the OIDC provider, in the handler.
-    if is_sts {
+    if about.sts {
         return next.run(req).await;
     }
 
@@ -300,15 +296,6 @@ pub async fn auth_middleware(
             auth_failure(&e, &auth_timer, &audit_ctx, &state)
         }
     }
-}
-
-fn malformed() -> Response {
-    crate::objects::error(
-        StatusCode::BAD_REQUEST,
-        "InvalidRequest",
-        "The path or a parameter of the request is malformed.",
-        "/",
-    )
 }
 
 /// A header that the signature has to cover and does not (`decide::is_covered`).
@@ -799,52 +786,10 @@ pub(crate) fn classify_auth_error(err: &AuthError) -> String {
     .to_string()
 }
 
-/// Whether a request is an STS AssumeRoleWithWebIdentity call, which carries
-/// its own credentials (an OIDC token) instead of a signature. Only requests
-/// that `handle_root` dispatches to the STS handler qualify: the root path
-/// with an `Action` parameter equal to the action. Any other path is an S3
-/// request and must be authenticated, whatever its query string holds.
-fn is_sts_request(path: &str, query: Option<&str>) -> bool {
-    path == "/"
-        && query.is_some_and(|q| {
-            serde_urlencoded::from_str::<Vec<(String, String)>>(q)
-                .unwrap_or_default()
-                .iter()
-                .any(|(k, v)| k == "Action" && v == "AssumeRoleWithWebIdentity")
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
-
-    #[test]
-    fn test_only_root_sts_calls_skip_authentication() {
-        let sts = Some("Action=AssumeRoleWithWebIdentity&WebIdentityToken=t");
-        assert!(is_sts_request("/", sts));
-        // GET and POST reach the same handler, so the method does not matter.
-        assert!(is_sts_request(
-            "/",
-            Some("Action=AssumeRoleWithWebIdentity")
-        ));
-        // The action on a bucket or object path must not skip auth.
-        assert!(!is_sts_request("/bucket", sts));
-        assert!(!is_sts_request("/bucket/key", sts));
-        assert!(!is_sts_request(
-            "/",
-            Some("XAction=AssumeRoleWithWebIdentity")
-        ));
-        assert!(!is_sts_request(
-            "/",
-            Some("Action=AssumeRoleWithWebIdentityX")
-        ));
-        assert!(!is_sts_request(
-            "/",
-            Some("prefix=Action=AssumeRoleWithWebIdentity")
-        ));
-        assert!(!is_sts_request("/", None));
-    }
 
     #[test]
     fn parse_amz_timestamp_accepts_basic_and_rfc3339() {

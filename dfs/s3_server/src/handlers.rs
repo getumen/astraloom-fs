@@ -3,7 +3,8 @@ use crate::request::{copy_source, S3Request};
 use crate::{listing, objects, s3_types::*, state::AppState as S3AppState, sts_handler};
 use axum::{
     body::Body,
-    extract::{Query, State},
+    extract::{Query, Request, State},
+    handler::Handler,
     http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
     Extension,
@@ -70,19 +71,31 @@ fn empty_response(status: StatusCode) -> Response {
         .unwrap()
 }
 
-pub async fn handle_root(
+/// Every request, by what it is about and not by its path, in which the bucket may
+/// be missing because the host names it.
+pub async fn handle(
     State(state): State<S3AppState>,
+    Extension(about): Extension<S3Request>,
+    request: Request,
+) -> Response {
+    if about.bucket.is_empty() {
+        handle_root.call(request, state).await
+    } else {
+        handle_request.call(request, state).await
+    }
+}
+
+async fn handle_root(
+    State(state): State<S3AppState>,
+    Extension(about): Extension<S3Request>,
     connect_info: axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: axum::http::HeaderMap,
     method: Method,
     who: Option<Extension<Identity>>,
-    Query(params): Query<S3Query>,
     full_query: Query<sts_handler::StsQueryParams>,
 ) -> Response {
-    if let Some(action) = &params.action {
-        if action == "AssumeRoleWithWebIdentity" {
-            return sts_handler::handle_sts(State(state), connect_info, headers, full_query).await;
-        }
+    if about.sts {
+        return sts_handler::handle_sts(State(state), connect_info, headers, full_query).await;
     }
 
     let res = match method {
@@ -180,7 +193,7 @@ async fn read_body(body: Body, limit: usize, path: &str) -> Result<Bytes, Respon
 }
 
 #[axum::debug_handler]
-pub async fn handle_request(
+async fn handle_request(
     State(state): State<S3AppState>,
     Extension(about): Extension<S3Request>,
     Extension(who): Extension<Identity>,
@@ -422,6 +435,7 @@ async fn delete_multiple_objects(
             bucket: bucket.to_string(),
             key: obj.key.clone(),
             source: None,
+            sts: false,
         };
         if !authorized(&state, who, &one).await {
             errors.push(DeleteError {
@@ -544,16 +558,8 @@ async fn require_bucket(state: &S3AppState, bucket: &str) -> Result<(), Response
 
 /// The names that S3 allows. They are also all right in a path and a host name.
 pub(crate) fn is_bucket_name(name: &str) -> bool {
-    let alphanumeric = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-    let bytes = name.as_bytes();
-    (3..=63).contains(&bytes.len())
-        && bytes
-            .iter()
-            .all(|&b| alphanumeric(b) || b == b'-' || b == b'.')
-        && bytes.first().copied().is_some_and(alphanumeric)
-        && bytes.last().copied().is_some_and(alphanumeric)
-        && !name.contains("..")
-        && name.parse::<std::net::Ipv4Addr>().is_err()
+    let chars: Vec<char> = name.chars().collect();
+    dfs_common::auth::unbounded::is_name(&chars) && name.parse::<std::net::Ipv4Addr>().is_err()
 }
 
 async fn create_bucket(state: S3AppState, bucket: &str) -> Response {

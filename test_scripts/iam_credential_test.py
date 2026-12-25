@@ -654,6 +654,7 @@ def main():
 
         s3_keys_test.keys(results)
         s3_keys_test.requests(results)
+        s3_keys_test.hosts(results)
     finally:
         mock_server.shutdown()
 

@@ -24,6 +24,7 @@ A write first stages its blocks where readers cannot see them, then commits. The
 - **ACLs** are disabled, as S3 does by default (Object Ownership `BucketOwnerEnforced`): access is decided by IAM and bucket policies only. GetBucketAcl and GetObjectAcl return the owner's `FULL_CONTROL` grant. A request that would grant anything else (`x-amz-acl` other than `private` or `bucket-owner-full-control`, `x-amz-grant-*` headers, or a PutBucketAcl/PutObjectAcl body with other grants) is refused with `400 AccessControlListNotSupported`, before anything is written.
 - **Buckets.** A bucket exists while its marker does. Object, listing, multipart and policy requests to a missing bucket return `404 NoSuchBucket`, and HeadBucket returns `404`. Creating an existing bucket succeeds (as in us-east-1). DeleteBucket refuses a bucket with objects (`409 BucketNotEmpty`). Otherwise it closes the bucket to writes, and deletes the marker, the bucket's policy and its CORS rules (so a bucket created again under the same name starts without them) and aborts the bucket's incomplete uploads. A write publishes only while its bucket's marker exists, so no object is left in a deleted bucket, even if the write started before the deletion (`formal/tla/BucketClose.tla`).
 
+- **The bucket in the host.** Requests name their bucket in the path (`http://s3.example.com/photos/k`) or, with `S3_DOMAINS=s3.example.com`, in the host as well (`http://photos.s3.example.com/k`); see [Addresses of buckets](#addresses-of-buckets).
 - **Checksums.** S3's additional checksums: CRC32, CRC32C, CRC64NVME, SHA1 and SHA256. PutObject and UploadPart take one in an `x-amz-checksum-<algorithm>` header or as a trailer of an aws-chunked body (`x-amz-trailer`), checked against `x-amz-sdk-checksum-algorithm`; the gateway computes it as the body arrives and refuses a mismatch with `400 BadDigest`, before anything is published. Every object stores its checksum with its metadata: the client's, or CRC64NVME when the client sent none, as S3 does since 2025. GetObject and HeadObject return it (`x-amz-checksum-<algorithm>`, `x-amz-checksum-type`) with `x-amz-checksum-mode: ENABLED`, except for a range; PutObject, UploadPart, CompleteMultipartUpload, CopyObject, UploadPartCopy, ListParts and GetObjectAttributes return it too, and ListObjects names the algorithm. CreateMultipartUpload takes `x-amz-checksum-algorithm` and `x-amz-checksum-type`: COMPOSITE (the default except for CRC64NVME) is the checksum of the parts' checksums with `-<parts>`, FULL_OBJECT (CRCs only; CRC64NVME is FULL_OBJECT only) combines the parts' CRCs into the CRC of the whole object. Its parts must use its algorithm; an upload that names none takes parts of any algorithm and gets a CRC64NVME FULL_OBJECT checksum. CompleteMultipartUpload checks each part checksum its body lists (`InvalidPart`), requires them for a COMPOSITE upload as S3 does, and checks an object checksum given in its headers (`BadDigest`). CopyObject keeps the source's algorithm (and, for a FULL_OBJECT checksum, its value), or computes the one `x-amz-checksum-algorithm` names; a copy is one object, so a COMPOSITE source becomes FULL_OBJECT.
 - **GetObjectAttributes** returns `ETag`, `Checksum`, `ObjectParts` (with `x-amz-max-parts` and `x-amz-part-number-marker`), `StorageClass` and `ObjectSize`.
 
@@ -90,6 +91,7 @@ SigV4 is described in [docs/auth_v4_spec.md](docs/auth_v4_spec.md).
 | `S3_REQUIRE_TLS` | `false` | Refuse requests that do not come over TLS. Needs `TLS_CERT` and `TLS_KEY`, or `S3_TRUSTED_PROXIES`. |
 | `S3_TRUSTED_PROXIES` | (empty) | Addresses and networks of the proxies that end TLS, with commas between them (`10.1.0.0/16,192.168.0.7`). `X-Forwarded-Proto` counts only from these. |
 | `S3_ALLOW_UNSIGNED_PAYLOAD` | `true` | Accept `UNSIGNED-PAYLOAD`. |
+| `S3_DOMAINS` | (empty) | Domains of the gateway, with commas between them (`s3.example.com,s3-server`), for buckets in the host; see [Addresses of buckets](#addresses-of-buckets). |
 | `S3_REGION` | `us-east-1` | Region expected in the credential scope. |
 | `S3_ACCESS_KEY`, `S3_SECRET_KEY` | (required, or one of the next two) | The key pair that may do everything. |
 | `S3_KEYS_FILE` | (empty) | JSON file with more keys, for single buckets; see [Access keys](#access-keys). |
@@ -109,6 +111,22 @@ SigV4 is described in [docs/auth_v4_spec.md](docs/auth_v4_spec.md).
 | `AUDIT_LOG_BATCH_SIZE` | `100` | Audit log write batch size. |
 
 The gateway does not start if nobody could use it (no key, and no OIDC with `STS_SIGNING_KEY`), nor if one of these settings or files is wrong.
+
+### Addresses of buckets
+
+AWS SDKs put the bucket into the host unless they are told otherwise. For this the gateway has to know its own names: set `S3_DOMAINS` to them, without ports. Then the host of a request decides:
+
+| Host | Bucket |
+| :-- | :-- |
+| one of the domains (`s3.example.com`) | the first part of the path |
+| a name in one of them (`photos.s3.example.com`, `my.photos.s3.example.com`) | `photos`, `my.photos`; the whole path is the key |
+| an IP address | the first part of the path |
+| any other, none, or two | refused with `400 InvalidRequest`, but for `/health` and `/metrics` |
+
+- Name every host by which clients reach the gateway, also those inside the cluster (`s3-server`, `localhost`). No domain can be a name in another one.
+- **Without `S3_DOMAINS` the host does not count**, and the bucket is always in the path. A client that puts it into the host then means one bucket and gets another: `PUT /a/b` for the bucket `photos` writes `b` to the bucket `a`. So set the domains, or path-style addressing in the clients (`addressing_style: path`, `forcePathStyle`, `fs.s3a.path.style.access`).
+- The names have to lead to the gateway: a DNS record for `*.s3.example.com`, and, with TLS, a certificate for it (which stands for one label, so not for buckets with a dot).
+- A proxy has to pass on `Host` as it is. The signature covers it, and `X-Forwarded-Host` does not count.
 
 ### Access keys
 
@@ -172,5 +190,7 @@ aws --endpoint-url http://localhost:9000 s3 mb s3://my-bucket
 aws --endpoint-url http://localhost:9000 s3 cp file.txt s3://my-bucket/remote.txt
 aws --endpoint-url http://localhost:9000 s3 ls s3://my-bucket/
 ```
+
+To have the AWS CLI put the bucket into the host (`S3_DOMAINS`): `aws configure set default.s3.addressing_style virtual`.
 
 Spark (S3A): set `fs.s3a.endpoint=http://<host>:9000` and `fs.s3a.path.style.access=true`.

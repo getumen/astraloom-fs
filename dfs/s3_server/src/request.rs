@@ -4,7 +4,7 @@
 use crate::handlers::S3Query;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, Uri};
-use dfs_common::auth::decide::{self, Method, Operation, Shape, Target};
+use dfs_common::auth::decide::{self, Method, Operation, Place, Shape, Target};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct S3Request {
@@ -15,6 +15,9 @@ pub struct S3Request {
     pub key: String,
     /// The bucket and the key of `x-amz-copy-source`, if the operation copies.
     pub source: Option<(String, String)>,
+    /// A request for a session (`AssumeRoleWithWebIdentity`), at the root. It has a
+    /// token of the OIDC provider and no signature.
+    pub sts: bool,
 }
 
 pub fn copy_source(headers: &HeaderMap) -> Option<String> {
@@ -35,24 +38,24 @@ fn split(path: &str) -> (String, String) {
 }
 
 impl S3Request {
-    /// None if the request is malformed: its path is no UTF-8 or has no bucket,
-    /// or a parameter comes twice or has a value of another type.
-    pub fn of(req: &Request<Body>) -> Option<Self> {
-        Self::from_parts(req.method(), req.uri(), req.headers())
+    /// `place` is what the host of the request means (`Hosts::place`). None if the
+    /// request is malformed: its path is no UTF-8 or has no bucket, or a parameter
+    /// comes twice or has a value of another type.
+    pub fn of(req: &Request<Body>, place: &Place) -> Option<Self> {
+        Self::from_parts(req.method(), req.uri(), req.headers(), place)
     }
 
-    fn from_parts(method: &axum::http::Method, uri: &Uri, headers: &HeaderMap) -> Option<Self> {
+    fn from_parts(
+        method: &axum::http::Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        place: &Place,
+    ) -> Option<Self> {
         let path = percent_encoding::percent_decode_str(uri.path())
             .decode_utf8()
             .ok()?;
-        let path = path.strip_prefix('/')?;
-        let (bucket, key) = split(path);
-        let target = match (path, key.as_str()) {
-            ("", _) => Target::Root,
-            _ if bucket.is_empty() => return None,
-            (_, "") => Target::Bucket,
-            _ => Target::Object,
-        };
+        let (bucket, key) = decide::names(place, &path)?;
+        let target = decide::target(&bucket, &key);
         let query: S3Query = serde_urlencoded::from_str(uri.query().unwrap_or("")).ok()?;
         let source = copy_source(headers);
         let operation = decide::operation(&Shape {
@@ -86,6 +89,8 @@ impl S3Request {
             bucket,
             key,
             source,
+            sts: target == Target::Root
+                && query.action.as_deref() == Some("AssumeRoleWithWebIdentity"),
         })
     }
 
@@ -149,11 +154,15 @@ mod tests {
     use super::*;
 
     fn read(method: &str, uri: &str, source: Option<&str>) -> Option<S3Request> {
+        read_at(&Place::Path, method, uri, source)
+    }
+
+    fn read_at(place: &Place, method: &str, uri: &str, source: Option<&str>) -> Option<S3Request> {
         let mut req = Request::builder().method(method).uri(uri);
         if let Some(source) = source {
             req = req.header("x-amz-copy-source", source);
         }
-        S3Request::of(&req.body(Body::empty()).unwrap())
+        S3Request::of(&req.body(Body::empty()).unwrap(), place)
     }
 
     /// What is authorized is what the handler does, however the request is
@@ -186,6 +195,53 @@ mod tests {
         for malformed in ["//k", "/b/%ff", "/b?acl&acl", "/b/k?partNumber=x"] {
             assert_eq!(read("GET", malformed, None), None, "{malformed}");
         }
+    }
+
+    /// With the bucket in the host the whole path is the key.
+    #[test]
+    fn a_bucket_in_the_host_is_the_same_as_one_in_the_path() {
+        let host = Place::Bucket("photos".to_string());
+        for path in [
+            "/",
+            "/k",
+            "/a/b",
+            "//k",
+            "/photos/k",
+            "/a%2Fb",
+            "/?acl",
+            "/k?tagging",
+        ] {
+            for method in ["GET", "PUT", "POST", "DELETE", "HEAD"] {
+                let by_host = read_at(&host, method, path, None);
+                assert!(by_host.is_some());
+                assert_eq!(by_host, read(method, &format!("/photos{path}"), None));
+            }
+        }
+        // A copy names its source with the bucket.
+        let copy = read_at(&host, "PUT", "/k", Some("/other/x")).unwrap();
+        assert_eq!(copy.source, Some(("other".to_string(), "x".to_string())));
+        assert_eq!(read_at(&host, "GET", "/%ff", None), None);
+        assert_eq!(read_at(&Place::Unknown, "GET", "/b/k", None), None);
+    }
+
+    /// These are not authenticated by a signature, so nothing else may be one.
+    #[test]
+    fn only_a_request_at_the_root_is_one_for_a_session() {
+        let action = "Action=AssumeRoleWithWebIdentity";
+        let sts = |place: &Place, uri: &str| read_at(place, "POST", uri, None).unwrap().sts;
+        assert!(sts(&Place::Path, &format!("/?{action}&WebIdentityToken=t")));
+        for uri in [
+            format!("/bucket?{action}"),
+            format!("/bucket/key?{action}"),
+            format!("/?X{action}"),
+            format!("/?{action}X"),
+            format!("/?prefix={action}"),
+            "/".to_string(),
+        ] {
+            assert!(!sts(&Place::Path, &uri), "{uri}");
+        }
+        let host = Place::Bucket("photos".to_string());
+        assert!(!sts(&host, &format!("/?{action}")));
     }
 
     #[test]

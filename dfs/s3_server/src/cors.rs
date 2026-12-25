@@ -7,6 +7,7 @@
 //! method, as in S3.
 
 use crate::objects::error;
+use crate::request::S3Request;
 use crate::s3_types::{CorsConfiguration, CorsRule};
 use crate::state::AppState;
 use axum::body::{Body, Bytes};
@@ -14,6 +15,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
+use axum::Extension;
 
 const MAX_RULES: usize = 100;
 const METHODS: [&str; 5] = ["GET", "PUT", "POST", "DELETE", "HEAD"];
@@ -93,14 +95,6 @@ async fn load(state: &AppState, bucket: &str) -> Option<CorsConfiguration> {
     parse(&data).ok()
 }
 
-fn bucket_of(uri_path: &str) -> Option<&str> {
-    uri_path
-        .trim_start_matches('/')
-        .split('/')
-        .next()
-        .filter(|b| !b.is_empty())
-}
-
 fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
@@ -138,10 +132,15 @@ fn allow(headers: &mut HeaderMap, rule: &CorsRule, origin: &str) {
 
 /// Runs outside authentication: answers preflights, and adds CORS headers
 /// to the responses of requests that carry `Origin`.
-pub async fn layer(State(state): State<AppState>, req: Request, next: Next) -> Response {
+pub async fn layer(
+    State(state): State<AppState>,
+    Extension(about): Extension<S3Request>,
+    req: Request,
+    next: Next,
+) -> Response {
     let origin = header(req.headers(), "origin").map(str::to_string);
-    let bucket = bucket_of(req.uri().path()).map(str::to_string);
-    let (Some(origin), Some(bucket)) = (origin, bucket) else {
+    let bucket = about.bucket;
+    let Some(origin) = origin.filter(|_| !bucket.is_empty()) else {
         return next.run(req).await;
     };
     if req.method() == Method::OPTIONS {

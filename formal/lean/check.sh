@@ -115,6 +115,21 @@ broken Auth.lean '|| !(header = "host" || isAmz header)' '|| !(isAmz header)'
 broken Auth.lean 'Level.max (named.getD .None) (all.getD .None)' 'Level.max (named.getD .Read) (all.getD .None)'
 broken Auth.lean 'def bySecret (_ : Id) (secret : Secret) : Secret := secret' \
     'def bySecret [Inhabited Secret] (_ : Id) (_ : Secret) : Secret := default'
+by_host='match r.headers.filter (·.1 = "host") with'
+broken Auth.lean "$by_host" 'match r.headers with'
+broken Auth.lean "      if isName name then .Bucket name else .Unknown" "      .Bucket name"
+broken Auth.lean "      if isName name then .Bucket name else .Unknown" "      if isName name then .Bucket name else .Path"
+broken Auth.lean "    | none => .Unknown
+
+/-- What is before" "    | none => .Path
+
+/-- What is before"
+broken Auth.lean "|| domains.contains host then .Path" "then .Path"
+broken Auth.lean "    decide (host.drop (host.length - domain.length - 1) = '.' :: domain)" \
+    "    decide (host.drop (host.length - domain.length) = domain)"
+broken Auth.lean "    | .Bucket bucket => read (bucket ++ '/' :: rest)" "    | .Bucket _ => read rest"
+broken Auth.lean "(c = '-' || (c = '.' && cs.head? != some '.'))" "(c = '-' || c = '/' || (c = '.' && cs.head? != some '.'))"
+broken Auth.lean "p.head? != some '-' && p.head?" "p.head?"
 broken Policy.lean "    else (p = '?' || p = c) && glob ps ts" "    else (p = '?' || p = c) && (glob ps ts || ts.isEmpty)"
 broken Policy.lean "    if p = '*' then glob ps (c :: ts) || glob (p :: ps) ts" \
     "    if p = '*' then glob ps (c :: ts) || (c != '\\n' && glob (p :: ps) ts)"
@@ -159,6 +174,10 @@ broken_rust "|| starts_with(header, &['x', '-', 'a', 'm', 'z', '-']);" "|| same(
 broken_rust '            star = Some((at, from + 1));' '            star = None;'
 broken_rust '            t = from + 1;' '            t = t + 1;'
 broken_rust "        if pattern[p] != '*' {" "        if pattern[p] != '*' && pattern[p] != '?' {"
+broken_rust '    host[dot] == '"'.'" '    true'
+broken_rust "        if host[dot + 1 + i] != domain[i] {" "        if host[i] != domain[i] {"
+broken_rust "(c == '-' || (c == '.' && name[i + 1] != '.'))" "(c == '-' || c == '.')"
+broken_rust 'name.len() > 63 ||' 'name.len() > 64 ||'
 spec='    signed_at <= now + 900 && if expires is Some {
         0 < expires->0 && expires->0 <= 604800 && now <= signed_at + expires->0
     } else {
@@ -168,6 +187,9 @@ broken_rust '        Some(expires) => 0 < expires && expires' '        Some(expi
     '        0 < expires->0 &&' '        0 <= expires->0 &&'
 broken_rust "|| starts_with(header, &['x', '-', 'a', 'm', 'z', '-']);" "|| starts_with(header, &['x', '-', 'a', 'm', 'z']);" \
     "(6 <= header.len() && header.take(6) == seq!['x', '-', 'a', 'm', 'z', '-'])" "(5 <= header.len() && header.take(5) == seq!['x', '-', 'a', 'm', 'z'])"
+
+broken_rust "(c == '-' || (c == '.' && name[i + 1] != '.'))" "(c == '-' || c == '/' || (c == '.' && name[i + 1] != '.'))" \
+    "(p[0] == '-' || (p[0] == '.'" "(p[0] == '-' || p[0] == '/' || (p[0] == '.'"
 
 # Broken variants of MasterList.lean.
 adopt='heard.cluster = held.cluster ∧ held.number < heard.number then'

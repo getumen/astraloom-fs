@@ -8,6 +8,7 @@ mod cors;
 #[cfg(test)]
 mod handler_tests;
 mod handlers;
+mod hosts;
 mod iam_metrics;
 mod listing;
 mod objects;
@@ -21,19 +22,22 @@ mod tagging;
 mod unread_body;
 mod uploads;
 
+use crate::hosts::Hosts;
+use crate::request::S3Request;
 use crate::state::{
     AppState as S3AppState, OidcValidator, PolicyEvaluator, SseManager, StsTokenManager,
 };
 use axum::{
     body::Body,
-    http::{header, HeaderValue, Request, StatusCode},
-    middleware,
+    extract::State,
+    http::{header, HeaderValue, Method, Request, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{any, get},
     Router,
 };
 use dfs_client::Client;
 use dfs_common::auth::cache::SigningKeyCache;
+use dfs_common::auth::decide::Place;
 use prometheus::{Encoder, IntCounterVec, Registry, TextEncoder};
 use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock};
@@ -198,21 +202,19 @@ async fn main() -> anyhow::Result<()> {
         reader,
     };
 
-    let authed_routes = Router::new()
-        .route("/", any(handlers::handle_root))
-        .route("/{*path}", any(handlers::handle_request))
+    let hosts = hosts::Hosts::new(&env("S3_DOMAINS").unwrap_or_default());
+    let hosts = hosts.map_err(anyhow::Error::msg)?;
+
+    let app = Router::new()
+        .fallback(handlers::handle)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware::auth_middleware,
         ))
         // Outside authentication: a preflight carries no signature.
-        .layer(middleware::from_fn_with_state(state.clone(), cors::layer));
-
-    let app = Router::new()
-        .route("/health", get(handle_health))
-        .route("/metrics", get(handle_metrics))
-        .merge(authed_routes)
+        .layer(middleware::from_fn_with_state(state.clone(), cors::layer))
         .with_state(state)
+        .layer(middleware::from_fn_with_state(hosts, read_request))
         .layer(middleware::from_fn(unread_body::layer))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::X_CONTENT_TYPE_OPTIONS,
@@ -262,6 +264,42 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// Reads what the request is about, once, for all that follow, or answers it: with a
+/// page of the gateway's own, or an error. `/health` and `/metrics` are such pages
+/// unless the host names a bucket, which can have objects with these keys.
+async fn read_request(State(hosts): State<Hosts>, mut req: Request<Body>, next: Next) -> Response {
+    // HTTP/2 has it in the URI, and clients sign it as this header.
+    if !req.headers().contains_key(header::HOST) {
+        let host = req.uri().authority().map(|a| a.as_str().parse());
+        if let Some(Ok(host)) = host {
+            req.headers_mut().insert(header::HOST, host);
+        }
+    }
+    let place = hosts.place(req.headers());
+    if !matches!(place, Place::Bucket(_)) {
+        let is_get = matches!(*req.method(), Method::GET | Method::HEAD);
+        match req.uri().path() {
+            "/health" | "/metrics" if !is_get => {
+                return StatusCode::METHOD_NOT_ALLOWED.into_response()
+            }
+            "/health" => return handle_health().await.into_response(),
+            "/metrics" => return handle_metrics().await.into_response(),
+            _ => {}
+        }
+    }
+    let message = match S3Request::of(&req, &place) {
+        Some(about) => {
+            req.extensions_mut().insert(about);
+            return next.run(req).await;
+        }
+        None if place == Place::Unknown => {
+            "The host is none of this gateway's (S3_DOMAINS), nor a bucket's name in one of them."
+        }
+        None => "The path or a parameter of the request is malformed.",
+    };
+    objects::error(StatusCode::BAD_REQUEST, "InvalidRequest", message, "/")
 }
 
 type MakeSpan = fn(&Request<Body>) -> tracing::Span;
@@ -357,8 +395,85 @@ mod tests {
         assert!(parse_sse_master_key("deadbeef").is_err());
     }
 
+    /// What the handlers behind `read_request` are told, or the status.
+    async fn read(domains: &str, request: axum::http::request::Builder) -> String {
+        use axum::Extension;
+        use tower::ServiceExt;
+        let say = |Extension(about): Extension<S3Request>, req: Request<Body>| async move {
+            let host = req.headers().get(header::HOST);
+            let host = host.map_or("none", |h| h.to_str().unwrap());
+            format!(
+                "{:?} {} {} {host}",
+                about.operation, about.bucket, about.key
+            )
+        };
+        let hosts = Hosts::new(domains).unwrap();
+        let app = Router::new()
+            .fallback(say)
+            .layer(middleware::from_fn_with_state(hosts, read_request));
+        let response = app
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        if response.status() != StatusCode::OK {
+            return response.status().as_str().to_string();
+        }
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await;
+        String::from_utf8(body.unwrap().to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_host_decides_before_the_path() {
+        let at = |method: &str, host: &str, uri: &str| {
+            let request = Request::builder().method(method).uri(uri);
+            read("s3.lan", request.header(header::HOST, host))
+        };
+        let (domain, bucket) = ("s3.lan:9000", "photos.s3.lan:9000");
+        assert_eq!(
+            at("PUT", bucket, "/a/b").await,
+            format!("PutObject photos a/b {bucket}")
+        );
+        assert_eq!(
+            at("PUT", domain, "/a/b").await,
+            format!("PutObject a b {domain}")
+        );
+        assert_eq!(
+            at("GET", bucket, "/").await,
+            format!("ListObjects photos  {bucket}")
+        );
+        // The pages of the gateway do not hide objects of a bucket.
+        for page in ["/health", "/metrics"] {
+            let object = format!("GetObject photos {} {bucket}", &page[1..]);
+            assert_eq!(at("GET", bucket, page).await, object);
+            assert_eq!(at("PUT", domain, page).await, "405");
+        }
+        // Whoever asks for its health may use any name.
+        for host in [domain, "10.0.0.7:9000", "other"] {
+            assert_eq!(at("GET", host, "/health").await, "OK");
+        }
+        // Not taken for the bucket `a`, nor for a new bucket.
+        for uri in ["/a/b", "/a", "/"] {
+            assert_eq!(at("PUT", "photos.s3.other", uri).await, "400");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_host_of_http2_is_a_header_too() {
+        let request = || Request::get("https://photos.s3.lan/k");
+        assert_eq!(
+            read("s3.lan", request()).await,
+            "GetObject photos k photos.s3.lan"
+        );
+        // The header is what is signed.
+        assert_eq!(
+            read("s3.lan", request().header(header::HOST, "music.s3.lan")).await,
+            "GetObject music k music.s3.lan"
+        );
+    }
+
     #[test]
     fn the_query_of_a_request_is_not_logged() {
+        use axum::routing::get;
         use std::sync::Mutex;
         use tower::ServiceExt;
         #[derive(Clone, Default)]

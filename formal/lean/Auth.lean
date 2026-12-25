@@ -6,13 +6,15 @@ The functions of the first part are those of dfs/common/src/auth/decide.rs, one
 for one. `main` prints their answers for every input, and the test of that file
 compares them with its own. For `inTime` and `isCovered`, whose inputs have no
 bound, the table has a sample, and Verus proves that the code gives the same for
-every input (Unbounded.lean). The theorems are about these functions, so they hold
+every input (Unbounded.lean). So it is for `under` and `isName`, and `place` and
+`names` have a sample of hosts and paths. The theorems are about these functions, so they hold
 for the code as far as that comparison goes, and as far as the gateway uses the
 functions as `gateway` below does.
 
 Assumed: HMAC-SHA256 cannot be forged (a signature that is right was made with
 the secret), and what is signed is the canonical request with the values of the
-signed headers. Not modelled: parsing, the evaluation of the policies of roles
+signed headers. Not modelled: parsing (of the query, of the encoding of a path, and
+of a host with its port, which is a function `read` here, whatever it does), the evaluation of the policies of roles
 and buckets (their answers are inputs here; Policy.lean), OIDC, and TLS.
 -/
 namespace Auth
@@ -23,6 +25,57 @@ inductive Method | Get | Put | Post | Delete | Head | Other
   deriving Repr, DecidableEq
 inductive Target | Root | Bucket | Object
   deriving Repr, DecidableEq
+
+/-- Where a request is sent to, by its host. -/
+inductive Place | Path | Bucket (name : List Char) | Unknown
+  deriving Repr, DecidableEq
+
+/-- The host is a name in the domain. -/
+def under (host domain : List Char) : Bool :=
+  decide (domain.length + 1 < host.length) &&
+    decide (host.drop (host.length - domain.length - 1) = '.' :: domain)
+
+def alphanumeric (c : Char) : Bool :=
+  (decide ('a' ≤ c) && decide (c ≤ 'z')) || (decide ('0' ≤ c) && decide (c ≤ '9'))
+
+def labels : List Char → Bool
+  | [] => true
+  | c :: cs =>
+    (alphanumeric c || (!cs.isEmpty && (c = '-' || (c = '.' && cs.head? != some '.')))) && labels cs
+
+/-- A name that a bucket can have. -/
+def isName (p : List Char) : Bool :=
+  decide (3 ≤ p.length) && decide (p.length ≤ 63) &&
+    p.head? != some '-' && p.head? != some '.' && labels p
+
+def place (domains : List (List Char)) (host : List Char) (address : Bool) : Place :=
+  if domains.isEmpty || address || domains.contains host then .Path
+  else match domains.find? (under host) with
+    | some domain =>
+      let name := host.take (host.length - domain.length - 1)
+      if isName name then .Bucket name else .Unknown
+    | none => .Unknown
+
+/-- What is before the first slash, and what is after it. -/
+def split (path : List Char) : List Char × List Char :=
+  (path.takeWhile (· ≠ '/'), (path.dropWhile (· ≠ '/')).tail)
+
+/-- The bucket and the key. -/
+def names (p : Place) (path : List Char) : Option (List Char × List Char) :=
+  match path with
+  | '/' :: rest =>
+    let read (path : List Char) :=
+      if (split path).1 = [] ∧ path ≠ [] then none else some (split path)
+    match p with
+    | .Unknown => none
+    | .Path => read rest
+    | .Bucket bucket => read (bucket ++ '/' :: rest)
+  | _ => none
+
+def target : List Char × List Char → Target
+  | ([], _) => .Root
+  | (_, []) => .Bucket
+  | _ => .Object
 
 structure Shape where
   method : Method
@@ -280,23 +333,176 @@ theorem signatures_are_not_from_the_future (signedAt now : Int) (expires : Optio
     simp only [inTime, Bool.and_eq_true, decide_eq_true_eq] at h <;>
     simp only [skew, maxExpires] at h ⊢ <;> omega
 
+/-! ## The bucket in the host
+
+A request to `bucket.domain` is about the bucket of its host, and one to a domain
+itself, or to an address, about that of its path. -/
+
+theorem under_iff (host domain : List Char) :
+    under host domain = true ↔ ∃ name, name ≠ [] ∧ host = name ++ '.' :: domain := by
+  simp only [under, Bool.and_eq_true, decide_eq_true_eq]
+  constructor
+  · rintro ⟨long, same⟩
+    refine ⟨host.take (host.length - domain.length - 1), ?_, ?_⟩
+    · intro none
+      have := congrArg List.length none
+      simp only [List.length_take, List.length_nil] at this
+      omega
+    · rw [← same, List.take_append_drop]
+  · rintro ⟨name, some, rfl⟩
+    have : 0 < name.length := List.length_pos_iff.mpr some
+    refine ⟨by simp; omega, ?_⟩
+    have : (name ++ '.' :: domain).length - domain.length - 1 = name.length := by simp; omega
+    rw [this, List.drop_left]
+
+theorem names_have_no_slash (name : List Char) (h : isName name = true) :
+    name ≠ [] ∧ '/' ∉ name := by
+  simp only [isName, Bool.and_eq_true, decide_eq_true_eq] at h
+  refine ⟨by rintro rfl; simp at h, ?_⟩
+  have all := h.2
+  clear h
+  induction name with
+  | nil => simp
+  | cons c cs ih =>
+    simp only [labels, Bool.and_eq_true] at all
+    simp only [List.mem_cons, not_or]
+    refine ⟨?_, ih all.2⟩
+    rintro rfl
+    simp [alphanumeric] at all
+
+/-- A bucket by the host is what stands before one of the domains. -/
+theorem only_names_in_a_domain (domains host address name)
+    (h : place domains host address = .Bucket name) :
+    isName name = true ∧ ∃ domain ∈ domains, host = name ++ '.' :: domain := by
+  unfold place at h
+  split at h
+  · cases h
+  · split at h
+    · rename_i domain found
+      dsimp only at h
+      split at h
+      · rename_i ok
+        cases h
+        refine ⟨ok, domain, List.mem_of_find?_eq_some found, ?_⟩
+        have := List.find?_some found
+        simp only [under, Bool.and_eq_true, decide_eq_true_eq] at this
+        rw [← this.2, List.take_append_drop]
+      · cases h
+    · cases h
+
+/-- What the settings have to be (`Hosts::new` refuses others): no domain begins
+with a dot, and none is in another one, or a host could name two buckets. -/
+def Apart (domains : List (List Char)) : Prop :=
+  ∀ d ∈ domains, d.head? ≠ some '.' ∧ ∀ d' ∈ domains, under d d' = false
+
+private theorem one_domain (domains : List (List Char)) (apart : Apart domains)
+    (a b d d' : List Char) (hd : d ∈ domains) (hd' : d' ∈ domains)
+    (same : a ++ '.' :: d = b ++ '.' :: d') : a = b ∧ d = d' := by
+  rcases List.append_eq_append_iff.mp same with ⟨x, hb, hx⟩ | ⟨x, ha, hx⟩
+  all_goals
+    cases x with
+    | nil => simp_all
+    | cons c cs =>
+      exfalso
+      simp only [List.cons_append, List.cons.injEq] at hx
+      obtain ⟨-, hx⟩ := hx
+      cases cs with
+      | nil => first
+        | exact (apart d hd).1 (by simp [hx])
+        | exact (apart d' hd').1 (by simp [hx])
+      | cons e es => first
+        | exact absurd ((under_iff d d').mpr ⟨e :: es, by simp, hx⟩) (by simp [(apart d hd).2 d' hd'])
+        | exact absurd ((under_iff d' d).mpr ⟨e :: es, by simp, hx⟩) (by simp [(apart d' hd').2 d hd])
+
+/-- Every bucket has its host in every domain. -/
+theorem every_name_has_its_bucket (domains : List (List Char)) (apart : Apart domains)
+    (name domain : List Char) (ok : isName name = true) (there : domain ∈ domains) :
+    place domains (name ++ '.' :: domain) false = .Bucket name := by
+  have some := (names_have_no_slash name ok).1
+  have is_under : under (name ++ '.' :: domain) domain = true :=
+    (under_iff _ _).mpr ⟨name, some, rfl⟩
+  have not_empty : domains.isEmpty = false := by
+    cases domains <;> simp_all
+  have not_itself : domains.contains (name ++ '.' :: domain) = false := by
+    rw [Bool.eq_false_iff]
+    intro is
+    have := (apart _ (List.contains_iff_mem.mp is)).2 domain there
+    simp [this] at is_under
+  unfold place
+  simp only [not_empty, not_itself, Bool.or_false, Bool.false_eq_true, ite_false]
+  cases found : domains.find? (under (name ++ '.' :: domain)) with
+  | none => exact absurd is_under (by simpa using List.find?_eq_none.mp found domain there)
+  | some other =>
+    obtain ⟨a, -, same⟩ := (under_iff _ _).mp (List.find?_some found)
+    obtain ⟨-, rfl⟩ :=
+      one_domain domains apart name a domain other there (List.mem_of_find?_eq_some found) same
+    have : (name ++ '.' :: domain).length - domain.length - 1 = name.length := by simp; omega
+    simp only [this, List.take_left, ok, ite_true]
+
+/-- A host that is none of the gateway's is refused, not read as a path. -/
+theorem other_hosts_are_refused (domains : List (List Char)) (host path : List Char)
+    (some : domains ≠ []) (itself : host ∉ domains)
+    (other : ∀ d ∈ domains, under host d = false) :
+    names (place domains host false) path = none := by
+  have : domains.find? (under host) = none := by simpa using other
+  have : place domains host false = .Unknown := by
+    unfold place
+    rw [this]
+    simp [some, itself]
+  rw [this]
+  unfold names
+  split <;> rfl
+
+private theorem split_name (name rest : List Char) (h : '/' ∉ name) :
+    split (name ++ '/' :: rest) = (name, rest) := by
+  have all : ∀ c ∈ name, decide (c ≠ '/') = true := by
+    intro c hc
+    simp only [decide_eq_true_eq]
+    rintro rfl
+    exact h hc
+  unfold split
+  rw [List.takeWhile_append_of_pos all, List.dropWhile_append_of_pos all]
+  simp
+
+/-- The key is the whole path, whatever is in it, and the bucket that of the
+host. So it is never the root, where a request for a session needs no signature. -/
+theorem the_host_names_the_bucket (domains host address name path)
+    (h : place domains host address = .Bucket name) :
+    names (.Bucket name) ('/' :: path) = some (name, path) ∧ target (name, path) ≠ .Root := by
+  obtain ⟨some, slash⟩ := names_have_no_slash name (only_names_in_a_domain _ _ _ _ h).1
+  refine ⟨by simp [names, split_name name path slash, some], ?_⟩
+  cases name with
+  | nil => exact absurd rfl some
+  | cons c cs => cases path <;> simp [target]
+
+/-- Both ways to write a request mean the same. -/
+theorem both_styles_are_the_same (name key : List Char) :
+    names (.Bucket name) ('/' :: key) = names .Path ('/' :: (name ++ '/' :: key)) := rfl
+
 /-! ## What is signed
 
 Whoever has a signed request, such as a presigned URL, cannot give it another
 meaning: two requests that are the same in what is signed, and are not refused,
-are the same operation, and have the same `x-amz-` headers. -/
+are the same operation on the same bucket and key, and have the same `x-amz-`
+headers. The bucket can be in the host, so this needs the host to be signed. -/
+
+/-- The settings, and how the value of the header is read: the host, and whether it
+is an address. -/
+structure Hosts where
+  domains : List (List Char)
+  read : String → List Char × Bool
 
 structure Request where
   method : Method
-  target : Target
+  path : List Char
   /-- The flags of the query, by name. -/
   query : String → Bool
   headers : List (String × String)
   signedNames : List String
 
-def Request.signedPart (r : Request) : Method × Target × (String → Bool) × List String ×
+def Request.signedPart (r : Request) : Method × List Char × (String → Bool) × List String ×
     List (String × String) :=
-  (r.method, r.target, r.query, r.signedNames, r.headers.filter (·.1 ∈ r.signedNames))
+  (r.method, r.path, r.query, r.signedNames, r.headers.filter (·.1 ∈ r.signedNames))
 
 /-- Whether the gateway goes on with it: `is_covered` for every header. -/
 def Request.covered (r : Request) : Prop :=
@@ -304,9 +510,19 @@ def Request.covered (r : Request) : Prop :=
 
 def copySource : String := "x-amz-copy-source"
 
-def Request.shape (r : Request) : Shape where
+/-- By the one header with the host; without domains it does not count. -/
+def Request.place (r : Request) (at_ : Hosts) : Place :=
+  if at_.domains.isEmpty then .Path
+  else match r.headers.filter (·.1 = "host") with
+    | [host] => Auth.place at_.domains (at_.read host.2).1 (at_.read host.2).2
+    | _ => .Unknown
+
+def Request.names (r : Request) (at_ : Hosts) : Option (List Char × List Char) :=
+  Auth.names (r.place at_) r.path
+
+def Request.shape (r : Request) (target : Target) : Shape where
   method := r.method
-  target := r.target
+  target := target
   policy := r.query "policy"
   acl := r.query "acl"
   cors := r.query "cors"
@@ -317,6 +533,10 @@ def Request.shape (r : Request) : Shape where
   uploadId := r.query "uploadId"
   partNumber := r.query "partNumber"
   copySource := r.headers.any (·.1 = copySource)
+
+/-- What a request does, and with which bucket and key. -/
+def Request.does (r : Request) (at_ : Hosts) : Option (Operation × List Char × List Char) :=
+  (r.names at_).map fun n => (operation (r.shape (target n)), n)
 
 theorem amz_headers_are_signed (r r' : Request) (same : r.signedPart = r'.signedPart)
     (ok : r.covered) (h : String × String) (there : h ∈ r.headers)
@@ -330,9 +550,35 @@ theorem amz_headers_are_signed (r r' : Request) (same : r.signedPart = r'.signed
   rw [same.2.2.2.2] at this
   exact (List.mem_filter.mp this).1
 
-theorem a_signature_is_for_one_operation (r r' : Request)
+theorem the_host_is_signed (r r' : Request) (same : r.signedPart = r'.signedPart)
+    (ok : r.covered) (ok' : r'.covered) :
+    r.headers.filter (·.1 = "host") = r'.headers.filter (·.1 = "host") := by
+  simp only [Request.signedPart, Prod.mk.injEq] at same
+  obtain ⟨-, -, -, signedNames, headers⟩ := same
+  have covered (h : String × String) (name : h.1 = "host") (signed : Bool)
+      (ok : isCovered h.1 signed = true) : signed = true := by
+    simpa [isCovered, coveredElsewhere, name] using ok
+  by_cases signed : "host" ∈ r.signedNames
+  · have only (q : Request) (s : "host" ∈ q.signedNames) : q.headers.filter (·.1 = "host") =
+        (q.headers.filter (·.1 ∈ q.signedNames)).filter (·.1 = "host") := by
+      rw [List.filter_filter]
+      apply List.filter_congr
+      intro h _
+      by_cases name : h.1 = "host" <;> simp [name, s]
+    rw [only r signed, only r' (signedNames ▸ signed), headers]
+  · have none (q : Request) (ok : q.covered) (s : "host" ∉ q.signedNames) :
+        q.headers.filter (·.1 = "host") = [] := by
+      rw [List.filter_eq_nil_iff]
+      intro h there name
+      have name : h.1 = "host" := by simpa using name
+      have := covered h name _ (ok h there)
+      simp [name, s] at this
+    rw [none r ok signed, none r' ok' (signedNames ▸ signed)]
+
+theorem a_signature_is_for_one_operation (r r' : Request) (at_ : Hosts)
     (same : r.signedPart = r'.signedPart) (ok : r.covered) (ok' : r'.covered) :
-    operation r.shape = operation r'.shape := by
+    r.does at_ = r'.does at_ := by
+  have host := the_host_is_signed r r' same ok ok'
   have copy : r.headers.any (·.1 = copySource) = r'.headers.any (·.1 = copySource) := by
     have amz : isAmz copySource = true := by decide
     have here : coveredElsewhere copySource = false := by decide
@@ -344,17 +590,29 @@ theorem a_signature_is_for_one_operation (r r' : Request)
     · rintro ⟨h, there, name⟩
       exact ⟨h, amz_headers_are_signed r' r same.symm ok' h there (name ▸ amz) (name ▸ here), name⟩
   simp only [Request.signedPart, Prod.mk.injEq] at same
-  obtain ⟨m, t, q, _, _⟩ := same
-  simp only [Request.shape, m, t, q, copy]
+  obtain ⟨m, p, q, _, _⟩ := same
+  simp only [Request.does, Request.names, Request.place, Request.shape, m, p, q, copy, host]
 
 /-- Without `covered` this is wrong: a presigned URL to put an object becomes one
 that copies any object that its maker can read. -/
 theorem without_covered_it_is_not :
     ∃ r r' : Request, r.signedPart = r'.signedPart ∧
-      operation r.shape = .PutObject ∧ operation r'.shape = .CopyObject := by
-  let put : Request := ⟨.Put, .Object, fun _ => false, [("host", "h")], ["host"]⟩
+      r.does ⟨[], fun _ => ([], false)⟩ = some (.PutObject, ['b'], ['k']) ∧
+      r'.does ⟨[], fun _ => ([], false)⟩ = some (.CopyObject, ['b'], ['k']) := by
+  let put : Request := ⟨.Put, ['/', 'b', '/', 'k'], fun _ => false, [("host", "h")], ["host"]⟩
   refine ⟨put, { put with headers := put.headers ++ [(copySource, "/private/x")] }, ?_, ?_, ?_⟩
   · simp [Request.signedPart, put, copySource]
+  · decide
+  · decide
+
+/-- And one for a bucket becomes one for another, if the host is not signed. -/
+theorem without_the_host_it_is_for_any_bucket :
+    ∃ (r r' : Request) (at_ : Hosts), r.signedPart = r'.signedPart ∧
+      r.does at_ = some (.GetObject, "one".toList, ['k']) ∧
+      r'.does at_ = some (.GetObject, "two".toList, ['k']) := by
+  let get (host : String) : Request := ⟨.Get, ['/', 'k'], fun _ => false, [("host", host)], []⟩
+  refine ⟨get "one.d", get "two.d", ⟨[['d']], fun h => (h.toList, false)⟩, ?_, ?_, ?_⟩
+  · simp [Request.signedPart, get]
   · decide
   · decide
 
@@ -500,27 +758,30 @@ theorem a_cache_by_id_is_not_authentic :
 
 /-! ## Both together -/
 
-/-- What the gateway does with a request: the operation that it runs, if any. -/
-def gateway (who : Option Caller) (r : Request) (signedAt now : Int) (expires : Option Int)
-    (denied sourceDenied : Bool) : Option Operation :=
-  match who with
-  | none => none
-  | some caller =>
+/-- What the gateway does with a request: the operation that it runs, if any, and
+with which bucket and key. The rights of the caller, and whether a policy denies it,
+are those for a bucket and a key. -/
+def gateway (at_ : Hosts) (who : Option (List Char × List Char → Caller)) (r : Request)
+    (signedAt now : Int) (expires : Option Int) (denied : List Char × List Char → Bool)
+    (sourceDenied : Bool) : Option (Operation × List Char × List Char) :=
+  match who, r.does at_ with
+  | some caller, some (op, on) =>
     if inTime signedAt now expires = false then none
     else if r.headers.any (fun h => !isCovered h.1 (h.1 ∈ r.signedNames)) then none
-    else if permits (operation r.shape) caller denied sourceDenied then some (operation r.shape)
+    else if permits op (caller on) (denied on) sourceDenied then some (op, on)
     else none
+  | _, _ => none
 
 /-- It runs an operation only for somebody whom it knows, in time, with all that
-matters signed, and only the one that is permitted. -/
-theorem runs_only_what_is_authorized (who r signedAt now expires denied sourceDenied op)
-    (h : gateway who r signedAt now expires denied sourceDenied = some op) :
+matters signed, and only the one that is permitted for the bucket and the key with
+which it runs. -/
+theorem runs_only_what_is_authorized (at_ who r signedAt now expires denied sourceDenied op on)
+    (h : gateway at_ who r signedAt now expires denied sourceDenied = some (op, on)) :
     ∃ caller, who = some caller ∧ inTime signedAt now expires = true ∧ r.covered ∧
-      op = operation r.shape ∧ permits op caller denied sourceDenied = true := by
+      r.does at_ = some (op, on) ∧ permits op (caller on) (denied on) sourceDenied = true := by
   unfold gateway at h
   split at h
-  · simp at h
-  · rename_i caller
+  · rename_i caller op' on' does
     split at h
     · simp at h
     · rename_i time
@@ -529,13 +790,15 @@ theorem runs_only_what_is_authorized (who r signedAt now expires denied sourceDe
       · rename_i cover
         split at h
         · rename_i may
-          simp only [Option.some.injEq] at h
-          refine ⟨caller, rfl, by simpa using time, ?_, h.symm, h ▸ may⟩
+          simp only [Option.some.injEq, Prod.mk.injEq] at h
+          obtain ⟨rfl, rfl⟩ := h
+          refine ⟨caller, rfl, by simpa using time, ?_, does, may⟩
           intro x hx
           simp only [List.any_eq_true, not_exists, not_and] at cover
           have := cover x hx
           simpa using this
         · simp at h
+  · simp at h
 
 end Auth
 
@@ -559,7 +822,16 @@ section
 #print axioms shows_only_granted
 #print axioms old_signatures_do_not_count
 #print axioms signatures_are_not_from_the_future
+#print axioms under_iff
+#print axioms names_have_no_slash
+#print axioms only_names_in_a_domain
+#print axioms every_name_has_its_bucket
+#print axioms other_hosts_are_refused
+#print axioms the_host_names_the_bucket
+#print axioms both_styles_are_the_same
 #print axioms amz_headers_are_signed
+#print axioms the_host_is_signed
+#print axioms without_the_host_it_is_for_any_bucket
 #print axioms a_signature_is_for_one_operation
 #print axioms without_covered_it_is_not
 #print axioms authentic
@@ -572,6 +844,15 @@ open Auth
 
 def last {α} [Repr α] (a : α) : String := ((toString (repr a)).splitOn ".").getLast!
 def bit (b : Bool) : String := if b then "1" else "0"
+
+/-- All texts of up to `n` of `chars`, the short ones first. -/
+def texts (chars : List Char) (n : Nat) : Array String := Id.run do
+  let mut all := #[""]
+  let mut longest := #[""]
+  for _ in [0:n] do
+    longest := longest.flatMap fun s => (chars.map fun c => s.push c).toArray
+    all := all ++ longest
+  return all
 
 def table : Array String := Id.run do
   let mut out := #[]
@@ -606,6 +887,26 @@ def table : Array String := Id.run do
   for h in ["host", "x-amz-date", "x-amz-content-sha256", "x-amz-security-token",
       "x-amz-copy-source", "x-amz-", "x-am", "range"] do
     out := out.push s!"header {h} {bit (isCovered h false)}{bit (isCovered h true)}"
+  let befores := texts ['a', '-', '.', '/'] 4 ++
+    ([62, 63, 64].map fun n => String.ofList (List.replicate n 'a')).toArray
+  for domains in ["", "d", "d,e", "b.d,e", "e,d"] do
+    let list := if domains = "" then [] else (domains.splitOn ",").map String.toList
+    for after in ["", "d", ".d", ".e", ".b.d", ".d.e"] do
+      for before in befores do
+        let host := before ++ after
+        let said := fun address => match place list host.toList address with
+          | .Path => "path"
+          | .Bucket name => "bucket " ++ String.ofList name
+          | .Unknown => "unknown"
+        out := out.push s!"place {domains} {host} {said false}"
+        if before = "" then
+          out := out.push s!"address {domains} {host} {said true}"
+  for p in [Place.Path, .Unknown, .Bucket ['b']] do
+    for path in texts ['/', 'a', 'b'] 5 do
+      let said := match names p path.toList with
+        | none => "malformed"
+        | some n => s!"{last (target n)} {String.ofList n.1} {String.ofList n.2}"
+      out := out.push s!"names {path} {said}"
   return out
 
 def main (args : List String) : IO Unit :=

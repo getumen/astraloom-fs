@@ -35,6 +35,23 @@ theorem glob_is_the_same (p t : List Char) : glob_spec p t = Policy.glob p t := 
   | case3 ps c ts ih₁ ih₂ => rw [glob_spec]; grind [List.head!]
   | case4 p ps c ts hp ih => rw [glob_spec]; grind [List.head!]
 
+theorem under_is_the_same (host domain : List Char) :
+    under_spec host domain = Auth.under host domain := by
+  simp [under_spec, Auth.under]
+
+theorem labels_is_the_same (p : List Char) : labels_spec p = Auth.labels p := by
+  fun_induction Auth.labels p with
+  | case1 => simp [labels_spec]
+  | case2 c cs ih =>
+    rw [labels_spec]
+    cases cs <;> simp [ih, Auth.alphanumeric, List.head!, bne] <;> rfl
+
+theorem is_name_is_the_same (p : List Char) : is_name_spec p = Auth.isName p := by
+  cases p <;> simp [is_name_spec, Auth.isName, labels_is_the_same, List.head!, bne] <;> rfl
+
 #print axioms in_time_is_the_same
 #print axioms is_covered_is_the_same
 #print axioms glob_is_the_same
+#print axioms under_is_the_same
+#print axioms labels_is_the_same
+#print axioms is_name_is_the_same

@@ -9,14 +9,14 @@ The signing primitives live in `dfs-common` (`dfs/common/src/auth/`: `signing.rs
 
 ### 1.1 Scope
 - **Included**: header-signed requests (`Authorization: AWS4-HMAC-SHA256 ...`), presigned URLs (`X-Amz-Algorithm` query parameters), signing key derivation and caching, temporary credentials carried in a session token.
-- **Excluded**: virtual-host style addressing, and the `STREAMING-*-TRAILER` and `STREAMING-UNSIGNED-PAYLOAD-TRAILER` payload modes (refused with `501 NotImplemented`). How temporary credentials are issued (STS `AssumeRoleWithWebIdentity`) and how role and bucket policies are evaluated are described separately.
+- **Excluded**: the `STREAMING-*-TRAILER` and `STREAMING-UNSIGNED-PAYLOAD-TRAILER` payload modes (refused with `501 NotImplemented`). How temporary credentials are issued (STS `AssumeRoleWithWebIdentity`) and how role and bucket policies are evaluated are described separately.
 
 ---
 
 ## 2. Request Normalization
 
 ### 2.1 Canonical URI
-The canonical URI is the request path exactly as received, without decoding or re-encoding. S3 does not double-encode paths, so a client that encodes each path segment per RFC 3986 (unreserved characters `A-Z a-z 0-9 - . _ ~` kept, everything else `%XX` with uppercase hex, `/` between segments kept) produces the same string the server uses.
+The canonical URI is the request path exactly as received, without decoding or re-encoding. S3 does not double-encode paths, so a client that encodes each path segment per RFC 3986 (unreserved characters `A-Z a-z 0-9 - . _ ~` kept, everything else `%XX` with uppercase hex, `/` between segments kept) produces the same string the server uses. If the host names the bucket (`S3_DOMAINS`), the path is still the one received, without the bucket; which one it is, is signed with the header `host`.
 
 `uri_encode` in `encoding.rs` implements these rules; it is used when generating presigned URLs (`dfs_cli`), not when verifying.
 

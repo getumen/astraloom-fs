@@ -44,6 +44,28 @@ pub open spec fn glob_spec(p: Seq<char>, t: Seq<char>) -> bool
         (p[0] == '?' || p[0] == t[0]) && glob_spec(p.drop_first(), t.drop_first())
     }
 }
+
+/// `host` is a name in the domain: something, a dot, and the domain.
+pub open spec fn under_spec(host: Seq<char>, domain: Seq<char>) -> bool {
+    domain.len() + 1 < host.len() && host.skip(host.len() - domain.len() - 1) == seq!['.'] + domain
+}
+
+/// Letters and digits, and between them hyphens and single dots.
+pub open spec fn labels_spec(p: Seq<char>) -> bool
+    decreases p.len(),
+{
+    if p.len() == 0 {
+        true
+    } else {
+        (('a' <= p[0] && p[0] <= 'z') || ('0' <= p[0] && p[0] <= '9')
+            || (1 < p.len() && (p[0] == '-' || (p[0] == '.' && !(p[1] == '.')))))
+            && labels_spec(p.drop_first())
+    }
+}
+
+pub open spec fn is_name_spec(p: Seq<char>) -> bool {
+    3 <= p.len() && p.len() <= 63 && !(p[0] == '-') && !(p[0] == '.') && labels_spec(p)
+}
 // END SPEC
 
 /// Whether a request that was signed at `signed_at` counts at `now` (seconds).
@@ -282,6 +304,68 @@ pub fn glob(pattern: &[char], text: &[char]) -> (r: bool)
     }
     proof {
         fits_step(pattern@, text@, p as int, t as int);
+    }
+    true
+}
+
+/// Whether `host` is a name in `domain`, and not the domain itself.
+pub fn under(host: &[char], domain: &[char]) -> (r: bool)
+    ensures
+        r == under_spec(host@, domain@),
+{
+    if host.len() <= domain.len() || host.len() - domain.len() == 1 {
+        return false;
+    }
+    let dot = host.len() - domain.len() - 1;
+    let mut i = 0;
+    while i < domain.len()
+        invariant
+            i <= domain.len(),
+            dot + 1 + domain.len() == host.len(),
+            forall|k: int| 0 <= k < i ==> host@[dot + 1 + k] == domain@[k],
+        decreases domain.len() - i,
+    {
+        if host[dot + 1 + i] != domain[i] {
+            assert(host@.skip(dot as int)[i + 1] != (seq!['.'] + domain@)[i + 1]);
+            return false;
+        }
+        i += 1;
+    }
+    proof {
+        if host@[dot as int] == '.' {
+            assert(host@.skip(dot as int) =~= seq!['.'] + domain@);
+        } else {
+            assert(host@.skip(dot as int)[0] != (seq!['.'] + domain@)[0]);
+        }
+    }
+    host[dot] == '.'
+}
+
+/// Whether a bucket can have this name, by S3's rules for its characters and its
+/// length.
+pub fn is_name(name: &[char]) -> (r: bool)
+    ensures
+        r == is_name_spec(name@),
+{
+    if name.len() < 3 || name.len() > 63 || name[0] == '-' || name[0] == '.' {
+        return false;
+    }
+    let mut i = 0;
+    assert(name@.skip(0) =~= name@);
+    while i < name.len()
+        invariant
+            i <= name.len(),
+            labels_spec(name@) == labels_spec(name@.skip(i as int)),
+        decreases name.len() - i,
+    {
+        let c = name[i];
+        assert(name@.skip(i as int).drop_first() =~= name@.skip(i + 1));
+        let alphanumeric = matches!(c, 'a'..='z' | '0'..='9');
+        let between = i + 1 < name.len() && (c == '-' || (c == '.' && name[i + 1] != '.'));
+        if !alphanumeric && !between {
+            return false;
+        }
+        i += 1;
     }
     true
 }
