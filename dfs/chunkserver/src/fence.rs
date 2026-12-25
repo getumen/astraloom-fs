@@ -1,5 +1,5 @@
+use crate::disk::{sync_parent, write_synced};
 use crate::epoch::{classify, Admission, Epoch};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(test)]
@@ -127,11 +127,11 @@ impl DiskWrite {
             write_synced(&tmp_data, &self.data)?;
             write_synced(&tmp_hashes, &self.hashes)?;
             if self.replace {
-                std::fs::rename(&tmp_data, &self.path)?;
+                crate::disk::rename(&tmp_data, &self.path)?;
             } else {
-                std::fs::hard_link(&tmp_data, &self.path)?;
+                crate::disk::hard_link(&tmp_data, &self.path)?;
             }
-            std::fs::rename(&tmp_hashes, &self.hash_path)?;
+            crate::disk::rename(&tmp_hashes, &self.hash_path)?;
             // A new file's name is in its directory: sync that too, or a power
             // failure can lose a block the pipeline already acknowledged.
             sync_parent(&self.path)?;
@@ -140,8 +140,8 @@ impl DiskWrite {
             }
             Ok(())
         })();
-        let _ = std::fs::remove_file(&tmp_data);
-        let _ = std::fs::remove_file(&tmp_hashes);
+        let _ = crate::disk::remove_file(&tmp_data);
+        let _ = crate::disk::remove_file(&tmp_hashes);
         result
     }
 }
@@ -314,13 +314,6 @@ impl Fence {
 }
 }
 
-/// Syncs the directory holding `path`, so that a file created or renamed in
-/// it survives a power failure.
-pub(crate) fn sync_parent(path: &Path) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::File::open(dir)?.sync_all()
-}
-
 /// A fresh temporary name beside `path` (unique in this process).
 pub(crate) fn temporary(path: &Path) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -330,21 +323,12 @@ pub(crate) fn temporary(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Writes `data` to a new file at `path` and syncs it.
-pub(crate) fn write_synced(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let mut file = std::fs::File::create(path)?;
-    file.write_all(data)?;
-    file.sync_all()
-}
-
 /// Replaces the stored term durably: a temporary file, synced, renamed over
 /// the old one, and the directory synced.
 fn store_term(term_file: &Path, term: u64) -> std::io::Result<()> {
     let tmp = term_file.with_extension("tmp");
-    let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(term.to_string().as_bytes())?;
-    file.sync_all()?;
-    std::fs::rename(&tmp, term_file)?;
+    write_synced(&tmp, term.to_string().as_bytes())?;
+    crate::disk::rename(&tmp, term_file)?;
     sync_parent(term_file)
 }
 

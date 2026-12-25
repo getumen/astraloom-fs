@@ -11,6 +11,7 @@ How each check is tied to the code:
 | TLA+ `Raft` | a conformance test explores the model's actions on the Raft decision functions (`RaftCore`) of three nodes, checks the model's invariants, and reaches exactly as many states as TLC |
 | TLA+ `KvPropose` | a conformance test runs the model's steps on three `RaftCore`s and `RaftKv`'s state machine and checks the model's invariant; the state counts differ, because the model has only the leader's log |
 | TLA+ `DiskState` | a conformance test runs the model's steps on `RaftCore`, `RangeDisk` and RocksDB, cuts the write-ahead log for power failures, and reaches exactly as many states as TLC |
+| Power failures of a ChunkServer | no model: `dfs/chunkserver/src/chunkserver/power_failure.rs` runs the server itself on every disk that a power failure can leave (see its section) |
 | TLA+ `PreVote` | a conformance test runs the model's steps on three `RaftCore`s and reaches exactly as many states as TLC; the simulation of `MultiRaft` for the clock |
 | TLA+ `RoundSync`, `RangeSplit`, `SplitSnapshots`, `SplitQuorum` | a seeded simulation of the driver on real databases, not exhaustive (see their sections) |
 | TLA+ `RenameLock` | `meta::rename::conformance` (`dfs/metaserver/src/meta/rename/conformance.rs`) |
@@ -40,7 +41,7 @@ To run the checks without installing anything by hand (Linux x86_64; needs `curl
 ./formal/run_local.sh
 ```
 
-`check.sh` also runs the conformance tests with their models' bounds (`CONFORMANCE_FULL=1 cargo test --release -p dfs-metaserver --lib conformance`); `cargo test` runs them with smaller bounds.
+`check.sh` also runs the conformance tests with their models' bounds (`CONFORMANCE_FULL=1 cargo test --release -p dfs-metaserver -p raftstore -p dfs-chunkserver --lib conformance`); `cargo test` runs them with smaller bounds.
 
 It downloads the pinned Verus release, `tla2tools.jar`, Lean and a Temurin JRE, verifies them against the same SHA-256 digests, caches them in `~/.cache/dfs-formal` (override with `FORMAL_CACHE`), installs Rust 1.100.0 with rustup if needed, and runs `check.sh`.
 
@@ -111,6 +112,25 @@ To run just the production admission proof (Verus release and Rust 1.100.0 insta
 PATH=/path/to/verus-release:$PATH RUSTUP_TOOLCHAIN=1.100.0 \
   cargo verus verify --locked --manifest-path formal/verus/fence/Cargo.toml
 ```
+
+## Power failures of a ChunkServer
+
+```sh
+CONFORMANCE_FULL=1 cargo test --release -p dfs-chunkserver --lib power_failure
+```
+
+The Verus proof trusts the disk, and the models take a copy that was acknowledged for one that stays. `dfs/chunkserver/src/chunkserver/power_failure.rs` checks this on the code. Every change to the storage directories goes through `dfs/chunkserver/src/disk.rs`, which tells the test of it. After each change the test makes every directory that a power failure could leave: changes to names that were not synced are there or missing in any combination, and data that was not synced is missing, cut, zeros or complete. It starts the real server on each, also when the repairs of that start are cut off by a second power failure, and checks that
+
+- a block that was acknowledged is there, with its data, its hash file and its name (`copy_name.rs`);
+- whatever copy is there is complete, or its own hashes show that it is not;
+- the fence does not forget a term that it had taken;
+- no temporary files, hash files or names are left that belong to nothing.
+
+It runs every sequence of two operations (three with `CONFORMANCE_FULL=1`) of a write, a REPLICATE, a repair, a move to the cold tier, a DELETE and a new term, on one block, and one more operation after the process was killed at any point or the power failed. (`cargo test` has one sequence of three, too, with a copy in the cold directory and its name in the hot one.) With `CONFORMANCE_FULL=1` also each sync of a block directory fails once. At the end of each run the directory must be what the recorded changes make it, so a change that does not go through `disk.rs` is found.
+
+Assumed: what was synced stays, and a rename is there entirely or not at all, also between two directories. Because of that, the test cannot tell whether `move_block_to_cold` syncs; a move acknowledges nothing. Not covered: requests at the same time, several blocks, a full disk, a process killed within one write of data, and the client and the Master.
+
+A DELETE is not synced. After a power failure a deleted copy can be back, complete, and no one lists it; nothing removes it then.
 
 ## TLC: concurrent epoch updates
 

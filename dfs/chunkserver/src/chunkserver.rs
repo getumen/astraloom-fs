@@ -107,10 +107,10 @@ impl MyChunkServer {
         seeds: Vec<String>,
         tls: ClusterTls,
     ) -> Self {
-        fs::create_dir_all(&storage_dir).expect("Failed to create storage directory");
+        crate::disk::create_dir_all(&storage_dir).expect("Failed to create storage directory");
         let fences = ShardFences::open(storage_dir.clone()).expect("Failed to open fence terms");
         if let Some(ref cold) = cold_storage_dir {
-            fs::create_dir_all(cold).expect("Failed to create cold storage directory");
+            crate::disk::create_dir_all(cold).expect("Failed to create cold storage directory");
         }
         for dir in std::iter::once(&storage_dir).chain(cold_storage_dir.as_ref()) {
             recover_storage(dir).expect("Failed to recover the block files");
@@ -455,7 +455,7 @@ impl MyChunkServer {
         tokio::task::spawn_blocking(move || {
             let _lease = lease;
             for path in paths {
-                match std::fs::remove_file(&path) {
+                match crate::disk::remove_file(&path) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e),
@@ -481,13 +481,13 @@ impl MyChunkServer {
         let dst_meta = cold_dir.join(format!("{}.b3", block_id));
         let _block = self.block_lock(block_id).lock().await;
         tokio::task::spawn_blocking(move || {
-            std::fs::rename(&src, &dst)?;
+            crate::disk::rename(&src, &dst)?;
             if src_meta.exists() {
-                std::fs::rename(&src_meta, &dst_meta)?;
+                crate::disk::rename(&src_meta, &dst_meta)?;
             }
             // A rename is durable once both directories are synced.
-            crate::fence::sync_parent(&dst)?;
-            crate::fence::sync_parent(&src)?;
+            crate::disk::sync_parent(&dst)?;
+            crate::disk::sync_parent(&src)?;
             Ok::<(), std::io::Error>(())
         })
         .await
@@ -614,14 +614,14 @@ impl MyChunkServer {
             let tmp_data = crate::fence::temporary(&path);
             let tmp_hashes = crate::fence::temporary(&hash_path);
             let result = (|| {
-                crate::fence::write_synced(&tmp_data, &data)?;
-                crate::fence::write_synced(&tmp_hashes, &hashes)?;
-                std::fs::rename(&tmp_data, &path)?;
-                std::fs::rename(&tmp_hashes, &hash_path)?;
-                crate::fence::sync_parent(&path)
+                crate::disk::write_synced(&tmp_data, &data)?;
+                crate::disk::write_synced(&tmp_hashes, &hashes)?;
+                crate::disk::rename(&tmp_data, &path)?;
+                crate::disk::rename(&tmp_hashes, &hash_path)?;
+                crate::disk::sync_parent(&path)
             })();
-            let _ = std::fs::remove_file(&tmp_data);
-            let _ = std::fs::remove_file(&tmp_hashes);
+            let _ = crate::disk::remove_file(&tmp_data);
+            let _ = crate::disk::remove_file(&tmp_hashes);
             result
         })
         .await
@@ -685,12 +685,21 @@ impl MyChunkServer {
             }
             let server = self.clone();
             let id = block_id.to_string();
-            let held = tokio::task::spawn_blocking(move || server.read_verified(&id))
-                .await
-                .map_err(|e| Status::internal(e.to_string()))?;
+            let held = tokio::task::spawn_blocking(move || {
+                let (_, held) = server.read_verified(&id)?;
+                // Whoever wrote the copy may not have synced it: it may be
+                // doing so now, it failed, or the process was killed before.
+                let synced = crate::disk::sync_parent(&server.block_path(&id));
+                Ok::<_, String>((held, synced))
+            })
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
             match held {
-                Ok((_, held)) if held == expected => return Ok((WriteOutcome::Written, held)),
-                Ok((_, held)) => tracing::warn!(
+                Ok((held, Ok(()))) if held == expected => return Ok((WriteOutcome::Written, held)),
+                Ok((held, Err(e))) if held == expected => {
+                    return Ok((WriteOutcome::IoError(e), held))
+                }
+                Ok((held, _)) => tracing::warn!(
                     "Replacing the copy of block {}: {}",
                     block_id,
                     hash_mismatch(&expected, &held)
@@ -1469,7 +1478,7 @@ fn recover_storage(dir: &std::path::Path) -> std::io::Result<()> {
         };
         if name.ends_with(".tmp") {
             tracing::info!("Removing the leftover temporary file {}", name);
-            fs::remove_file(entry.path())?;
+            crate::disk::remove_file(&entry.path())?;
             changed = true;
         } else if ids::is_block_id(name) {
             let hash_path = dir.join(format!("{}.b3", name));
@@ -1477,20 +1486,20 @@ fn recover_storage(dir: &std::path::Path) -> std::io::Result<()> {
                 tracing::warn!("Block {} has no hash file: recomputing it", name);
                 let (_, file) = MyChunkServer::hash_file(&fs::read(entry.path())?);
                 let tmp = crate::fence::temporary(&hash_path);
-                crate::fence::write_synced(&tmp, &file)?;
-                fs::rename(&tmp, &hash_path)?;
+                crate::disk::write_synced(&tmp, &file)?;
+                crate::disk::rename(&tmp, &hash_path)?;
                 changed = true;
             }
         } else if let Some(block_id) = name.strip_suffix(".b3") {
             if ids::is_block_id(block_id) && !dir.join(block_id).exists() {
                 tracing::info!("Removing the hash file of absent block {}", block_id);
-                fs::remove_file(entry.path())?;
+                crate::disk::remove_file(&entry.path())?;
                 changed = true;
             }
         }
     }
     if changed {
-        fs::File::open(dir)?.sync_all()?;
+        crate::disk::sync_dir(dir)?;
     }
     Ok(())
 }
@@ -1770,6 +1779,9 @@ impl ChunkServerService for MyChunkServer {
         .await
     }
 }
+
+#[cfg(test)]
+pub(crate) mod power_failure;
 
 #[cfg(test)]
 mod tests {

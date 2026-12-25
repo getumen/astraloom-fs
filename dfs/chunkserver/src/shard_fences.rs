@@ -1,4 +1,5 @@
-use crate::fence::{sync_parent, Fence};
+use crate::disk::create_dir_all;
+use crate::fence::Fence;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -25,59 +26,50 @@ impl ShardFences {
         let shards_dir = state_dir.join("shards");
         let mut shards = HashMap::new();
 
-        match std::fs::read_dir(&shards_dir) {
-            Ok(entries) => {
-                for entry in entries {
-                    let entry = entry?;
-                    let path = entry.path();
-                    match path.extension().and_then(|e| e.to_str()) {
-                        Some("term") => {}
-                        // Left by a store interrupted before its rename.
-                        Some("tmp") => continue,
-                        _ => {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                format!(
-                                    "unexpected file in shard fence directory: {}",
-                                    path.display()
-                                ),
-                            ))
-                        }
-                    }
-                    let stem = path.file_stem().and_then(|s| s.to_str()).ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("invalid shard fence file name: {}", path.display()),
-                        )
-                    })?;
-                    let raw = decode_hex(stem).map_err(|e| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("{}: {}", path.display(), e),
-                        )
-                    })?;
-                    let shard_id = String::from_utf8(raw).map_err(|e| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("{}: {}", path.display(), e),
-                        )
-                    })?;
-                    if shard_id.is_empty() {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("{}: empty shard id", path.display()),
-                        ));
-                    }
-                    let fence = Fence::open(path)?;
-                    shards.insert(shard_id, Arc::new(fence));
+        create_dir_all(&shards_dir)?;
+        for entry in std::fs::read_dir(&shards_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            match path.extension().and_then(|e| e.to_str()) {
+                Some("term") => {}
+                // Left by a store interrupted before its rename.
+                Some("tmp") => continue,
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "unexpected file in shard fence directory: {}",
+                            path.display()
+                        ),
+                    ))
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir_all(&shards_dir)?;
-                sync_parent(&shards_dir)?;
-                sync_parent(&state_dir)?;
+            let stem = path.file_stem().and_then(|s| s.to_str()).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid shard fence file name: {}", path.display()),
+                )
+            })?;
+            let raw = decode_hex(stem).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{}: {}", path.display(), e),
+                )
+            })?;
+            let shard_id = String::from_utf8(raw).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{}: {}", path.display(), e),
+                )
+            })?;
+            if shard_id.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{}: empty shard id", path.display()),
+                ));
             }
-            Err(e) => return Err(e),
+            let fence = Fence::open(path)?;
+            shards.insert(shard_id, Arc::new(fence));
         }
 
         Ok(Self {

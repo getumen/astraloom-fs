@@ -312,4 +312,4 @@ fi
 # The code against the models: exhaustive state exploration on the Master's
 # real apply functions (see "Conformance with the code" in formal/README.md).
 CONFORMANCE_FULL=1 cargo test --release --locked --manifest-path "$root/Cargo.toml" \
-    -p dfs-metaserver -p raftstore --lib conformance -- --nocapture
+    -p dfs-metaserver -p raftstore -p dfs-chunkserver --lib conformance -- --nocapture

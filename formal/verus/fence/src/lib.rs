@@ -3,3 +3,5 @@
 mod epoch;
 #[path = "../../../../dfs/chunkserver/src/fence.rs"]
 mod fence;
+#[path = "../../../../dfs/chunkserver/src/disk.rs"]
+mod disk;

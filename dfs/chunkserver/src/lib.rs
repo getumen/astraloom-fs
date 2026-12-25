@@ -5,6 +5,7 @@ pub mod dfs {
 pub mod bad_blocks;
 pub mod chunkserver;
 mod copy_name;
+mod disk;
 mod epoch;
 mod fence;
 pub mod heartbeat;

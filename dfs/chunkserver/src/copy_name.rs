@@ -35,18 +35,23 @@ pub fn read(dir: &Path, block_id: &str) -> std::io::Result<u64> {
 
 /// Names the copy of `block_id`. It is on disk when this returns.
 pub fn write(dir: &Path, block_id: &str, name: u64) -> std::io::Result<()> {
-    if read(dir, block_id).is_ok_and(|now| now == name) {
-        return Ok(());
-    }
     let path = path(dir, block_id);
+    if read(dir, block_id).is_ok_and(|now| now == name) {
+        // It may be there without being synced, if the sync failed or the
+        // process was killed before it.
+        return match path.exists() {
+            true => crate::disk::sync_parent(&path),
+            false => Ok(()),
+        };
+    }
     let tmp = crate::fence::temporary(&path);
-    crate::fence::write_synced(&tmp, &name.to_be_bytes())?;
-    std::fs::rename(&tmp, &path)?;
-    crate::fence::sync_parent(&path)
+    crate::disk::write_synced(&tmp, &name.to_be_bytes())?;
+    crate::disk::rename(&tmp, &path)?;
+    crate::disk::sync_parent(&path)
 }
 
 pub fn remove(dir: &Path, block_id: &str) -> std::io::Result<()> {
-    match std::fs::remove_file(path(dir, block_id)) {
+    match crate::disk::remove_file(&path(dir, block_id)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }

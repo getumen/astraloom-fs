@@ -175,6 +175,7 @@ for attempt in 1 2 3 4 5; do
     docker exec "$CLIENT" "${CLI[@]}" put /data.bin "$FILE" >/dev/null
     GONE=$(block_line | cut -d' ' -f2 | cut -d, -f1)
     GONE=${GONE%%:*}
+    STOPPED=$(date +%s)
     docker stop "$GONE" >/dev/null
     # Nobody has noticed yet. The writes go on, also those whose pipeline
     # begins with the server that is gone.
@@ -191,10 +192,11 @@ done
 [ "$first" -gt 0 ] || fail "no pipeline began with the stopped server, so nothing was tested"
 pass "12 writes succeeded, $first of them past a stopped first server"
 # Any Master may lead the range of /replica_healing, and each notices by itself.
+# The same server may have been stopped and missed before: that does not count.
 for master in dfs-master1 dfs-master2 dfs-master3; do
     noticed=""
     for _ in $(seq 1 60); do
-        if grep -q "ChunkServer $GONE:50052 is dead" <(docker logs --since 60s "$master" 2>&1); then
+        if grep -q "ChunkServer $GONE:50052 is dead" <(docker logs --since "$STOPPED" "$master" 2>&1); then
             noticed=1
             break
         fi
