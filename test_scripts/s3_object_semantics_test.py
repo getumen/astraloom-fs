@@ -390,6 +390,34 @@ def test_reserved_keys():
     s3.delete_bucket(Bucket=bucket)
 
 
+def test_policy_reach():
+    """A Deny that could never apply is refused, and reading the metadata is reading."""
+    s3 = client()
+    bucket = "policy-reach"
+    s3.create_bucket(Bucket=bucket)
+    s3.put_object(Bucket=bucket, Key="a.txt", Body=b"a")
+
+    def policy(action, resource):
+        return json.dumps({"Version": "2012-10-17", "Statement": [
+            {"Effect": "Deny", "Principal": "*", "Action": action, "Resource": resource}]})
+
+    for action, resource in [("s3:GetObject", f"arn:aws:s3:::{bucket}/*"),
+                             ("s3:HeadObject", f"arn:dfs:s3:::{bucket}/*")]:
+        expect_error(lambda: s3.put_bucket_policy(Bucket=bucket, Policy=policy(action, resource)),
+                     "MalformedPolicy", 400, f"a Deny of {action} on {resource} is refused")
+    s3.put_bucket_policy(Bucket=bucket,
+                         Policy=policy("s3:GetObject", f"arn:dfs:s3:::{bucket}/*"))
+    expect_error(lambda: s3.head_object(Bucket=bucket, Key="a.txt"),
+                 None, 403, "HeadObject is refused where GetObject is")
+    expect_error(lambda: s3.get_object_attributes(Bucket=bucket, Key="a.txt",
+                                                  ObjectAttributes=["ObjectSize"]),
+                 "AccessDenied", 403, "GetObjectAttributes is refused where GetObject is")
+    s3.delete_bucket_policy(Bucket=bucket)
+    s3.head_object(Bucket=bucket, Key="a.txt")
+    s3.delete_object(Bucket=bucket, Key="a.txt")
+    s3.delete_bucket(Bucket=bucket)
+
+
 def cors_request(method, key, headers):
     """What a browser sends: a preflight has no signature, a GET has a presigned URL."""
     import urllib.request
@@ -621,6 +649,7 @@ def main():
     test_metadata_and_names()
     test_tagging()
     test_reserved_keys()
+    test_policy_reach()
     test_cors()
     test_listing()
     test_acl()

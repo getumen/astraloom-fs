@@ -1,10 +1,12 @@
 //! How requests are authenticated, by the environment.
 
+use crate::serve::Limits;
 use dfs_common::auth::credentials::AccessKeys;
 use dfs_common::auth::policy::IamConfig;
 use ipnet::IpNet;
 use sha2::{Digest, Sha256};
 use std::net::IpAddr;
+use std::time::Duration;
 
 #[derive(Debug)]
 pub struct Auth {
@@ -125,6 +127,7 @@ pub fn auth(
     let policies = file("IAM_CONFIG_PATH")?;
     let policies = policies.map(|content| IamConfig::parse(&content));
     let policies = policies
+        .map(|parsed| parsed.and_then(|c| crate::policy_check::roles(&c).map(|()| c)))
         .transpose()
         .map_err(|e| format!("IAM_CONFIG_PATH: {e}"))?;
     let sts_key = env("STS_SIGNING_KEY").map(|key| {
@@ -156,6 +159,19 @@ pub fn auth(
         sts_key,
         transport,
         allow_unsigned_payload,
+    })
+}
+
+/// What somebody who has not signed anything can hold (see `crate::serve`).
+pub fn limits(env: impl Fn(&str) -> Option<String>) -> Result<Limits, String> {
+    let number = |name: &str, default: u32| match env(name).map(|v| v.parse::<u32>()) {
+        None => Ok(default),
+        Some(Ok(n)) if n > 0 => Ok(n),
+        Some(_) => Err(format!("{name} has to be a number above 0")),
+    };
+    Ok(Limits {
+        connections: number("S3_MAX_CONNECTIONS", 1024)? as usize,
+        idle: Duration::from_secs(number("S3_IDLE_TIMEOUT_SECS", 30)?.into()),
     })
 }
 
@@ -213,6 +229,20 @@ mod tests {
         assert_eq!(with("1048576"), Ok(1048576));
         for wrong in ["1048575", "0", "64M", "-1"] {
             assert!(with(wrong).unwrap_err().contains("S3_READ_BUFFER_BYTES"));
+        }
+    }
+
+    #[test]
+    fn connections_are_limited_unless_said_otherwise() {
+        let with = |value: Option<&str>| limits(|_| value.map(str::to_string));
+        let unset = with(None).unwrap();
+        assert_eq!((unset.connections, unset.idle.as_secs()), (1024, 30));
+        assert_eq!(with(Some("5")).unwrap().connections, 5);
+        for wrong in ["0", "-1", "many"] {
+            assert!(
+                with(Some(wrong)).unwrap_err().contains("above 0"),
+                "{wrong}"
+            );
         }
     }
 

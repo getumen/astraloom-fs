@@ -20,10 +20,10 @@ CLIENT=dfs-chunkserver-extra # any container with dfs_cli that is never stopped
 CLI=(docker exec "$CLIENT" /app/dfs_cli)
 trap '$COMPOSE down -v >/dev/null 2>&1 || true' EXIT
 
-# "<range> <start> <leads> <member>,..." for each replica of the Master on port $1.
+# "<range> <leads> <member>,..." for each replica of the Master on port $1.
 ranges() {
     curl -fsS -m 3 "https://localhost:$1/raft/state" 2>/dev/null |
-        jq -r '.ranges[] | "\(.range) \(.start | @json) \(.leads) \(.members | join(","))"'
+        jq -r '.ranges[] | "\(.range) \(.leads) \(.members | join(","))"'
 }
 leader() { # container of a Master that leads a range
     local m

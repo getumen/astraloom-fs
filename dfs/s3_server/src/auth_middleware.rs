@@ -103,11 +103,8 @@ pub async fn auth_middleware(
             IAM_AUTH_DURATION
                 .with_label_values(&["failure"])
                 .observe(auth_timer.elapsed().as_secs_f64());
-            audit_ctx.log(
-                &state,
-                res.status().as_u16(),
-                Some("AccessDenied".to_string()),
-            );
+            let code = Some("AccessDenied".to_string());
+            audit_ctx.record(&state, res.status().as_u16(), code, true);
             return res;
         }
     }
@@ -280,8 +277,11 @@ pub async fn auth_middleware(
             let mut req = match payload(req, Some(verifier)) {
                 Ok(req) => req,
                 Err(e) => {
+                    let res = s3_error_response(&e);
                     audit_ctx.role_arn = role_arn_from_token;
-                    return auth_failure(&e, &auth_timer, &audit_ctx, &state);
+                    let code = Some(e.to_s3_error().0);
+                    audit_ctx.log(&state, res.status().as_u16(), code);
+                    return res;
                 }
             };
             req.extensions_mut().insert(identity);
@@ -329,7 +329,8 @@ pub async fn authorized(state: &AppState, who: &Identity, about: &S3Request) -> 
             };
             Caller::Role {
                 // Of these every object is authorized by itself.
-                target: op == Operation::DeleteObjects || allows(action, &resource),
+                target: op == Operation::DeleteObjects
+                    || request::actions(op).iter().all(|a| allows(a, &resource)),
                 source: source_resource.as_ref().is_some_and(|r| allows(read, r)),
             }
         }
@@ -351,13 +352,16 @@ pub async fn authorized(state: &AppState, who: &Identity, about: &S3Request) -> 
         && denied_by_policy(
             load_policy(state, &about.bucket).await,
             role_arn,
-            action,
+            request::actions(op),
             &resource,
         );
     let source_denied = match (source, source_resource) {
-        (Some((bucket, _)), Some(resource)) => {
-            denied_by_policy(load_policy(state, bucket).await, role_arn, read, &resource)
-        }
+        (Some((bucket, _)), Some(resource)) => denied_by_policy(
+            load_policy(state, bucket).await,
+            role_arn,
+            &[read],
+            &resource,
+        ),
         _ => false,
     };
     if !decide::permits(op, caller, denied, source_denied) {
@@ -422,7 +426,7 @@ async fn load_policy(state: &AppState, bucket: &str) -> anyhow::Result<Option<Ve
 fn denied_by_policy(
     policy: anyhow::Result<Option<Vec<u8>>>,
     role_arn: Option<&str>,
-    action: &str,
+    actions: &[&str],
     resource: &str,
 ) -> bool {
     let document = match policy {
@@ -432,8 +436,10 @@ fn denied_by_policy(
     };
     match document {
         Ok(document) => {
-            BucketPolicyEvaluator::new(document).evaluate(role_arn, action, resource)
-                == Verdict::Denied
+            let policy = BucketPolicyEvaluator::new(document);
+            actions
+                .iter()
+                .any(|a| policy.evaluate(role_arn, a, resource) == Verdict::Denied)
         }
         Err(e) => {
             tracing::error!("The policy for {resource} cannot be read: {e:#}");
@@ -563,12 +569,22 @@ struct AuditContext {
 
 impl AuditContext {
     fn log(&self, state: &AppState, status_code: u16, error_code: Option<String>) {
+        self.record(state, status_code, error_code, false);
+    }
+
+    fn record(
+        &self,
+        state: &AppState,
+        status_code: u16,
+        error_code: Option<String>,
+        refused: bool,
+    ) {
         if let Some(logger) = &state.audit_logger {
             let now = Utc::now();
             let duration = now
                 .signed_duration_since(self.start_time)
                 .num_milliseconds() as u64;
-            logger.log(AuditRecord {
+            let record = AuditRecord {
                 timestamp: now.to_rfc3339(),
                 timestamp_ms: now.timestamp_millis() as u64,
                 request_id: self.request_id.clone(),
@@ -583,7 +599,12 @@ impl AuditContext {
                 duration_ms: Some(duration),
                 previous_hash: None,
                 record_hash: None,
-            });
+            };
+            if refused {
+                logger.log_refused(record);
+            } else {
+                logger.log(record);
+            }
         }
     }
 }
@@ -638,7 +659,7 @@ fn auth_failure(
         .observe(auth_timer.elapsed().as_secs_f64());
     let res = s3_error_response(err);
     let (err_code, _) = err.to_s3_error();
-    audit_ctx.log(state, res.status().as_u16(), Some(err_code));
+    audit_ctx.record(state, res.status().as_u16(), Some(err_code), true);
     res
 }
 
@@ -949,7 +970,7 @@ mod tests {
 
     #[test]
     fn a_policy_that_cannot_be_read_denies() {
-        let denied = |policy| denied_by_policy(policy, None, "s3:GetObject", "arn:dfs:s3:::b/k");
+        let denied = |policy| denied_by_policy(policy, None, &["s3:GetObject"], "arn:dfs:s3:::b/k");
         let policy = |effect: &str| {
             format!(
                 r#"{{"Version": "2012-10-17", "Statement": [{{"Effect": "{effect}", "Principal": "*",

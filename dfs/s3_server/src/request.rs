@@ -134,8 +134,8 @@ pub fn action(op: Operation) -> &'static str {
         GetBucketCors => "s3:GetBucketCORS",
         // S3 has no separate permission for deleting it.
         PutBucketCors | DeleteBucketCors => "s3:PutBucketCORS",
-        GetObject | ListParts => "s3:GetObject",
-        HeadObject => "s3:HeadObject",
+        // As in S3, reading the metadata is reading the object.
+        GetObject | HeadObject | ListParts => "s3:GetObject",
         PutObject | CopyObject | CreateUpload | UploadPart | CopyPart | CompleteUpload => {
             "s3:PutObject"
         }
@@ -148,6 +148,44 @@ pub fn action(op: Operation) -> &'static str {
         GetObjectAttributes => "s3:GetObjectAttributes",
     }
 }
+
+/// What the policies have to allow, and may not deny, for an operation. S3
+/// gives an object's attributes only to who may also read it.
+pub fn actions(op: Operation) -> &'static [&'static str] {
+    match op {
+        Operation::GetObjectAttributes => &["s3:GetObjectAttributes", "s3:GetObject"],
+        _ => match ACTIONS.iter().position(|a| *a == action(op)) {
+            Some(at) => &ACTIONS[at..=at],
+            None => &[],
+        },
+    }
+}
+
+/// Every action that `action` names for an operation that is allowed at all.
+pub const ACTIONS: [&str; 22] = [
+    "s3:ListAllMyBuckets",
+    "s3:ListBucket",
+    "s3:ListBucketMultipartUploads",
+    "s3:HeadBucket",
+    "s3:CreateBucket",
+    "s3:DeleteBucket",
+    "s3:GetBucketPolicy",
+    "s3:PutBucketPolicy",
+    "s3:DeleteBucketPolicy",
+    "s3:GetBucketAcl",
+    "s3:PutBucketAcl",
+    "s3:GetBucketCORS",
+    "s3:PutBucketCORS",
+    "s3:GetObject",
+    "s3:PutObject",
+    "s3:DeleteObject",
+    "s3:GetObjectAcl",
+    "s3:PutObjectAcl",
+    "s3:GetObjectTagging",
+    "s3:PutObjectTagging",
+    "s3:DeleteObjectTagging",
+    "s3:GetObjectAttributes",
+];
 
 #[cfg(test)]
 mod tests {
@@ -242,6 +280,38 @@ mod tests {
         }
         let host = Place::Bucket("photos".to_string());
         assert!(!sts(&host, &format!("/?{action}")));
+    }
+
+    /// Every operation has its actions, and every action is some operation's.
+    #[test]
+    fn the_actions_are_those_of_the_operations() {
+        let mut named = std::collections::BTreeSet::new();
+        for method in ["GET", "PUT", "POST", "DELETE", "HEAD"] {
+            for path in ["/", "/b", "/b/k"] {
+                for query in [
+                    "",
+                    "policy",
+                    "acl",
+                    "cors",
+                    "delete",
+                    "uploads",
+                    "tagging",
+                    "attributes",
+                    "uploadId=u",
+                    "uploadId=u&partNumber=1",
+                ] {
+                    let uri = format!("{path}?{query}");
+                    for source in [None, Some("/s/k")] {
+                        let op = read(method, &uri, source).unwrap().operation;
+                        if op != Operation::NotAllowed {
+                            assert!(!actions(op).is_empty(), "{op:?}");
+                            named.extend(actions(op));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(named, ACTIONS.iter().collect());
     }
 
     #[test]

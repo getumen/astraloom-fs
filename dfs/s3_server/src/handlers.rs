@@ -107,7 +107,7 @@ async fn handle_root(
     };
     let status = res.status().as_u16().to_string();
     crate::S3_REQUESTS
-        .with_label_values(&[method.as_str(), "/", &status])
+        .with_label_values(&[method.as_str(), &status])
         .inc();
     res
 }
@@ -213,7 +213,6 @@ async fn handle_request(
         tracing::info_span!("s3_request", method = %method, path = %path, request_id = %request_id);
 
     let method_metrics = method.clone();
-    let path_metrics = path.split('/').next().unwrap_or("unknown").to_string();
 
     let response = async move {
         let (bucket, key) = (about.bucket.as_str(), about.key.as_str());
@@ -393,7 +392,7 @@ async fn handle_request(
 
     let status = response.status().as_u16().to_string();
     crate::S3_REQUESTS
-        .with_label_values(&[method_metrics.as_str(), &path_metrics, &status])
+        .with_label_values(&[method_metrics.as_str(), &status])
         .inc();
 
     response
@@ -492,10 +491,16 @@ async fn get_bucket_policy(state: S3AppState, bucket: &str) -> Response {
 
 async fn put_bucket_policy(state: S3AppState, bucket: &str, body: Bytes) -> Response {
     use dfs_common::auth::bucket_policy::BucketPolicyDocument;
-    if serde_json::from_slice::<BucketPolicyDocument>(&body).is_err() {
+    let checked = serde_json::from_slice::<BucketPolicyDocument>(&body)
+        .map_err(|_| "The policy is not valid JSON, or has something that is not supported".into())
+        .and_then(|document| crate::policy_check::bucket_policy(&document, bucket));
+    if let Err(message) = checked {
         return xml_response(
             StatusCode::BAD_REQUEST,
-            "<Error><Code>MalformedPolicy</Code><Message>The policy is not valid JSON, or has something that is not supported</Message></Error>".to_string(),
+            format!(
+                "<Error><Code>MalformedPolicy</Code><Message>{}</Message></Error>",
+                quick_xml::escape::escape(&message)
+            ),
         );
     }
     objects::put_setting(&state, bucket, &policy_path(bucket), body.to_vec()).await

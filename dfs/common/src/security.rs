@@ -903,7 +903,7 @@ pub struct HttpAccess {
 impl HttpAccess {
     /// A Master's HTTP port: Raft from Masters, observability for anyone.
     pub const MASTER: HttpAccess = HttpAccess {
-        open: &["/health", "/metrics", "/raft/state", "/shards"],
+        open: &["/health", "/metrics", "/raft/state"],
         roles: &[Role::Master],
     };
     /// A ChunkServer's HTTP port: observability only.

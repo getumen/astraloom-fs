@@ -12,9 +12,11 @@ mod hosts;
 mod iam_metrics;
 mod listing;
 mod objects;
+mod policy_check;
 mod request;
 mod s3_types;
 mod sealed;
+mod serve;
 mod settings;
 mod state;
 mod sts_handler;
@@ -50,7 +52,8 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 pub static S3_REQUESTS: LazyLock<IntCounterVec> = LazyLock::new(|| {
     IntCounterVec::new(
         prometheus::opts!("s3_requests_total", "Total number of S3 requests"),
-        &["method", "path", "status"],
+        // No names: /metrics is open to anybody.
+        &["method", "status"],
     )
     .unwrap()
 });
@@ -231,34 +234,25 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!("S3 Server listening on {}", addr);
 
+    let tls = match (tls_cert, tls_key) {
+        (Some(cert), Some(key)) => {
+            Some(dfs_common::security::get_axum_tls_config(&cert, &key).await?)
+        }
+        _ => None,
+    };
+    let limits = settings::limits(env).map_err(anyhow::Error::msg)?;
+    let listener = std::net::TcpListener::bind(addr)?;
     let drain = dfs_common::shutdown::drain_from_env();
-    if let (Some(cert), Some(key)) = (tls_cert, tls_key) {
-        let config = dfs_common::security::get_axum_tls_config(&cert, &key).await?;
-        dfs_common::shutdown::run_until_shutdown(drain, |stop| async move {
-            let handle = axum_server::Handle::new();
-            let graceful = handle.clone();
-            tokio::spawn(async move {
-                stop.await;
-                graceful.graceful_shutdown(Some(drain));
-            });
-            axum_server::bind_rustls(addr, config)
-                .handle(handle)
-                .serve(app.into_make_service_with_connect_info::<SocketAddr>())
-                .await
-        })
-        .await?;
-    } else {
-        let listener = tokio::net::TcpListener::bind(&addr).await?;
-        dfs_common::shutdown::run_until_shutdown(drain, |stop| async move {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(stop)
-            .await
-        })
-        .await?;
-    }
+    dfs_common::shutdown::run_until_shutdown(drain, |stop| async move {
+        let handle = axum_server::Handle::new();
+        let graceful = handle.clone();
+        tokio::spawn(async move {
+            stop.await;
+            graceful.graceful_shutdown(Some(drain));
+        });
+        serve::serve(listener, tls, limits, handle, app).await
+    })
+    .await?;
     if let Some(log) = audit_logger {
         log.close().await;
     }

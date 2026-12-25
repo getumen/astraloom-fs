@@ -91,6 +91,8 @@ SigV4 is described in [docs/auth_v4_spec.md](docs/auth_v4_spec.md).
 | `S3_REQUIRE_TLS` | `false` | Refuse requests that do not come over TLS. Needs `TLS_CERT` and `TLS_KEY`, or `S3_TRUSTED_PROXIES`. |
 | `S3_TRUSTED_PROXIES` | (empty) | Addresses and networks of the proxies that end TLS, with commas between them (`10.1.0.0/16,192.168.0.7`). `X-Forwarded-Proto` counts only from these. |
 | `S3_ALLOW_UNSIGNED_PAYLOAD` | `true` | Accept `UNSIGNED-PAYLOAD`. |
+| `S3_MAX_CONNECTIONS` | `1024` | Connections held at once; further ones are closed. |
+| `S3_IDLE_TIMEOUT_SECS` | `30` | A connection without a request whose head has arrived is closed after this time: before the first request and between two. |
 | `S3_DOMAINS` | (empty) | Domains of the gateway, with commas between them (`s3.example.com,s3-server`), for buckets in the host; see [Addresses of buckets](#addresses-of-buckets). |
 | `S3_REGION` | `us-east-1` | Region expected in the credential scope. |
 | `S3_ACCESS_KEY`, `S3_SECRET_KEY` | (required, or one of the next two) | The key pair that may do everything. |

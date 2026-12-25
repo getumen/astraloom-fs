@@ -86,7 +86,7 @@ pub async fn handle_sts(
         if let Some(logger) = &state.audit_logger {
             let now = chrono::Utc::now();
             let duration = now.signed_duration_since(start_time).num_milliseconds() as u64;
-            logger.log(AuditRecord {
+            let record = AuditRecord {
                 timestamp: now.to_rfc3339(),
                 timestamp_ms: now.timestamp_millis() as u64,
                 request_id: request_id.clone(),
@@ -101,7 +101,12 @@ pub async fn handle_sts(
                 duration_ms: Some(duration),
                 previous_hash: None,
                 record_hash: None,
-            });
+            };
+            if user_id == "anonymous" {
+                logger.log_refused(record);
+            } else {
+                logger.log(record);
+            }
         }
     };
 

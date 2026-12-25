@@ -49,6 +49,46 @@ const FLUSH_EVERY: Duration = Duration::from_secs(5);
 /// How often a write is tried when the gateway is to stop. Before that it is
 /// tried until it succeeds.
 const LAST_ATTEMPTS: u32 = 3;
+/// Anybody can have a refusal recorded, so their records may not come as fast
+/// as they are sent: this many at once, and then one a second. The others are
+/// counted, as `RECORDS_LOST`.
+const REFUSALS_AT_ONCE: f64 = 100.0;
+const REFUSALS_A_SECOND: f64 = 1.0;
+/// Bytes of a text that the caller chose.
+const MAX_TEXT: usize = 512;
+const MAX_RESOURCE: usize = 1536;
+
+struct Allowance {
+    left: f64,
+    since: std::time::Instant,
+}
+
+impl Allowance {
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            left: REFUSALS_AT_ONCE,
+            since: now,
+        }
+    }
+
+    fn take(&mut self, now: std::time::Instant) -> bool {
+        let passed = now.saturating_duration_since(self.since).as_secs_f64();
+        self.left = (self.left + passed * REFUSALS_A_SECOND).min(REFUSALS_AT_ONCE);
+        self.since = now;
+        let has = self.left >= 1.0;
+        if has {
+            self.left -= 1.0;
+        }
+        has
+    }
+}
+
+fn cut(text: &mut String, max: usize) {
+    if text.len() > max {
+        let end = (0..=max).rev().find(|&i| text.is_char_boundary(i));
+        text.truncate(end.unwrap_or(0));
+    }
+}
 
 /// A record and the time in its key, which orders the log.
 type Keyed = (u64, AuditRecord);
@@ -57,6 +97,7 @@ pub struct AuditLogger {
     tx: mpsc::Sender<AuditRecord>,
     /// How many records were dropped since the last batch.
     lost: Arc<AtomicU64>,
+    refusals: std::sync::Mutex<Allowance>,
     stop: watch::Sender<bool>,
     /// The worker, and what deletes old records.
     tasks: tokio::sync::Mutex<Option<(JoinHandle<()>, JoinHandle<()>)>>,
@@ -289,6 +330,7 @@ impl AuditLogger {
         Ok(Self {
             tx,
             lost,
+            refusals: std::sync::Mutex::new(Allowance::new(std::time::Instant::now())),
             stop,
             tasks: tokio::sync::Mutex::new(Some((worker, cleanup))),
             db,
@@ -316,8 +358,32 @@ impl AuditLogger {
         Ok(())
     }
 
-    pub fn log(&self, record: AuditRecord) {
+    /// Records a refusal of somebody who has not shown who they are.
+    pub fn log_refused(&self, record: AuditRecord) {
+        let allowed = self
+            .refusals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take(std::time::Instant::now());
+        if allowed {
+            self.log(record);
+        } else {
+            AUDIT_LOG_TOTAL.inc();
+            AUDIT_LOG_DROPPED.inc();
+            self.lost.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn log(&self, mut record: AuditRecord) {
         AUDIT_LOG_TOTAL.inc();
+        cut(&mut record.user_id, MAX_TEXT);
+        cut(&mut record.resource, MAX_RESOURCE);
+        for text in [&mut record.user_agent, &mut record.role_arn]
+            .into_iter()
+            .flatten()
+        {
+            cut(text, MAX_TEXT);
+        }
         if let Err(e) = self.tx.try_send(record) {
             AUDIT_LOG_DROPPED.inc();
             self.lost.fetch_add(1, Ordering::Relaxed);
@@ -485,6 +551,44 @@ mod tests {
             previous_hash: None,
             record_hash: None,
         }
+    }
+
+    #[test]
+    fn refusals_are_recorded_at_a_bounded_rate() {
+        let start = std::time::Instant::now();
+        let mut allowance = Allowance::new(start);
+        let at_once = (0..200).filter(|_| allowance.take(start)).count();
+        assert_eq!(at_once, 100);
+        let later = start + Duration::from_secs(3);
+        assert_eq!((0..10).filter(|_| allowance.take(later)).count(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_refusals_is_counted_and_long_texts_are_cut() {
+        let tmp = tempfile::tempdir().unwrap();
+        let logger = AuditLogger::new(tmp.path(), 30, 1000, "secret".to_string()).unwrap();
+        for i in 0..300 {
+            let mut record = make_record("2026-03-13T10:00:00+00:00", &format!("r{i}"), "a");
+            record.user_agent = Some("é".repeat(10_000));
+            logger.log_refused(record);
+        }
+        logger.close().await;
+        let cf = logger.db.cf_handle(CF_LOGS).unwrap();
+        let records: Vec<AuditRecord> = logger
+            .db
+            .iterator_cf(cf, rocksdb::IteratorMode::Start)
+            .map(|r| serde_json::from_slice(&r.unwrap().1).unwrap())
+            .collect();
+        let (lost, kept): (Vec<_>, Vec<_>) = records.iter().partition(|r| r.action == RECORDS_LOST);
+        assert!((100..110).contains(&kept.len()), "{}", kept.len());
+        let counted: usize = lost
+            .iter()
+            .map(|r| r.resource.parse::<usize>().unwrap())
+            .sum();
+        assert_eq!(kept.len() + counted, 300);
+        assert!(kept
+            .iter()
+            .all(|r| r.user_agent.as_ref().unwrap().len() <= 512));
     }
 
     #[tokio::test]

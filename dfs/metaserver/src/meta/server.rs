@@ -370,12 +370,10 @@ async fn ask(State(web): State<Web>, body: Bytes) -> std::result::Result<Vec<u8>
 async fn state(State(web): State<Web>) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
     let status = web.running()?.node.status().await;
     let status = status.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let text = |key: &[u8]| String::from_utf8_lossy(key).into_owned();
+    // Without the bounds: they are names of files, and this is open to anybody.
     let ranges = status.into_iter().map(|r| {
         serde_json::json!({
             "range": r.descriptor.range,
-            "start": text(&r.descriptor.bounds.start),
-            "end": r.descriptor.bounds.end.as_deref().map(text),
             "version": r.descriptor.version,
             "leads": r.leads,
             "applied": r.applied,
