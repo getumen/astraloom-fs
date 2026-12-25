@@ -85,7 +85,7 @@ impl World {
             location: location.into(),
             replaces: replaces.into(),
         };
-        let (batch, changed) = change(&kv.now(), PATH, copied, 0).unwrap();
+        let (batch, changed) = change(&kv.now(), PATH, copied).unwrap();
         assert_eq!(batch.is_empty(), changed == Changed::No);
         if batch.is_empty() {
             return None;

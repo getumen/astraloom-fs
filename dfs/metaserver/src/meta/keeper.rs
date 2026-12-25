@@ -9,8 +9,8 @@
 //! another one leads the range. This is safe, because copies have names
 //! (formal/tla/CopyNames.tla): whatever comes late does nothing wrong.
 
-use super::blocks::{heal_under_replicated_blocks, uptime_ms, Blocks, PendingCopy};
-use super::change::{Change, Changed};
+use super::blocks::{heal_under_replicated_blocks, uptime_ms, Blocks, PendingCopy, PendingEncode};
+use super::change::Change;
 use super::step::{Done, Load, Sample, Step, Steps};
 use super::*;
 use crate::dfs::{ChunkServerCommand, HeartbeatRequest};
@@ -178,28 +178,29 @@ impl Keeper {
             self.record_copy(steps, copy).await;
         }
         for encode in converted {
-            let change = Change::Encoded {
-                generation: encode.generation,
-                block_id: encode.block_id.clone(),
-                ec_block: Box::new(encode.ec_block.clone()),
-            };
-            let path = encode.path.clone();
-            let done = match steps.run(Step::Change { path, change }).await {
-                Ok(done) => done == Done::Changed(Changed::Yes),
-                Err(e) => {
-                    // It may be recorded: the shards must stay.
-                    tracing::warn!("Encoding block {}: {e:?}", encode.block_id);
-                    continue;
-                }
-            };
-            // The replicated copies are garbage by now (`Change::Encoded`).
-            if !done {
-                self.state().discard_shards(&encode);
-            }
+            self.encoded(steps, encode).await;
         }
         self.deleted(steps, &server, req.deleted_blocks).await;
         let mut state = self.state();
         state.pending_commands.remove(&server).unwrap_or_default()
+    }
+
+    /// Whatever comes of it, nothing is deleted here: what no version has
+    /// afterwards, the replicated copies or the shards, is garbage by the same
+    /// write. If the outcome is unknown, the shards may be all there is.
+    async fn encoded(&self, steps: &impl Steps, encode: PendingEncode) {
+        let block_id = encode.block_id.clone();
+        let done = match now_ms() {
+            Ok(now) => steps.run(record_encoding(encode, now)).await,
+            Err(e) => Err(failed(e)),
+        };
+        match done {
+            Ok(Done::Answer(Ok(Reply::Encoded(true)))) => {}
+            Ok(Done::Answer(Ok(Reply::Encoded(false)))) => {
+                tracing::info!("Block {block_id} was encoded for a version that has changed");
+            }
+            other => tracing::warn!("Encoding block {block_id}: {other:?}"),
+        }
     }
 
     async fn record_copy(&self, steps: &impl Steps, copy: PendingCopy) {
@@ -551,6 +552,23 @@ impl Keeper {
     }
 }
 
+/// The step that puts an encoded block into its version. Each encoding has a
+/// new block id, so this is one request, however often it is sent.
+pub(super) fn record_encoding(encode: PendingEncode, now_ms: u64) -> Step {
+    Step::Request {
+        path: encode.path,
+        id: RequestId {
+            client: encode.ec_block.block_id.clone(),
+            stamp: now_ms,
+        },
+        op: Op::Encode {
+            generation: encode.generation,
+            block_id: encode.block_id,
+            ec_block: Box::new(encode.ec_block),
+        },
+    }
+}
+
 type Files = BTreeMap<String, FileMetadata>;
 
 /// Where to split a range that has more than `limit` of the steps: at a path
@@ -701,5 +719,210 @@ mod tests {
         assert_eq!(look(block(1, 0, 0)), (1, 1));
         assert_eq!(look(block(3, 2, 1)), (1, 0));
         assert_eq!(look(block(2, 2, 1)), (1, 1));
+    }
+
+    /// Which answer the keeper gets of a step that is done twice, as a `Router`
+    /// may do it.
+    #[derive(Clone, Copy)]
+    enum Gets {
+        /// The one to the first attempt was lost.
+        Second,
+        /// An attempt that was given up arrives late.
+        First,
+    }
+
+    /// Does each step twice. In between, `then` happens.
+    struct Again<F> {
+        local: step::Local<raftstore::kv::MemKv>,
+        then: F,
+        gets: Gets,
+    }
+
+    impl<F: Fn(&raftstore::kv::MemKv) + Send + Sync> Steps for Again<F> {
+        async fn run(&self, step: Step) -> std::result::Result<Done, KvError> {
+            let first = self.local.run(step.clone()).await;
+            (self.then)(&self.local.kv);
+            let second = self.local.run(step).await;
+            match self.gets {
+                Gets::First => first,
+                Gets::Second => second,
+            }
+        }
+    }
+
+    fn does(kv: &raftstore::kv::MemKv, step: Step) -> Done {
+        let (batch, done) = step.evaluate(&kv.now(), now_ms().unwrap()).unwrap();
+        kv.apply(batch);
+        done
+    }
+
+    /// Reports the encoding of the block "r" of "/f" as "e". Gives the blocks
+    /// that are to be deleted then.
+    async fn encoded_twice(
+        gets: Gets,
+        before: impl Fn(&raftstore::kv::MemKv),
+        then: impl Fn(&raftstore::kv::MemKv) + Send + Sync,
+    ) -> Vec<String> {
+        let kv = Arc::new(raftstore::kv::MemKv::default());
+        let block = |id: &str, servers: &[&str], ec: (i32, i32)| BlockInfo {
+            block_id: id.into(),
+            locations: servers.iter().map(|s| s.to_string()).collect(),
+            ec_data_shards: ec.0,
+            ec_parity_shards: ec.1,
+            ..Default::default()
+        };
+        let servers = ["s1", "s2", "s3"];
+        let file = FileMetadata {
+            path: "/f".into(),
+            generation: 1,
+            blocks: vec![block("r", &servers, (0, 0))],
+            ..Default::default()
+        };
+        let mut batch = raftstore::kv::WriteBatch::default();
+        batch.put(key("/f", kind::FILE, b""), file.encode_to_vec());
+        kv.apply(batch);
+        before(&kv);
+
+        let second = Duration::from_secs(1);
+        let keeper = Keeper::new(Config {
+            settle: second,
+            heal_every: second,
+            audit_every: second,
+            balance_every: second,
+            tier_every: second,
+            collect_every: second,
+            limits: sweep::Limits {
+                staged_ms: 0,
+                keep_ms: 0,
+                garbage_ms: 0,
+                keys: 100,
+            },
+            cold_ms: 0,
+            encode_ms: 0,
+            encoding: (2, 1),
+            split_bytes: 1,
+            split_steps: 1,
+            survive_rack_loss: false,
+            floor_ms: 0,
+        });
+        for server in servers {
+            let status = super::super::blocks::ChunkServerStatus::default();
+            let mut state = keeper.state();
+            state.chunk_servers.insert(server.into(), status);
+        }
+        let verify = super::super::blocks::PendingVerify {
+            command_id: "v".into(),
+            verifier: "s2".into(),
+        };
+        let encode = super::super::blocks::PendingEncode {
+            path: "/f".into(),
+            generation: 1,
+            block_id: "r".into(),
+            ec_block: block("e", &servers, (2, 1)),
+            encoder: "s1".into(),
+            verify: Some(verify),
+            scheduled_at_ms: 0,
+        };
+        keeper.state().encodes.insert("c".into(), encode);
+        let report = HeartbeatRequest {
+            chunk_server_address: "s2".into(),
+            verified_encodes: vec![crate::dfs::EcVerifyReport {
+                command_id: "v".into(),
+                ec_block_id: "e".into(),
+                verified: true,
+            }],
+            ..Default::default()
+        };
+        let local = step::Local::new(kv.clone());
+        let mut commands = keeper.heartbeat(&Again { local, then, gets }, report).await;
+        let queued = std::mem::take(&mut keeper.state().pending_commands);
+        commands.extend(queued.into_values().flatten());
+        let mut deleted: Vec<String> = commands.into_iter().map(|c| c.block_id).collect();
+        let (garbage, _) = Reader(&kv.now()).garbage(b"", 100).unwrap();
+        let name = |at: Key| String::from_utf8(at[b"/f\0g".len()..].to_vec()).unwrap();
+        deleted.extend(garbage.into_iter().map(|(at, _)| name(at)));
+        deleted.sort();
+        deleted.dedup();
+        deleted
+    }
+
+    /// Only the copies of the replicated block may go: a version consists of
+    /// the shards, wherever it is by the time of the second attempt.
+    #[tokio::test]
+    async fn shards_stay_if_the_answer_that_they_are_recorded_was_lost() {
+        let id = |stamp| RequestId {
+            client: "a client".into(),
+            stamp,
+        };
+        let prepare = move |kv: &raftstore::kv::MemKv| {
+            let (from, to) = ("/f".to_string(), "/g".to_string());
+            let id = id(1);
+            does(kv, Step::Prepare { from, to, id })
+        };
+        let nothing = |_: &raftstore::kv::MemKv| {};
+        assert_eq!(encoded_twice(Gets::Second, nothing, nothing).await, ["r"]);
+        let held = move |kv: &raftstore::kv::MemKv| {
+            prepare(kv);
+        };
+        assert_eq!(encoded_twice(Gets::Second, nothing, held).await, ["r"]);
+        // The version is kept, and can be restored.
+        let deleted = move |kv: &raftstore::kv::MemKv| {
+            let (path, op) = ("/f".to_string(), Op::Delete);
+            let done = does(
+                kv,
+                Step::Request {
+                    path,
+                    id: id(1),
+                    op,
+                },
+            );
+            assert_eq!(done, Done::Answer(Ok(Reply::Done)));
+        };
+        assert_eq!(encoded_twice(Gets::Second, nothing, deleted).await, ["r"]);
+        let renamed = move |kv: &raftstore::kv::MemKv| {
+            let Done::Prepared(rename::Prepared::Locked(moving)) = prepare(kv) else {
+                panic!("not locked");
+            };
+            let (from, id) = ("/f".to_string(), id(1));
+            let place = Step::Place {
+                from: from.clone(),
+                id: id.clone(),
+                moving,
+                undecided: None,
+            };
+            let Done::Placed(rename::Placed::Decided(decided)) = does(kv, place) else {
+                panic!("not decided");
+            };
+            does(kv, Step::Finish { from, id, decided });
+            assert!(Reader(&kv.now()).file("/g").unwrap().is_some());
+        };
+        assert_eq!(encoded_twice(Gets::Second, nothing, renamed).await, ["r"]);
+    }
+
+    /// The first attempt is refused, as a rename holds the file, and a late one
+    /// is not. It must not list shards that are being deleted.
+    #[tokio::test]
+    async fn an_encoding_that_was_refused_stays_refused() {
+        let id = RequestId {
+            client: "a client".into(),
+            stamp: 1,
+        };
+        let (rename, end) = (id.clone(), id);
+        let held = move |kv: &raftstore::kv::MemKv| {
+            let (from, to) = ("/f".to_string(), "/g".to_string());
+            let id = rename.clone();
+            does(kv, Step::Prepare { from, to, id });
+        };
+        let free = move |kv: &raftstore::kv::MemKv| {
+            let (from, id) = ("/f".to_string(), end.clone());
+            let decided = Err("refused".to_string());
+            does(kv, Step::Finish { from, id, decided });
+            let blocks = Reader(&kv.now()).file("/f").unwrap().unwrap().blocks;
+            assert_eq!(blocks[0].block_id, "r");
+        };
+        for gets in [Gets::First, Gets::Second] {
+            let deleted = encoded_twice(gets, held.clone(), free.clone()).await;
+            assert_eq!(deleted, ["e"]);
+        }
     }
 }

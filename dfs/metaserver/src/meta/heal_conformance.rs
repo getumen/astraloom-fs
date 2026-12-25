@@ -147,7 +147,7 @@ impl Model {
             location: copy.target,
             replaces: copy.replaces,
         };
-        let (batch, changed) = change(&store.now(), PATH, copied, 0).unwrap();
+        let (batch, changed) = change(&store.now(), PATH, copied).unwrap();
         assert_ne!(changed, Changed::No);
         store.apply(batch);
         let file = Reader(&store.now()).file(PATH).unwrap().unwrap();

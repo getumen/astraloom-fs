@@ -11,7 +11,8 @@
 //! at the state first and do nothing if it is done. Two of them lose something
 //! when they are repeated, which is harmless: `Change::Copied` then does not
 //! say which copy was replaced, which stays on its server, and `Change::Read`
-//! counts twice.
+//! counts twice. A step by whose answer something is deleted has a record, or
+//! deletes it in the same write (`Op::Encode`).
 
 use super::bucket::{close, end, is_open, occupied, visit, Closed, Closing};
 use super::change::{change, Change, Changed};
@@ -270,7 +271,7 @@ impl Step {
                 read(Done::Files(writes, next(view, &prefix)))
             }
             Step::Change { path, change: own } => {
-                let (batch, done) = change(view, &path, own, now_ms)?;
+                let (batch, done) = change(view, &path, own)?;
                 Ok((batch, Done::Changed(done)))
             }
             Step::Prepare { from, to, id } => {

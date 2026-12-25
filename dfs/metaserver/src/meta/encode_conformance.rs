@@ -3,22 +3,25 @@
 //! versions).
 //!
 //! The Master is the code: `schedule_ec_encode`, `encode_reported`,
-//! `take_verified_encode`, `discard_shards` and `expire_pending_encodes` of
-//! its `Blocks`, and `Change::Encoded` in the metadata, whose garbage is
-//! deleted at any time (BlockGc.tla has the grace period). Versions are
-//! published with Create, Allocate and Complete. The ChunkServers are the
+//! `take_verified_encode` and `expire_pending_encodes` of its `Blocks`, the
+//! step that `Keeper::record_encoding` makes, and `Op::Encode` in the metadata,
+//! whose garbage is deleted at any time (BlockGc.tla has the grace period).
+//! The step is evaluated any number of times, also while a rename holds the
+//! file. Versions are published with Create, Allocate and Complete. The ChunkServers are the
 //! model's: a server holding the block, faulty or not, writes the shards one
 //! at a time and reports when all are written; the server the Master sends
 //! the VERIFY_EC to reports whether they decode to the block (they do not if
 //! the encoder is faulty); commands and reports can be lost; DELETE commands
 //! run in any order. The test explores every reachable state breadth-first
-//! and checks the model's invariants on the real state: the object reads as
-//! its current version (`Current`), can be read (`Readable`), and its EC
-//! block is not a faulty encoder's (`Intact`).
+//! and checks the model's invariants on the real state: each version, also an
+//! old one that is kept, reads as itself (`Current`), can be read
+//! (`Readable`), and its EC block is not a faulty encoder's (`Intact`).
 
-use super::blocks::{Blocks, ChunkServerStatus, PendingEncode};
-use super::change::{Change, Changed};
+use super::blocks::{Blocks, ChunkServerStatus};
+use super::change::Change;
 use super::fork::{complete, Fork};
+use super::keeper::record_encoding;
+use super::step::{Done, Step};
 use super::*;
 use crate::dfs::{ChunkServerCommand, EcEncodeReport, EcVerifyReport};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -67,7 +70,10 @@ struct Encode {
     /// The version current when it was scheduled (the model's egen).
     gen: u64,
     st: St,
-    pending: Option<PendingEncode>,
+    /// Set once it is proposed: the step, which is the same each time.
+    step: Option<Step>,
+    /// The first answer.
+    answer: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -125,6 +131,14 @@ impl World {
         self.store.file(PATH).unwrap()
     }
 
+    /// All versions there were, in order: none is forgotten.
+    fn versions(&self) -> Vec<FileMetadata> {
+        let old = Reader(&self.store.view()).old(PATH).unwrap();
+        let mut versions: Vec<_> = old.into_iter().map(|o| o.version).collect();
+        versions.push(self.file());
+        versions
+    }
+
     /// Canonical names for the random ids, in order of the encodes.
     fn aliases(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
@@ -139,7 +153,7 @@ impl World {
     }
 
     fn fingerprint(&self) -> String {
-        let file = self.file();
+        let versions: Vec<_> = self.versions();
         let mut tracked: Vec<&String> = self.master.encodes.keys().collect();
         tracked.sort();
         let mut queued: Vec<_> = self
@@ -152,12 +166,17 @@ impl World {
             })
             .collect();
         queued.sort();
-        let states: Vec<_> = self.encodes.iter().map(|e| (&e.st, e.gen, e.bad)).collect();
+        let states: Vec<_> = self
+            .encodes
+            .iter()
+            .map(|e| (&e.st, e.gen, e.bad, e.answer))
+            .collect();
         let mut s = format!(
             "{}|{:?}|{:?}|{:?}|{:?}|{:?}",
             self.gen,
-            file.blocks
+            versions
                 .iter()
+                .flat_map(|v| &v.blocks)
                 .map(|b| (&b.block_id, &b.locations))
                 .collect::<Vec<_>>(),
             self.disk,
@@ -181,16 +200,24 @@ impl World {
     }
 
     fn invariants(&self) -> std::result::Result<(), String> {
-        let file = self.file();
+        let versions = self.versions();
+        assert_eq!(versions.len() as u64, self.gen);
+        for (version, gen) in versions.iter().zip(1..) {
+            self.version_is_there(version, gen)?;
+        }
+        Ok(())
+    }
+
+    fn version_is_there(&self, file: &FileMetadata, gen: u64) -> std::result::Result<(), String> {
         let [block] = &file.blocks[..] else {
             return Err(format!("{} blocks", file.blocks.len()));
         };
-        if self.content(&block.block_id) != Some(self.gen) {
+        if self.content(&block.block_id) != Some(gen) {
             return Err(format!(
-                "Current: block {} holds version {:?}, current is {}",
+                "Current: block {} of version {} holds version {:?}",
                 block.block_id,
+                gen,
                 self.content(&block.block_id),
-                self.gen
             ));
         }
         let holders = block
@@ -248,7 +275,8 @@ impl World {
             bad,
             gen: self.gen,
             st: St::Sent,
-            pending: None,
+            step: None,
+            answer: None,
         });
         true
     }
@@ -371,35 +399,53 @@ impl World {
         match self.master.take_verified_encode(&report, &k.verifier) {
             Ok(Some(p)) => {
                 self.encodes[i].st = St::Proposed;
-                self.encodes[i].pending = Some(p);
+                self.encodes[i].step = Some(record_encoding(p, self.gen + 1_000));
             }
             Ok(None) | Err(_) => self.encodes[i].st = St::Done,
         }
         true
     }
 
-    fn commit(&mut self, i: usize) -> bool {
+    /// The step is evaluated, perhaps while a rename holds the file. The
+    /// answer arrives, or it is lost and the step comes again.
+    fn commit(&mut self, i: usize, held: bool, lost: bool) -> bool {
         if self.encodes[i].st != St::Proposed {
             return false;
         }
-        let p = self.encodes[i].pending.take().unwrap();
-        let encoded = Change::Encoded {
-            generation: p.generation,
-            block_id: p.block_id.clone(),
-            ec_block: Box::new(p.ec_block.clone()),
+        let id = RequestId {
+            client: "a rename".into(),
+            stamp: 1,
         };
-        if self.store.change(PATH, encoded, 0) == Changed::Yes {
-            let (garbage, _) = Reader(&self.store.view()).garbage(b"", 10).unwrap();
-            assert_eq!(garbage.len(), 1, "the replicated block");
-            for server in &garbage[0].1.locations {
-                self.master.delete_copy(server, &p.block_id, None);
-            }
-            let block_ids = vec![p.block_id];
-            self.store.change(PATH, Change::Collected { block_ids }, 0);
-        } else {
-            self.master.discard_shards(&p);
+        let lock = id.key_as(PATH, kind::LOCK);
+        if held {
+            let mut batch = WriteBatch::default();
+            batch.put(lock.clone(), "");
+            self.store.write(batch);
         }
-        self.encodes[i].st = St::Done;
+        let step = self.encodes[i].step.clone().unwrap();
+        let Done::Answer(Ok(Reply::Encoded(taken))) = self.store.step(step, 0) else {
+            panic!("no answer");
+        };
+        if held {
+            let mut batch = WriteBatch::default();
+            batch.delete(lock);
+            self.store.write(batch);
+        }
+        // What is garbage now, is deleted at any time.
+        let (garbage, _) = Reader(&self.store.view()).garbage(b"", 10).unwrap();
+        let first = key(PATH, kind::GARBAGE, b"");
+        for (at, garbage) in garbage {
+            let block_id = String::from_utf8(at[first.len()..].to_vec()).unwrap();
+            for server in &garbage.locations {
+                self.master.delete_copy(server, &block_id, None);
+            }
+            let block_ids = vec![block_id];
+            self.store.change(PATH, Change::Collected { block_ids }, 0);
+        }
+        self.encodes[i].answer.get_or_insert(taken);
+        if !lost {
+            self.encodes[i].st = St::Done;
+        }
         true
     }
 
@@ -427,6 +473,8 @@ struct Stats {
     rejected: usize,
     expired: usize,
     overwritten_while_encoding: usize,
+    repeated: usize,
+    old_converted: usize,
 }
 
 fn explore() -> std::result::Result<Stats, String> {
@@ -442,6 +490,11 @@ fn explore() -> std::result::Result<Stats, String> {
         if world.file().blocks[0].ec_data_shards > 0 {
             stats.converted += 1;
         }
+        let versions = world.versions();
+        let (_, old) = versions.split_last().unwrap();
+        stats.old_converted += usize::from(old.iter().any(|v| v.blocks[0].ec_data_shards > 0));
+        let again = |e: &Encode| e.st == St::Proposed && e.answer.is_some();
+        stats.repeated += usize::from(world.encodes.iter().any(again));
         let mut moves: Vec<(String, World)> = Vec::new();
         let mut try_move = |label: String, f: &dyn Fn(&mut World) -> bool| {
             let mut w = world.clone();
@@ -469,7 +522,10 @@ fn explore() -> std::result::Result<Stats, String> {
             try_move(format!("Assign(e{})", i), &|w| w.assign(i));
             try_move(format!("Check(e{})", i), &|w| w.check(i));
             try_move(format!("Accept(e{})", i), &|w| w.accept(i));
-            try_move(format!("Commit(e{})", i), &|w| w.commit(i));
+            for (held, lost) in [(false, false), (false, true), (true, false), (true, true)] {
+                let label = format!("Commit(e{}, held: {}, lost: {})", i, held, lost);
+                try_move(label, &|w| w.commit(i, held, lost));
+            }
         }
         for w in world.run_deletes() {
             moves.push(("RunDelete".into(), w));
@@ -513,4 +569,6 @@ fn blocks_are_encoded_like_the_model_says() {
     assert!(stats.rejected > 0, "{:?}", stats);
     assert!(stats.expired > 0, "{:?}", stats);
     assert!(stats.overwritten_while_encoding > 0, "{:?}", stats);
+    assert!(stats.repeated > 0, "{:?}", stats);
+    assert!(stats.old_converted > 0, "{:?}", stats);
 }

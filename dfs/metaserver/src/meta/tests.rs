@@ -165,7 +165,7 @@ fn versions_that_were_replaced_or_deleted_can_be_restored() {
         location: "cs9".into(),
         replaces: "cs1".into(),
     };
-    let (batch, changed) = change::change(&s.kv.now(), "/f", copied, 0).unwrap();
+    let (batch, changed) = change::change(&s.kv.now(), "/f", copied).unwrap();
     assert!(matches!(changed, change::Changed::Replaced { .. }));
     s.kv.apply(batch);
 
@@ -370,7 +370,7 @@ async fn a_sweep_gives_out_garbage_and_spares_uploads_in_parts() {
     assert_eq!(writers(), ["mpu:1"]);
     let block_ids = vec!["w1-block".to_string()];
     let (batch, _) =
-        change::change(&kv.now(), "/f", change::Change::Collected { block_ids }, 0).unwrap();
+        change::change(&kv.now(), "/f", change::Change::Collected { block_ids }).unwrap();
     kv.apply(batch);
     assert_eq!(sweep(1000, 1000).await, sweep::Swept::default());
 }

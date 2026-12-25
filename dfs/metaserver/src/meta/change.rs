@@ -1,11 +1,12 @@
 //! Changes that the leader of a range makes to files by itself, for no client:
-//! where copies of blocks are, conversion to erasure coding, tiers, and garbage
-//! that is gone.
+//! where copies of blocks are, tiers, and garbage that is gone.
 //!
 //! They have no answer to keep. The leader finds out by itself that there is
 //! something to change, and does again, from the state it then finds, what was
 //! lost with a former leader. So each names the state that it is for (a
-//! listed copy, a generation), and does nothing in another one.
+//! listed copy, a generation), and does nothing in another one. That a change
+//! did nothing does not say that it was not done before. Where this matters,
+//! as for the conversion to erasure coding, it is a request (`Op::Encode`).
 //!
 //! None of them touches a file that a rename holds: the version in the lock
 //! would not have the change (formal/tla/MovingBlocks.tla).
@@ -26,12 +27,6 @@ pub enum Change {
         version: u64,
         location: String,
         replaces: String,
-    },
-    /// The replicated block `block_id` of a version was encoded as `ec_block`.
-    Encoded {
-        generation: u64,
-        block_id: String,
-        ec_block: Box<BlockInfo>,
     },
     /// The file was read `times` times, lastly at `at_ms`.
     Read { times: u64, at_ms: u64 },
@@ -54,12 +49,7 @@ pub enum Changed {
 }
 
 /// Evaluates a change: the writes, and what it did.
-pub fn change(
-    view: &impl View,
-    path: &str,
-    change: Change,
-    now_ms: u64,
-) -> Result<(WriteBatch, Changed)> {
+pub fn change(view: &impl View, path: &str, change: Change) -> Result<(WriteBatch, Changed)> {
     let reader = Reader(view);
     let mut batch = WriteBatch::default();
     if let Change::Collected { block_ids } = change {
@@ -98,30 +88,6 @@ pub fn change(
             if done == Changed::No {
                 return nothing;
             }
-        }
-        Change::Encoded {
-            generation,
-            block_id,
-            ec_block,
-        } => {
-            if file.generation != generation {
-                return nothing;
-            }
-            let found = file.blocks.iter_mut().find(|b| b.block_id == block_id);
-            let Some(block) = found.filter(|b| b.ec_data_shards == 0) else {
-                return nothing;
-            };
-            let policy = (ec_block.ec_data_shards, ec_block.ec_parity_shards);
-            let replicated = std::mem::replace(block, *ec_block);
-            if file.blocks.iter().all(|b| b.ec_data_shards > 0) {
-                (file.ec_data_shards, file.ec_parity_shards) = policy;
-            }
-            let replicated = FileMetadata {
-                path: path.to_string(),
-                blocks: vec![replicated],
-                ..Default::default()
-            };
-            discard(&mut batch, &replicated, None, now_ms)?;
         }
         Change::Read { times, at_ms } => {
             file.access_count += times;

@@ -450,7 +450,7 @@ impl Blocks {
     /// an EC(`data`, `parity`) block: a live server holding a copy encodes it
     /// and writes the shards, under a new block id, to `data + parity` live
     /// servers. The file's metadata does not change until the encode is
-    /// verified (`Change::Encoded`).
+    /// verified (`Op::Encode`).
     pub fn schedule_ec_encode(
         &mut self,
         path: &str,
@@ -615,7 +615,7 @@ impl Blocks {
     }
 
     /// Takes the report of an encode's VERIFY_EC from its verifier, and
-    /// consumes the encode. Returns it, to be recorded (`Change::Encoded`),
+    /// consumes the encode. Returns it, to be recorded (`Op::Encode`),
     /// only if the shards were verified; otherwise logs an error, deletes
     /// the shards and keeps the replicated block, which the EC scanner
     /// encodes again later, and returns None. Unknown, repeated or expired
@@ -654,8 +654,9 @@ impl Blocks {
         Ok(None)
     }
 
-    /// Has the shards of an encoding deleted that no file lists.
-    pub fn discard_shards(&mut self, encode: &PendingEncode) {
+    /// Has the shards of an encoding deleted that was not proposed: no file can
+    /// list them.
+    fn discard_shards(&mut self, encode: &PendingEncode) {
         for server in &encode.ec_block.locations {
             if self.chunk_servers.contains_key(server) {
                 self.delete_copy(server, &encode.ec_block.block_id, None);

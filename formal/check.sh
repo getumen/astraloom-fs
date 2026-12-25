@@ -116,7 +116,7 @@ done
 
 java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/ec-convert" \
     -config "$root/formal/tla/EcConvert.cfg" "$root/formal/tla/EcConvert.tla"
-for variant in Unguarded:Current KeepTracked:Readable NoVerify:Intact; do
+for variant in Unguarded:Current KeepTracked:Readable NoVerify:Intact NoRecord:Readable AsksCurrent:Readable; do
     mode=${variant%%:*}
     invariant=${variant#*:}
     set +e

@@ -102,6 +102,8 @@ pub enum Reply {
     },
     /// The version that was published.
     Version(Box<FileMetadata>),
+    /// Whether the encoded block was taken into the version.
+    Encoded(bool),
 }
 
 /// A block whose copies are to be deleted.
@@ -189,6 +191,16 @@ pub enum Op {
     /// Publish an old version again, in place of the current one, if any.
     Restore {
         generation: u64,
+    },
+    /// The replicated block `block_id` of the version `generation` was encoded
+    /// as `ec_block`, which takes its place. If it cannot, the shards are
+    /// garbage. A leader asks for this, not a client. The record of the answer
+    /// is what tells a repetition whether the shards belong to a version, which
+    /// may be an old one or at another path by then (formal/tla/EcConvert.tla).
+    Encode {
+        generation: u64,
+        block_id: String,
+        ec_block: Box<BlockInfo>,
     },
 }
 
@@ -612,6 +624,11 @@ fn execute(reader: &Reader<impl View>, path: &str, op: Op, now_ms: u64) -> Execu
                 (batch, reply)
             }))
         }
+        Op::Encode {
+            generation,
+            block_id,
+            ec_block,
+        } => encode(reader, path, generation, &block_id, *ec_block, now_ms),
     }
 }
 
@@ -762,6 +779,48 @@ fn compose(
         &consumed,
         now_ms,
     )
+}
+
+/// Puts `ec_block` in place of the replicated block `block_id`, if the version
+/// is still the current one and nothing holds it. The one of the two that no
+/// version has then is garbage.
+fn encode(
+    reader: &Reader<impl View>,
+    path: &str,
+    generation: u64,
+    block_id: &str,
+    ec_block: BlockInfo,
+    now_ms: u64,
+) -> Executed {
+    let mut batch = WriteBatch::default();
+    let mut file = match reader.file(path)? {
+        // A rename would move the version without the change
+        // (formal/tla/MovingBlocks.tla).
+        Some(file) if !reader.held(path)? => file,
+        _ => FileMetadata::default(),
+    };
+    let policy = (ec_block.ec_data_shards, ec_block.ec_parity_shards);
+    let current = file.generation == generation;
+    let mut blocks = file.blocks.iter_mut().filter(|_| current);
+    let block = blocks.find(|b| b.block_id == block_id && b.ec_data_shards == 0);
+    let taken = block.is_some();
+    let dropped = match block {
+        Some(block) => std::mem::replace(block, ec_block),
+        None => ec_block,
+    };
+    if taken {
+        if file.blocks.iter().all(|b| b.ec_data_shards > 0) {
+            (file.ec_data_shards, file.ec_parity_shards) = policy;
+        }
+        batch.put(key(path, kind::FILE, b""), file.encode_to_vec());
+    }
+    let dropped = FileMetadata {
+        path: path.to_string(),
+        blocks: vec![dropped],
+        ..Default::default()
+    };
+    discard(&mut batch, &dropped, None, now_ms)?;
+    Ok(Ok((batch, Reply::Encoded(taken))))
 }
 
 /// Deletes the published version `file`, but not its blocks.
