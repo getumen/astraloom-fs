@@ -1,8 +1,8 @@
 #!/bin/bash
 # Deleting the blocks of discarded versions (formal/tla/BlockGc.tla). The
-# Masters run with a 5 s grace period, a 2 s GC interval and a 5 s limit on
-# uncompleted single writes; see
-# block_gc_test.py for the checks.
+# Masters run with a 5 s grace period, a 2 s GC interval, a 5 s limit on
+# uncompleted writes and a 20 s one on uploads that get no parts
+# (formal/tla/UploadExpiry.tla); see block_gc_test.py for the checks.
 set -eu
 source "$(dirname "$0")/lib/tls.sh"
 
@@ -11,7 +11,7 @@ source test_scripts/lib/common.sh
 
 S3_ENDPOINT="http://localhost:9000"
 export S3_ENDPOINT
-export GC_GRACE_SECS=5 GC_INTERVAL_SECS=2 STAGED_WRITE_TTL_SECS=5
+export GC_GRACE_SECS=5 GC_INTERVAL_SECS=2 STAGED_WRITE_TTL_SECS=5 UPLOAD_TTL_SECS=20
 # Versions that were replaced are not kept, or their blocks would be, too.
 export VERSION_KEEP_SECS=0
 

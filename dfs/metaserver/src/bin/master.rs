@@ -134,6 +134,7 @@ async fn main() -> anyhow::Result<()> {
             limits: sweep::Limits {
                 keep_ms: ms(seconds("VERSION_KEEP_SECS", 7 * 86400)),
                 staged_ms: ms(seconds("STAGED_WRITE_TTL_SECS", 86400)),
+                upload_ms: ms(seconds("UPLOAD_TTL_SECS", 7 * 86400)),
                 garbage_ms: ms(seconds("GC_GRACE_SECS", 3600)),
                 keys: 1_000,
             },

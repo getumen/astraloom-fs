@@ -7,7 +7,10 @@ The Masters run with a 5 s grace period. Checks that:
   2. the blocks of a file renamed are kept, and it reads
      back after the grace period;
   3. a write whose client died is aborted after STAGED_WRITE_TTL_SECS, and
-     its blocks are deleted.
+     its blocks are deleted;
+  4. a multipart upload that gets no parts for UPLOAD_TTL_SECS is aborted,
+     and its blocks are deleted, while one that gets a part now and then stays
+     and can be completed.
 """
 import os
 import subprocess
@@ -92,6 +95,44 @@ def wait_until_gone(blocks, what, timeout=60):
     check(not left, f"{what}: blocks deleted (left: {sorted(left)})")
 
 
+def abandoned_upload(s3):
+    def begin(key):
+        return dict(Bucket=BUCKET, Key=key,
+                    UploadId=s3.create_multipart_upload(Bucket=BUCKET, Key=key)["UploadId"])
+
+    def in_progress():
+        found = s3.list_multipart_uploads(Bucket=BUCKET).get("Uploads", [])
+        return {u["Key"] for u in found}
+
+    used, left, body = begin("used"), begin("left"), b"p" * (5 << 20)
+    parts, seen_both = [], False
+    before = stored_blocks()
+    s3.upload_part(**left, PartNumber=1, Body=body)
+    blocks = new_blocks(before)
+    check(blocks, "the part of the upload that is left is stored")
+    # Longer than UPLOAD_TTL_SECS (20), with a part every few seconds.
+    started = time.time()
+    while time.time() - started < 45:
+        number = len(parts) + 1
+        etag = s3.upload_part(**used, PartNumber=number, Body=body)["ETag"]
+        parts.append({"PartNumber": number, "ETag": etag})
+        if time.time() - started > 10:  # past STAGED_WRITE_TTL_SECS (5)
+            seen_both = seen_both or in_progress() == {"used", "left"}
+        time.sleep(5)
+    check(seen_both, "both uploads outlive the limit on single writes")
+    check(in_progress() == {"used"}, "only the upload that gets no parts is aborted")
+    try:
+        s3.upload_part(**left, PartNumber=2, Body=b"late")
+        check(False, "a part of an aborted upload is refused")
+    except botocore.exceptions.ClientError as e:
+        check(e.response["Error"]["Code"] == "NoSuchUpload",
+              "a part of an aborted upload is refused")
+    wait_until_gone(blocks, "abandoned upload")
+    s3.complete_multipart_upload(**used, MultipartUpload={"Parts": parts})
+    size = len(s3.get_object(Bucket=BUCKET, Key="used")["Body"].read())
+    check(size == len(parts) * len(body), "the other upload completes with all its parts")
+
+
 def main():
     s3 = client()
     s3.create_bucket(Bucket=BUCKET)
@@ -161,6 +202,7 @@ def main():
           "the abandoned write was not published")
     abandoned = new_blocks(before)
     wait_until_gone(abandoned, "abandoned write", timeout=90)
+    abandoned_upload(s3)
     print("Block GC test passed")
 
 

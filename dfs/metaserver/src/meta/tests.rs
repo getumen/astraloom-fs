@@ -106,6 +106,18 @@ fn complete(writer: &str, block_id: &str, precondition: Option<Condition>) -> Op
     }
 }
 
+/// Seals an empty write.
+fn seal(writer: &str, keys: &str) -> Op {
+    Op::Seal {
+        writer_id: writer.into(),
+        size: 0,
+        etag_md5: "e".into(),
+        blocks: vec![],
+        attributes: HashMap::from([("keys".into(), keys.into())]),
+        part_of: String::new(),
+    }
+}
+
 #[test]
 fn a_write_shows_when_it_is_published_and_replaces_the_version_before() {
     let mut s = Store::default();
@@ -298,16 +310,7 @@ fn a_composition_is_refused_if_the_attributes_of_a_part_cannot_be_joined() {
     for (keys, joined) in [("[1]", Some("[1]")), ("1", None)] {
         let mut s = Store::default();
         s.create("/f", "part").unwrap();
-        let seal = Op::Seal {
-            writer_id: "part".into(),
-            size: 0,
-            etag_md5: "e".into(),
-            created_at_ms: 0,
-            blocks: vec![],
-            attributes: HashMap::from([("keys".into(), keys.into())]),
-            part_of: String::new(),
-        };
-        s.run("/f", seal).unwrap();
+        s.run("/f", seal("part", keys)).unwrap();
         let request = ComposeFileRequest {
             path: "/f".into(),
             parts: vec![crate::dfs::ComposePart {
@@ -407,19 +410,22 @@ fn a_path_has_no_zero_byte_and_is_not_empty() {
 }
 
 /// The garbage is given out after its grace period, until it is reported as
-/// collected. Uploads in parts are not aborted, however old.
+/// collected. An upload in parts has a limit of its own.
 #[tokio::test]
-async fn a_sweep_gives_out_garbage_and_spares_uploads_in_parts() {
+async fn a_sweep_gives_out_garbage_and_aborts_writes_that_are_left() {
     let mut s = Store::default();
     s.put("/f", "w1", None).unwrap();
     s.put("/f", "w2", None).unwrap();
-    s.create("/f", "mpu:1").unwrap();
+    s.create("/f", "mpu:1:init").unwrap();
+    s.run("/f", seal("mpu:1:init", "[]")).unwrap();
+    s.create("/f", "mpu:1:00001:a").unwrap();
     s.create("/f", "lost").unwrap();
     let kv = Arc::new(std::mem::take(&mut s.kv));
     let local = step::Local::new(kv.clone());
-    let sweep = |garbage_ms, staged_ms| {
+    let sweep_with = |garbage_ms, staged_ms, upload_ms| {
         let limits = sweep::Limits {
             staged_ms,
+            upload_ms,
             keep_ms: garbage_ms,
             garbage_ms,
             keys: 100,
@@ -427,12 +433,13 @@ async fn a_sweep_gives_out_garbage_and_spares_uploads_in_parts() {
         let (kv, local) = (kv.clone(), local.clone());
         async move { sweep::sweep(&*kv, &local, b"", limits).await.unwrap() }
     };
+    let sweep = |garbage_ms, staged_ms| sweep_with(garbage_ms, staged_ms, u64::MAX);
     let writers = || {
         let staged = Reader(&kv.now()).all_staged("/f", "").unwrap();
         staged.into_iter().map(|w| w.writer_id).collect::<Vec<_>>()
     };
     assert_eq!(sweep(u64::MAX, u64::MAX).await, sweep::Swept::default());
-    assert_eq!(writers(), ["lost", "mpu:1"]);
+    assert_eq!(writers(), ["lost", "mpu:1:00001:a", "mpu:1:init"]);
     // The first one lets go of the old version.
     assert_eq!(sweep(1000, 1000).await, sweep::Swept::default());
     for _ in 0..2 {
@@ -441,12 +448,36 @@ async fn a_sweep_gives_out_garbage_and_spares_uploads_in_parts() {
         assert_eq!(blocks, ["w1-block"]);
         assert_eq!(swept.garbage[0].locations, ["cs1"]);
     }
-    assert_eq!(writers(), ["mpu:1"]);
+    assert_eq!(writers(), ["mpu:1:init"], "a finished one stays");
     let block_ids = vec!["w1-block".to_string()];
     let (batch, _) =
         change::change(&kv.now(), "/f", change::Change::Collected { block_ids }).unwrap();
     kv.apply(batch);
     assert_eq!(sweep(1000, 1000).await, sweep::Swept::default());
+    sweep_with(1000, u64::MAX, 1000).await;
+    assert!(writers().is_empty(), "an abandoned upload");
+}
+
+/// An upload is told from others by its whole id.
+#[test]
+fn the_writes_of_an_upload_begin_alike() {
+    use checks::upload_of;
+    assert_eq!(upload_of("mpu:1:init"), Some("mpu:1:"));
+    assert_eq!(upload_of("mpu:12:00001:a"), Some("mpu:12:"));
+    for other in ["mpu:1", "w", "", "xmpu:1:init"] {
+        assert_eq!(upload_of(other), None, "{other}");
+    }
+}
+
+/// The age of an upload does not depend on the clocks of gateways.
+#[test]
+fn a_sealed_write_has_the_time_of_the_leader() {
+    let mut s = Store::default();
+    s.create("/f", "part").unwrap();
+    s.now_ms = 7;
+    s.run("/f", seal("part", "[]")).unwrap();
+    let write = Reader(&s.kv.now()).staged("/f", "part").unwrap().unwrap();
+    assert_eq!((write.sealed, write.created_at_ms), (true, 7));
 }
 
 /// Requests of several paths through `request`, over real Raft groups with a
@@ -623,6 +654,7 @@ async fn files_live_in_the_ranges_of_a_node() {
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     let limits = sweep::Limits {
         staged_ms: 0,
+        upload_ms: 0,
         keep_ms: 0,
         garbage_ms: 0,
         keys: 3,

@@ -105,7 +105,7 @@ trap print_timings EXIT
 
 echo "🔨 Pre-building Docker images..."
 step_start=$(date +%s)
-docker compose build
+docker compose --profile fourth build
 echo "✅ Docker images built successfully"
 TIMINGS+=("$(( $(date +%s) - step_start ))" "docker build")
 

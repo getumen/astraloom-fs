@@ -163,12 +163,12 @@ pub enum Op {
     },
     /// Finish a staged write without publishing it: it can become a part of a
     /// composed version. With `part_of`, only while the write with this id is
-    /// there.
+    /// there. Its time is then that of the leader, by which the sweep tells
+    /// whether an upload is abandoned.
     Seal {
         writer_id: String,
         size: u64,
         etag_md5: String,
-        created_at_ms: u64,
         blocks: Vec<BlockReport>,
         attributes: HashMap<String, String>,
         part_of: String,
@@ -543,7 +543,6 @@ fn execute(reader: &Reader<impl View>, path: &str, op: Op, now_ms: u64) -> Execu
             writer_id,
             size,
             etag_md5,
-            created_at_ms,
             blocks,
             attributes,
             part_of,
@@ -563,7 +562,7 @@ fn execute(reader: &Reader<impl View>, path: &str, op: Op, now_ms: u64) -> Execu
             fill_reports(&mut write, &blocks);
             write.size = size;
             write.etag_md5 = etag_md5;
-            write.created_at_ms = created_at_ms;
+            write.created_at_ms = now_ms;
             write.attributes = attributes;
             write.sealed = true;
             put_staged(&mut batch, &write);
@@ -1038,6 +1037,8 @@ mod audit_conformance;
 mod conformance;
 #[cfg(test)]
 mod encode_conformance;
+#[cfg(test)]
+mod expiry_conformance;
 #[cfg(test)]
 mod fork;
 #[cfg(test)]

@@ -793,6 +793,7 @@ mod tests {
             collect_every: second,
             limits: sweep::Limits {
                 staged_ms: 0,
+                upload_ms: 0,
                 keep_ms: 0,
                 garbage_ms: 0,
                 keys: 100,

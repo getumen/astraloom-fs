@@ -197,7 +197,7 @@ done
 
 java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers auto -metadir "$tmp/RaftRemoval" \
     -config "$root/formal/tla/RaftRemoval.cfg" "$root/formal/tla/RaftRemoval.tla"
-for model in RangeSplit SplitSnapshots SplitQuorum SplitQuorum-Removed RequestRecord RenameLock RenameLock-Opposite BucketClose CopyNames DiskId RangeMerge RecoverAlone MasterList Contacts HealRacks HealShards HealShards-Spares PreVote PreVote-Five; do
+for model in RangeSplit SplitSnapshots SplitQuorum SplitQuorum-Removed RequestRecord RenameLock RenameLock-Opposite BucketClose CopyNames DiskId RangeMerge RecoverAlone MasterList Contacts HealRacks HealShards HealShards-Spares PreVote PreVote-Five UploadExpiry; do
     java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -metadir "$tmp/$model" \
         -config "$root/formal/tla/$model.cfg" "$root/formal/tla/${model%%-*}.tla"
 done
@@ -229,6 +229,9 @@ for variant in "RangeSplit-NoVersion:12:Invariant RightState is violated" "Range
     "MasterList-Lost:12:Invariant NeverLost is violated" \
     "Contacts-Alone:12:Invariant OneKnows is violated" "Contacts-Forgets:12:Invariant OneKnows is violated" \
     "PreVote-CampaignAtOnce:12:Invariant LeaderStays is violated" "PreVote-NoContact:12:Invariant LeaderStays is violated" \
+    "UploadExpiry-Trusts:13:Action property Spared is violated" "UploadExpiry-Alone:12:Invariant Whole is violated" \
+    "UploadExpiry-FromBegin:13:Action property Spared is violated" "UploadExpiry-ByGateway:13:Action property Spared is violated" \
+    "UploadExpiry-Spares:13:Temporal properties were violated" \
     "PreVote-Happens:12:Invariant NeverElected is violated" "Contacts-Silent:13:Temporal properties were violated" "Contacts-Unnamed:13:Temporal properties were violated"; do
     IFS=: read -r mode code message <<< "$variant"
     set +e

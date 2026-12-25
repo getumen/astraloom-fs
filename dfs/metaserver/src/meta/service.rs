@@ -372,7 +372,6 @@ impl<T: Steps + 'static> MasterService for Service<T> {
                     writer_id: req.writer_id,
                     size: req.size,
                     etag_md5: req.etag_md5,
-                    created_at_ms: req.created_at_ms,
                     blocks: req.blocks,
                     attributes: req.attributes,
                     part_of: req.part_of,

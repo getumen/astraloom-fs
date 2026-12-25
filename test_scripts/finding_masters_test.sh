@@ -51,6 +51,7 @@ check_all() {
 
 echo "=== Finding the Masters ==="
 remove_extra
+$COMPOSE build master4 >/dev/null 2>&1
 $COMPOSE up -d --no-build --force-recreate $($COMPOSE config --services | grep -v master4)
 for i in $(seq 1 60); do
     "${S3[@]}" s3 mb s3://files >/dev/null 2>&1 && break

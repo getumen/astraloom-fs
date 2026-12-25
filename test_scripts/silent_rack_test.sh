@@ -33,6 +33,7 @@ one_rack() {
 
 echo "=== Silent rack test ==="
 remove_extra
+$COMPOSE build master4 >/dev/null 2>&1
 $COMPOSE up -d --no-build --force-recreate $($COMPOSE config --services | grep -v -e master4 -e s3-server)
 docker exec dfs-chunkserver1 sh -c 'echo content > /tmp/f'
 for i in $(seq 1 60); do

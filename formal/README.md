@@ -470,9 +470,27 @@ A first version of the model deleted garbage after exactly G ticks; TLC found a 
 
 **Conformance with the code.** `meta::garbage_conformance` runs the model's actions on the metadata: Create and Allocate, Complete, Seal and Compose, Abort, Delete, Restore, `Step::Forget`, `Step::Get`, the steps of a rename, what `sweep::look` says may be collected, and `Change::Collected`. It must reach as many states as TLC, with a grace period of 1 tick and 2 ticks of time: 336,182 in `check.sh`, and 7,753 with two blocks in `cargo test`. Broken variants of the code it catches: no grace period, a rename that records its source as garbage, a composed version whose own blocks are garbage, and a read of a locked source.
 
-`test_scripts/block_gc_test.sh` checks in the Docker cluster, through the S3 gateway, that the blocks of an overwritten object, a deleted object and an aborted multipart upload are deleted, that those of a renamed file are kept, and that a write whose client was killed is aborted after `STAGED_WRITE_TTL_SECS` and its blocks deleted (an aborted write is the model's `Abort`); a build that records the rename's source as garbage fails it.
+`test_scripts/block_gc_test.sh` checks in the Docker cluster, through the S3 gateway, that the blocks of an overwritten object, a deleted object and an aborted multipart upload are deleted, that those of a renamed file are kept, that a write whose client was killed is aborted after `STAGED_WRITE_TTL_SECS` and its blocks deleted (an aborted write is the model's `Abort`), and that an abandoned upload goes after `UPLOAD_TTL_SECS`, while one that gets parts stays (`UploadExpiry.tla`); a build that records the rename's source as garbage fails it.
 
 Not modelled: a copy the healer or balancer makes after a block became garbage is not recorded and stays on its server; ChunkServers do not report blocks the Master does not know.
+
+## TLC: aborting uploads that nobody goes on with
+
+```sh
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config formal/tla/UploadExpiry.cfg formal/tla/UploadExpiry.tla
+```
+
+`UploadExpiry.tla` models one multipart upload with two parts and the sweep that aborts what is left behind: a part that was not finished within S ticks, by itself, and the upload with all its writes, if it was begun and got its last part more than U ticks ago. The sweep looks first and aborts later, when more parts may have come. With S = 1 and U = 2, TLC checks in 4,334 distinct states `Whole` (while an upload is open, every part is there that the client was told of), `Spared` (an upload expires only if it got nothing for more than U ticks) and the liveness property `Reclaimed` (whatever clients leave is gone in the end). Each variant must fail:
+
+- `UploadExpiry-Trusts.cfg`: the sweep aborts what it planned without looking at the times again. `Spared` fails.
+- `UploadExpiry-Alone.cfg`: finished parts are aborted by themselves, like other writes. `Whole` fails.
+- `UploadExpiry-FromBegin.cfg`: the age counts from the beginning of the upload. `Spared` fails.
+- `UploadExpiry-ByGateway.cfg`: a finished part has the time of the gateway, whose clock is behind. `Spared` fails.
+- `UploadExpiry-Spares.cfg`: uploads are never aborted, as before. `Reclaimed` fails.
+
+**Conformance with the code.** `meta::expiry_conformance` runs the model's actions on the metadata: Create, Allocate, Seal, Compose and Abort for the client, `sweep::look` for what is planned, and `Step::AbortOld` for each planned step, in any order. It must reach TLC's 4,334 states. It also checks that a completion finds every part that the client was told of, that the blocks of aborted writes are garbage, and that from every state sweeps leave nothing once the time has passed.
+
+Not modelled: several sweeps at once, and Masters whose clocks differ. The limits are times by the clock of the leader of the range, so a leader whose clock is ahead by days can abort an upload too early. A part that takes longer than `UPLOAD_TTL_SECS` from its beginning, while nothing else comes, is aborted with its upload.
 
 ## TLC: Raft elections, replication, commitment, linearizable reads, membership changes and snapshots
 

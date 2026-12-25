@@ -273,6 +273,7 @@ message CompleteFileRequest {
   string path = 1;
   uint64 size = 2;
   string etag_md5 = 3;
+  // Not used with stage_only: a sealed write has the time of the Master.
   uint64 created_at_ms = 4;
   repeated BlockReport blocks = 5;
   string writer_id = 6; // see CreateFileRequest.writer_id

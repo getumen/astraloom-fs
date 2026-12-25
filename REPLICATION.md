@@ -82,7 +82,7 @@ These settings are environment variables of the `master` binary.
 
 ## Garbage collection
 
-Blocks that no version lists any more (overwritten or deleted files, aborted writes, unused multipart parts) are recorded as garbage. The leader deletes a garbage block once it has been garbage for more than `GC_GRACE_SECS` (default 3600), so that readers holding the old metadata can finish. It checks every `GC_INTERVAL_SECS` (default 60). The same pass aborts writes not completed within `STAGED_WRITE_TTL_SECS` (default 86400). This is modelled in `formal/tla/BlockGc.tla`.
+Blocks that no version lists any more (overwritten or deleted files, aborted writes, unused multipart parts) are recorded as garbage. The leader deletes a garbage block once it has been garbage for more than `GC_GRACE_SECS` (default 3600), so that readers holding the old metadata can finish. It checks every `GC_INTERVAL_SECS` (default 60). The same pass aborts writes, also parts of uploads, not completed within `STAGED_WRITE_TTL_SECS` (default 86400), and multipart uploads that were begun, and got their last part, more than `UPLOAD_TTL_SECS` ago (default 604800). This is modelled in `formal/tla/BlockGc.tla` and `formal/tla/UploadExpiry.tla`.
 
 ## Reads
 

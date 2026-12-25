@@ -117,10 +117,12 @@ pub enum Step {
         id: RequestId,
         object: Option<String>,
     },
-    /// Aborts a write that was staged before `before_ms`.
+    /// Aborts a write that was staged or sealed before `before_ms`. With
+    /// `prefix`, all whose ids begin with `writer_id`, if each of them was.
     AbortOld {
         path: String,
         writer_id: String,
+        prefix: bool,
         before_ms: u64,
     },
     Expire {
@@ -334,11 +336,17 @@ impl Step {
             Step::AbortOld {
                 path,
                 writer_id,
+                prefix,
                 before_ms,
             } => {
                 let mut batch = WriteBatch::default();
-                if let Some(write) = reader.staged(&path, &writer_id)? {
-                    if write.created_at_ms < before_ms {
+                let writes = if prefix {
+                    reader.all_staged(&path, &writer_id)?
+                } else {
+                    reader.staged(&path, &writer_id)?.into_iter().collect()
+                };
+                if writes.iter().all(|w| w.created_at_ms < before_ms) {
+                    for write in writes {
                         batch.delete(staged_key(&write));
                         discard(&mut batch, &write, None, now_ms)?;
                     }

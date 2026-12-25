@@ -4,7 +4,8 @@
 //! - it ends renames and deletions of buckets that were left half way;
 //! - it deletes records that the floor has reached (`expire`), and decisions
 //!   of renames whose source is unlocked;
-//! - it aborts writes that nobody finished;
+//! - it aborts writes that nobody finished, and uploads in parts that nobody
+//!   goes on with (formal/tla/UploadExpiry.tla);
 //! - it discards old versions that need not be kept any longer;
 //! - it gives back the garbage whose grace period is over, to be deleted from
 //!   the ChunkServers and then reported as `Change::Collected`.
@@ -13,14 +14,17 @@
 //! step is evaluated under the latch of its path. A step that fails, because
 //! the range or its leader has changed, is left for the next time.
 
-use super::checks::MULTIPART_WRITE_PREFIX;
+use super::checks::upload_of;
 use super::step::{Done, Step, Steps};
 use super::*;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// How long a write may be staged. Uploads in parts stay for good.
+    /// How long a write, also a part of an upload, may take until it is finished.
     pub staged_ms: u64,
+    /// How long an upload in parts stays after it was begun or got its last part.
+    pub upload_ms: u64,
     /// How long versions that were replaced or deleted can be restored.
     pub keep_ms: u64,
     /// How long readers may still use the blocks of a version that is gone.
@@ -50,7 +54,8 @@ pub(super) struct Todo {
     renames: Vec<RequestId>,
     closing: Option<(RequestId, bucket::Closing)>,
     decisions: Vec<(RequestId, String)>,
-    staged: Vec<String>,
+    /// `Step::AbortOld` of writes and uploads.
+    pub(super) aborts: Vec<Step>,
     old: Vec<u64>,
     expire: bool,
 }
@@ -80,7 +85,7 @@ pub async fn sweep<S: Kv>(
     // A view holds a snapshot of the database: not while waiting for others.
     drop(view);
     for (path, todo) in todo {
-        if let Err(e) = work(steps, &path, todo, now.saturating_sub(limits.staged_ms)).await {
+        if let Err(e) = work(steps, &path, todo).await {
             tracing::info!("Sweeping {path} is left for the next time: {e:?}");
         }
     }
@@ -129,10 +134,6 @@ pub(super) fn look(
     let renames = locks
         .iter()
         .map(|(at, _)| RequestId::of(&at[first.len()..]));
-    let staged = Reader(view).all_staged(path, "")?.into_iter();
-    let staged = staged
-        .filter(|w| !w.writer_id.starts_with(MULTIPART_WRITE_PREFIX))
-        .filter(|w| old(w.created_at_ms, limits.staged_ms));
     let kept = Reader(view).old(path)?.into_iter();
     let kept = kept.filter(|v| old(v.since_ms, limits.keep_ms));
     let decisions = rename::old_decisions(view, path)?.into_iter();
@@ -140,18 +141,46 @@ pub(super) fn look(
         renames: renames.collect::<Result<_>>()?,
         closing: bucket::closing(view, path)?,
         decisions: decisions.map(|(id, d)| (id, d.from)).collect(),
-        staged: staged.map(|w| w.writer_id).collect(),
+        aborts: aborts(view, path, now, limits)?,
         old: kept.map(|v| v.version.generation).collect(),
         expire: !expire(view, path)?.is_empty(),
     })
 }
 
-async fn work(
-    steps: &impl Steps,
-    path: &str,
-    todo: Todo,
-    staged_before_ms: u64,
-) -> std::result::Result<(), KvError> {
+/// The writes of `path` that nobody finished in time, and the uploads that got
+/// nothing for long. The parts of an upload that are finished stay with it,
+/// however old: the client has been told that they are there.
+fn aborts(view: &impl View, path: &str, now: u64, limits: Limits) -> Result<Vec<Step>> {
+    let abort = |writer_id: &str, prefix: bool, limit: u64| Step::AbortOld {
+        path: path.to_string(),
+        writer_id: writer_id.to_string(),
+        prefix,
+        before_ms: now.saturating_sub(limit),
+    };
+    let old = |since: u64, limit: u64| now.saturating_sub(since) > limit;
+    let writes = Reader(view).all_staged(path, "")?;
+    let mut aborts = Vec::new();
+    let mut uploads: BTreeMap<&str, u64> = BTreeMap::new();
+    for write in &writes {
+        let upload = upload_of(&write.writer_id);
+        if let Some(upload) = upload {
+            let last = uploads.entry(upload).or_default();
+            *last = write.created_at_ms.max(*last);
+        }
+        let stays = upload.is_some() && write.sealed;
+        if !stays && old(write.created_at_ms, limits.staged_ms) {
+            aborts.push(abort(&write.writer_id, false, limits.staged_ms));
+        }
+    }
+    for (upload, last) in uploads {
+        if old(last, limits.upload_ms) {
+            aborts.push(abort(upload, true, limits.upload_ms));
+        }
+    }
+    Ok(aborts)
+}
+
+async fn work(steps: &impl Steps, path: &str, todo: Todo) -> std::result::Result<(), KvError> {
     let path = path.to_string();
     for id in todo.renames {
         if let Some(moving) = moving(steps, &path, &id).await? {
@@ -168,12 +197,7 @@ async fn work(
             steps.run(Step::DropDecision { path, id }).await?;
         }
     }
-    for writer_id in todo.staged {
-        let abort = Step::AbortOld {
-            path: path.clone(),
-            writer_id,
-            before_ms: staged_before_ms,
-        };
+    for abort in todo.aborts {
         steps.run(abort).await?;
     }
     for generation in todo.old {

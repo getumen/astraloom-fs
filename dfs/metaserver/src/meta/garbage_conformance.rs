@@ -174,7 +174,6 @@ impl World {
                 writer_id: b.into(),
                 size: 1,
                 etag_md5: b.into(),
-                created_at_ms: 1,
                 blocks: reports(b, &["s1"]),
                 attributes: Default::default(),
                 part_of: String::new(),
@@ -272,6 +271,7 @@ impl World {
     fn due(&self, p: usize) -> Vec<String> {
         let limits = sweep::Limits {
             staged_ms: u64::MAX,
+            upload_ms: u64::MAX,
             keep_ms: u64::MAX,
             garbage_ms: G * TICK_MS,
             keys: 1,

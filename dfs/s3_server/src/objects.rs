@@ -890,9 +890,9 @@ fn copy_range(headers: &HeaderMap, size: u64) -> Result<std::ops::Range<u64>, ()
     Ok(first..last + 1)
 }
 
-/// Writer-id prefix of the staged writes of a multipart upload. It starts
-/// with the Master's MULTIPART_WRITE_PREFIX ("mpu:"): the Master never
-/// expires such writes, only other staged writes.
+/// Writer-id prefix of the staged writes of a multipart upload. The Master
+/// knows them by it (`upload_of` in its `checks.rs`), and aborts them together
+/// when the upload has got nothing for long.
 pub(crate) fn upload_prefix(upload_id: &str) -> String {
     format!("mpu:{}:", upload_id)
 }

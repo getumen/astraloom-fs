@@ -7,9 +7,14 @@ use std::collections::{HashMap, HashSet};
 /// Error for an operation on a path that an unfinished rename holds.
 pub const PATH_LOCKED_ERROR: &str = "Path is locked by a rename";
 
-/// Writer ids of the staged writes of a multipart upload start with this
-/// (see `upload_prefix` in the S3 gateway); they are never expired.
-pub const MULTIPART_WRITE_PREFIX: &str = "mpu:";
+/// The upload in parts that a staged write belongs to, as the beginning
+/// `mpu:<upload>:` that the ids of all its writes have (`upload_prefix` in the
+/// S3 gateway).
+pub fn upload_of(writer_id: &str) -> Option<&str> {
+    const UPLOAD: &str = "mpu:";
+    let end = writer_id.strip_prefix(UPLOAD)?.find(':')?;
+    Some(&writer_id[..UPLOAD.len() + end + 1])
+}
 
 /// Prefix of the error for a write whose precondition does not hold.
 pub const PRECONDITION_FAILED: &str = "PRECONDITION_FAILED";
